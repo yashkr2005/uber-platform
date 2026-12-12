@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# =============================================================================
+# check-stack.sh: proves every service of the local stack is up AND doing its
+# job (logins, auth rules, topics, ports), not just that containers exist.
+#
+# Usage: make check      (or scripts/dev/check-stack.sh)
+# Exit code 0 = everything passed.
+# =============================================================================
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ENV_FILE="$ROOT/infra/.env"
+export PATH="$PATH:$HOME/.docker/bin"   # Docker Desktop's CLI location on macOS
+
+if [[ ! -f "$ENV_FILE" ]]; then
+  echo "Missing infra/.env. Run: make env" >&2
+  exit 1
+fi
+set -a; . "$ENV_FILE"; set +a
+U="$POSTGRES_USER"; DB="$POSTGRES_DB"; PW="$POSTGRES_PASSWORD"
+
+passed=0; failed=0
+ok()  { printf '  \033[32mPASS\033[0m  %s\n' "$1"; passed=$((passed + 1)); }
+bad() { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; [[ -n "${2:-}" ]] && printf '        %s\n' "$2"; failed=$((failed + 1)); }
+# check "label" cmd...      -> PASS if cmd succeeds
+check() { local l=$1; shift; local o; if o=$("$@" 2>&1); then ok "$l"; else bad "$l" "$(tail -1 <<<"$o")"; fi; }
+# refuse "label" cmd...     -> PASS if cmd FAILS (for "this must be rejected")
+refuse() { local l=$1; shift; if "$@" >/dev/null 2>&1; then bad "$l" "it was accepted"; else ok "$l"; fi; }
+
+healthy() { [[ "$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null)" == healthy ]]; }
+psql_in_pg() { docker exec -e PGPASSWORD="$1" uber-postgres psql "$2" -v ON_ERROR_STOP=1 -tAc "$3"; }
+kafka() { docker exec uber-kafka "$@"; }
+
+echo "Containers"
+for c in uber-postgres uber-pgbouncer uber-redis uber-kafka; do
+  check "$c is healthy" healthy "$c"
+done
+check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
+check "uber-kafka-init created the topics and exited cleanly" \
+  test "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' uber-kafka-init 2>/dev/null)" = "exited 0"
+
+echo "PostgreSQL"
+check "answers inside the container (Unix socket)" \
+  bash -c "docker exec uber-postgres psql -U '$U' -d '$DB' -tAc 'select 1' | grep -qx 1"
+check "stores passwords as SCRAM-SHA-256" \
+  bash -c "docker exec uber-postgres psql -U '$U' -d '$DB' -tAc 'show password_encryption' | grep -qx scram-sha-256"
+check "network login with the right password works" \
+  psql_in_pg "$PW" "host=127.0.0.1 dbname=$DB user=$U" "select 1"
+refuse "network login with a wrong password is rejected" \
+  psql_in_pg "wrong-password" "host=127.0.0.1 dbname=$DB user=$U" "select 1"
+
+echo "PgBouncer (the path the app uses)"
+check "login through PgBouncer with the right password works" \
+  psql_in_pg "$PW" "host=pgbouncer port=5432 dbname=$DB user=$U" "select 1"
+refuse "login through PgBouncer with a wrong password is rejected" \
+  psql_in_pg "wrong-password" "host=pgbouncer port=5432 dbname=$DB user=$U" "select 1"
+check "pool_mode is transaction" \
+  bash -c "docker exec -e PGPASSWORD='$PW' uber-postgres psql 'host=pgbouncer port=5432 dbname=pgbouncer user=$U' -tAc 'SHOW CONFIG' | grep -q '^pool_mode|transaction'"
+
+echo "Redis"
+check "PING answers PONG" bash -c "docker exec uber-redis redis-cli PING | grep -qx PONG"
+check "RedisBloom module works (BF.ADD / BF.EXISTS)" bash -c \
+  "docker exec uber-redis redis-cli BF.ADD check:bf x >/dev/null && docker exec uber-redis redis-cli BF.EXISTS check:bf x | grep -qx 1; rc=\$?; docker exec uber-redis redis-cli DEL check:bf >/dev/null; exit \$rc"
+check "maxmemory-policy is noeviction (locks are never silently evicted)" \
+  bash -c "docker exec uber-redis redis-cli CONFIG GET maxmemory-policy | grep -qx noeviction"
+
+echo "Kafka"
+topics=$(kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null)
+for t in driver.location trip.events trip.events.DLT safety.alerts; do
+  check "topic $t exists" grep -qx "$t" <<<"$topics"
+done
+check "trip.events keeps 7 days and has 12 partitions" bash -c \
+  "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic trip.events | grep -q 'PartitionCount: 12.*retention.ms=604800000'"
+check "automatic topic creation is off" bash -c \
+  "docker exec uber-kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep -q 'auto.create.topics.enable=false'"
+
+echo "Jaeger"
+check "UI responds on http://localhost:16686" curl -fsS -o /dev/null http://localhost:16686
+check "OTLP/HTTP accepts traces on :4318" bash -c \
+  "curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json' -d '{\"resourceSpans\":[]}' http://localhost:4318/v1/traces"
+
+echo "Ports on your Mac"
+for p in 5432 6432 6379 9092 4317 4318 16686; do
+  check "localhost:$p is reachable" nc -z -G 2 127.0.0.1 "$p"
+done
+check "no port is published beyond 127.0.0.1" bash -c \
+  "! docker ps --filter name=uber- --format '{{.Ports}}' | tr ',' '\n' | grep -E '(0\.0\.0\.0|\[::\]):[0-9]+->' "
+
+echo
+if (( failed == 0 )); then
+  printf '\033[32mAll %d checks passed.\033[0m\n' "$passed"
+else
+  printf '\033[31m%d failed\033[0m, %d passed.\n' "$failed" "$passed"
+  exit 1
+fi
