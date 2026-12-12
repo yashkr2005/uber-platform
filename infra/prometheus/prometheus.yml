@@ -1,0 +1,5 @@
+# Metrics scraping (Day 25)
+global:
+  scrape_interval: 15s
+
+scrape_configs: []

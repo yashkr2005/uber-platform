@@ -1,0 +1,15 @@
+# Secrets
+infra/.env
+
+# Build output
+services/core-platform/target/
+services/location-gateway/bin/
+
+# OSRM map data (large; downloaded by infra/osrm/setup-osrm.sh)
+infra/osrm/data/
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store

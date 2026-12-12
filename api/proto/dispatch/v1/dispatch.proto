@@ -1,0 +1,9 @@
+syntax = "proto3";
+
+package dispatch.v1;
+
+option go_package = "github.com/uber/location-gateway/api/proto/dispatch/v1;dispatchv1";
+option java_multiple_files = true;
+option java_package = "com.uber.dispatch.v1";
+
+// Shared gRPC contracts between location-gateway (Go) and core-platform (Spring Boot).

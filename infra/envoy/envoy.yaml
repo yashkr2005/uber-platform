@@ -1,0 +1,4 @@
+# L7 Gateway & load balancing (Day 4)
+static_resources:
+  listeners: []
+  clusters: []
