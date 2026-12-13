@@ -37,8 +37,8 @@ $$
 SELECT count(DISTINCT m[1]) FROM regexp_matches(p_plan, '(trips_\d{4}_\d{2})', 'g') AS m;
 $$;
 
-\echo ''
-\echo '== V2: partitions ==========================================================='
+\warn ''
+\warn '== V2: partitions ==========================================================='
 
 SELECT pg_temp.expect_true('partitions: trips has the current UTC month + 3 ahead',
     (SELECT count(*) = 4 FROM pg_inherits WHERE inhparent = 'trips'::regclass)
@@ -63,8 +63,8 @@ SELECT pg_temp.expect_true('partitions: every partition got the PK + 4 indexes a
 SELECT pg_temp.expect_true('helpers: uuid_v7_to_timestamptz reads the time inside a UUIDv7',
     abs(extract(epoch FROM uuid_v7_to_timestamptz(uuid_generate_v7()) - clock_timestamp())) < 1);
 
-\echo ''
-\echo '== V2: trips ================================================================'
+\warn ''
+\warn '== V2: trips ================================================================'
 
 -- Fixtures: one rider, one KYC-approved driver.
 INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
@@ -157,8 +157,8 @@ SELECT pg_temp.expect_error('trips: a month with no partition fails loudly (no s
                '88618925a1fffff', 'INR', 100, repeat('e', 64), '2035-01-01 00:00:00+00')$q$,
     'no partition of relation');
 
-\echo ''
-\echo '== V2: retrieval plans (EXPLAIN) ============================================'
+\warn ''
+\warn '== V2: retrieval plans (EXPLAIN) ============================================'
 
 -- 1. Partition pruning: a one-month range touches exactly one partition.
 DO
@@ -214,8 +214,8 @@ SELECT pg_temp.expect_true('partial index: outbox relay poll uses idx_outbox_eve
                WHERE status = 'PENDING' AND next_attempt_at <= now()
                ORDER BY created_at LIMIT 500$q$)) > 0);
 
-\echo ''
-\echo '== V2: double-entry ledger =================================================='
+\warn ''
+\warn '== V2: double-entry ledger =================================================='
 
 -- Balanced ₹261.00 charge, 80/20 split, checked immediately.
 INSERT INTO ledger_transactions (transaction_id, idempotency_key, transaction_type, trip_id, currency)
@@ -293,8 +293,8 @@ SELECT pg_temp.expect_true('ledger: a refund is a new reversing transaction; rid
      FROM ledger_entries WHERE account_type = 'RIDER'
                            AND account_owner_id = '01940000-0000-7000-8000-000000000201'));
 
-\echo ''
-\echo '== V2: outbox_events ========================================================'
+\warn ''
+\warn '== V2: outbox_events ========================================================'
 
 -- In the app this INSERT sits in the same transaction as the trip UPDATE (Day 28).
 INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, topic, payload, headers)

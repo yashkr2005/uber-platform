@@ -53,7 +53,7 @@ fi
   echo 'CREATE SCHEMA verify_migrations_tmp;'
   echo 'SET LOCAL search_path = verify_migrations_tmp;'
   for f in "${MIGRATIONS[@]}"; do
-    echo "\\echo '>> applying $(basename "$f")'"
+    echo "\\warn '>> applying $(basename "$f")'"
     cat "$f"
     echo
   done
@@ -61,7 +61,7 @@ fi
     cat "$f"
     echo
   done
-  echo "\\echo ''"
-  echo "\\echo '== ALL SCHEMA GUARDRAIL TESTS PASSED (rolling back) =========================='"
+  echo "\\warn ''"
+  echo "\\warn '== ALL SCHEMA GUARDRAIL TESTS PASSED (rolling back) =========================='"
   echo 'ROLLBACK;'
 } | "${PSQL[@]}" -X -q -v ON_ERROR_STOP=1 -o /dev/null  # -o hides result grids; PASS/FAIL notices still print

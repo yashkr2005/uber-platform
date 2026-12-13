@@ -3,8 +3,8 @@
 -- Each test prints "PASS ..." or raises "FAIL ..." (non-zero exit).
 -- =============================================================================
 
-\echo ''
-\echo '== UUIDv7 =================================================================='
+\warn ''
+\warn '== UUIDv7 =================================================================='
 
 SELECT pg_temp.expect_true('UUIDv7: version nibble = 7 and RFC variant on 10k ids',
     (SELECT bool_and(substr(id::text, 15, 1) = '7' AND substr(id::text, 20, 1) IN ('8', '9', 'a', 'b'))
@@ -33,8 +33,8 @@ SELECT pg_temp.expect_true('UUIDv7: embedded 48-bit ms timestamp is within 1s of
                 to_timestamp(('x' || encode(substring(uuid_send(uuid_generate_v7()) FROM 1 FOR 6), 'hex'))
                                  ::bit(48)::bigint / 1000.0) - clock_timestamp())) < 1));
 
-\echo ''
-\echo '== users ==================================================================='
+\warn ''
+\warn '== users ==================================================================='
 
 -- Fixtures (hex strings stand in for real HMACs / ciphertexts).
 INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id, email)
@@ -88,8 +88,8 @@ WHERE id = '01940000-0000-7000-8000-000000000002';
 SELECT pg_temp.expect_true('users: trigger stamps updated_at on UPDATE',
     (SELECT updated_at = now() FROM users WHERE id = '01940000-0000-7000-8000-000000000002'));
 
-\echo ''
-\echo '== drivers ================================================================='
+\warn ''
+\warn '== drivers ================================================================='
 
 INSERT INTO drivers (driver_id, city_id, vehicle_tier, vehicle_plate, vehicle_model, license_number_hash)
 VALUES ('01940000-0000-7000-8000-000000000001', 'BLR', 'MINI', 'KA01AB1234', 'Swift Dzire', repeat('1', 64));
