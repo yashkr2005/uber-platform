@@ -1,0 +1,15 @@
+# Profile "local": run against the Docker stack started by `make up`.
+# Credentials are read from infra/.env (git-ignored), so nothing secret is
+# committed and nothing has to be typed by hand.
+# Used by `make core-run`; in an IDE, set the active profile to "local" and the
+# working directory to services/core-platform.
+
+spring:
+  config:
+    import: optional:file:../../infra/.env[.properties]
+  datasource:
+    username: ${POSTGRES_USER}
+    password: ${POSTGRES_PASSWORD}
+  flyway:
+    user: ${POSTGRES_USER}
+    password: ${POSTGRES_PASSWORD}

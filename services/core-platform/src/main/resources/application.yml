@@ -1,0 +1,106 @@
+# core-platform configuration.
+# No secrets in this file: passwords and environment-specific values come from
+# environment variables (DB_PASSWORD has no default, so the app refuses to
+# start without it). For local runs, the "local" profile reads infra/.env.
+
+spring:
+  application:
+    name: core-platform
+
+  # Java virtual threads for Tomcat requests and @Async/scheduled tasks.
+  # A blocked call (DB, Redis, OSRM, gRPC) parks a cheap virtual thread instead
+  # of holding one of ~200 platform threads, so one pod can keep thousands of
+  # slow I/O calls in flight.
+  threads:
+    virtual:
+      enabled: true
+
+  # On SIGTERM, wait up to 30s for in-flight requests (bookings, payments)
+  # before stopping. Kubernetes' terminationGracePeriodSeconds must be longer.
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
+
+  # --- Application queries: through PgBouncer (transaction pooling) ---------
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:6432/uber_core}
+    username: ${DB_USERNAME:uber_admin}
+    password: ${DB_PASSWORD}
+    # Server-side prepared statements stay ON (PgJDBC default prepareThreshold=5).
+    # PgBouncer 1.21+ with max_prepared_statements > 0 (infra/pgbouncer.ini)
+    # re-prepares them on whichever Postgres connection a transaction gets, so
+    # the old "prepareThreshold=0" workaround would only cost performance.
+    # CorePlatformApplicationIT proves this against a real PgBouncer.
+    hikari:
+      pool-name: core-hikari
+      # Fixed-size pool (no minimum-idle), as HikariCP recommends. Connections
+      # to PgBouncer are cheap; PgBouncer caps the real Postgres connections.
+      maximum-pool-size: 20
+      # Fail fast (3s) when the database is unreachable instead of piling up
+      # waiting requests.
+      connection-timeout: 3000
+      data-source-properties:
+        # Shows up in pg_stat_activity, so DBAs can see who runs a query.
+        ApplicationName: core-platform
+
+  jpa:
+    # Release the DB connection as soon as the transaction ends, not at the end
+    # of the HTTP request (default "true" holds it during slow OSRM calls and
+    # JSON rendering, starving the pool).
+    open-in-view: false
+    hibernate:
+      # Hibernate only checks that entities match the tables. Flyway owns the
+      # schema; the app never changes it.
+      ddl-auto: validate
+    properties:
+      hibernate.jdbc.time_zone: UTC
+
+  # --- Migrations: DIRECT to Postgres, never through PgBouncer ---------------
+  # Flyway holds a session-level advisory lock while migrating. In transaction
+  # pooling, PgBouncer can hand each statement a different server connection,
+  # so that lock would not protect anything.
+  flyway:
+    url: ${FLYWAY_URL:jdbc:postgresql://localhost:5432/uber_core}
+    user: ${DB_USERNAME:uber_admin}
+    password: ${DB_PASSWORD}
+    locations: classpath:db/migration
+    # Refuse to start if an already-applied migration file was edited.
+    validate-on-migrate: true
+
+server:
+  port: 8080
+  shutdown: graceful
+
+# --- Health and metrics on a separate port -----------------------------------
+# 8081 is for Kubernetes probes and Prometheus only. Envoy routes public traffic
+# to 8080, so internal endpoints are never reachable from the internet.
+management:
+  server:
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      # Show which checks are UP/DOWN, but never details such as database
+      # product/version or disk paths: those help attackers.
+      show-components: always
+      show-details: never
+      group:
+        # Liveness must not depend on the database: a DB outage would make
+        # Kubernetes restart every pod. Readiness does include it, so a pod
+        # without a DB connection just stops receiving traffic.
+        readiness:
+          include: readinessState,db
+
+# --- Logs: one JSON object per line, Elastic Common Schema (ECS) -------------
+# Loki, ELK and Datadog parse it without regexes. MDC values (request_id) and
+# SLF4J key-values (duration_ms, ...) become JSON fields.
+logging:
+  structured:
+    format:
+      console: ecs
+  level:
+    root: INFO
