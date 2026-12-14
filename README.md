@@ -32,6 +32,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
 - **Kafka** carries events. Topics are created explicitly at startup; auto-create is off, so a typo in a topic name fails instead of creating a new topic.
 - **Transactional outbox**: a trip update and its event are written in the same database transaction (`outbox_events`), then a relay publishes them to Kafka, so an event is never lost or sent for a rolled-back change.
 - **Redis** holds fast-changing data (driver locations) that does not belong in Postgres.
+- **gRPC** connects the two services: core-platform calls location-gateway to push ride offers and trip updates to phones connected to it. The contract is `api/proto/dispatch/v1/dispatch.proto`.
 
 ## Data model highlights
 
@@ -47,7 +48,7 @@ IDs are UUIDv7 (time-ordered), which keeps B-tree inserts fast and lets a trip I
 
 ## Quick start
 
-Requirements: Docker Desktop and `make`. Java and Maven are not needed on your machine: the service builds and runs inside the `maven:3.9.16-eclipse-temurin-25` image.
+Requirements: Docker Desktop and `make`. Java, Maven and Go are not needed on your machine: everything builds and runs inside the `maven:3.9.16-eclipse-temurin-25` and `golang:1.27.5-trixie` images.
 
 ```bash
 make up          # creates infra/.env with a random password, starts the stack, waits until healthy
@@ -55,6 +56,10 @@ make check       # verifies every service: logins, auth, topics, ports
 make db-verify   # runs all migrations + guardrail tests in a transaction that is rolled back
 make core-test   # builds core-platform, runs unit tests + integration tests (real Postgres + PgBouncer)
 make core-run    # runs core-platform on the stack: API on :8080, health on :8081 (Ctrl+C stops it)
+make proto-lint      # checks the .proto contracts against Buf's style rules
+make proto-breaking  # fails if a .proto change would break services still on the last commit
+make proto-gen       # lint, then regenerate the Go code in services/location-gateway/gen
+make gateway-test    # go vet + tests for location-gateway
 make down        # stops everything (data is kept); `make reset` wipes it
 make help        # lists all commands
 ```
@@ -96,6 +101,26 @@ All ports are bound to `127.0.0.1` only:
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
 - **Config** has no secrets: `DB_PASSWORD` comes from the environment (the app refuses to start without it). The `local` profile reads `infra/.env`.
 
+## gRPC contracts (`api/proto`)
+
+One `.proto` file is the single source for both languages:
+
+- **Go:** `make proto-gen` (Buf) writes `services/location-gateway/gen/`, which is committed: `go build` does not run code generators, and a contract change then shows up in code review.
+- **Java:** Maven generates the classes on every build into `target/` (never committed), using the protoc and gRPC versions Spring Boot manages.
+
+Rules for changing a contract (`make proto-lint` and `make proto-breaking` enforce most of them):
+
+- Never renumber or reuse a field number; a removed field's number and name go into `reserved`. Old and new pods run side by side during a deploy, and the wire format only carries numbers.
+- Adding a field is safe: an older reader keeps the fields it knows and passes the new one on untouched.
+- Every enum starts with `…_UNSPECIFIED = 0`, so a value nobody set is never mistaken for a real one (such as `DELIVERED`).
+- Money is `int64` minor units plus an ISO 4217 currency (`24500` + `"INR"` = ₹245.00), never a float. Times are `google.protobuf.Timestamp`.
+- Trip event payloads are a typed `oneof`, not a JSON string: a misspelled field fails to compile instead of failing in production.
+- A change that cannot be compatible goes into a new package (`dispatch.v2`) served next to `v1`.
+- Callers always set a deadline, so a slow gateway cannot pile up waiting threads in core-platform.
+- `ride_pin` is marked `[debug_redact = true]`. Protobuf's own printing (`toString()`, Go `%v`) still shows it, so these messages must never be logged whole.
+
+Contract tests run the generated code over a real in-memory gRPC connection in both languages (`internal/contract` in Go with bufconn, `LocationGatewayContractTest` in Java with the in-process transport): fields arrive unchanged, nanosecond timestamps survive, an expired deadline stops the call and the server's work, unset enums read as `UNSPECIFIED`, unknown fields survive, and `ride_pin` keeps its marker.
+
 ## Database tests
 
 `scripts/db/verify-migrations.sh` applies every migration into a temporary schema, runs the SQL tests in `services/core-platform/src/test/resources/db/verify/`, then rolls everything back. The tests check behavior, not just that the SQL parses:
@@ -111,8 +136,8 @@ scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
-services/location-gateway/ Go service for driver locations
-api/proto/                 gRPC contracts between services
+services/location-gateway/ Go service for driver locations; gen/ holds the generated gRPC code
+api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 ```
 
 ## Progress
@@ -123,4 +148,5 @@ api/proto/                 gRPC contracts between services
 | 2 | Users and drivers schema (V1) | Done |
 | 3 | Trips, ledger and outbox schema (V2) | Done |
 | 4 | Spring Boot bootstrap: Flyway on startup, PgBouncer pool, virtual threads, JSON logs, health probes | Done |
-| 5+ | gRPC contracts, services, dispatch, payments, observability | Planned |
+| 5 | gRPC contracts: dispatch.v1 proto, Buf lint and breaking checks, generated Go and Java code, contract tests | Done |
+| 6+ | Services, dispatch, payments, observability | Planned |
