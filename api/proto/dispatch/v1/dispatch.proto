@@ -1,9 +1,192 @@
+// Contract between core-platform (Java, the caller) and location-gateway (Go,
+// the server). Java and Go code are generated from this file, so both sides
+// always agree on every field.
+//
+// Changing it safely (enforced by `make proto-breaking`):
+//   * never change or reuse a field number, and never change a field's type:
+//     old and new pods run side by side during a rolling deploy;
+//   * add new fields with new numbers; old readers simply skip them;
+//   * when deleting a field, reserve its number and name
+//     (e.g. `reserved 6; reserved "pickup_address";`);
+//   * a change that cannot be compatible goes into a new package, dispatch.v2.
 syntax = "proto3";
 
 package dispatch.v1;
 
-option go_package = "github.com/uber/location-gateway/api/proto/dispatch/v1;dispatchv1";
-option java_multiple_files = true;
-option java_package = "com.uber.dispatch.v1";
+import "google/protobuf/timestamp.proto";
 
-// Shared gRPC contracts between location-gateway (Go) and core-platform (Spring Boot).
+option go_package = "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1;dispatchv1";
+option java_multiple_files = true;
+option java_outer_classname = "DispatchProto";
+option java_package = "com.uber.grpc.dispatch.v1";
+
+// Served by location-gateway (Go), which holds the riders' and drivers'
+// WebSockets. Called by core-platform (dispatch, trips, safety).
+//
+// Every call must carry a deadline (e.g. 150 ms). If a gateway pod stalls, the
+// caller gives up and falls back: the next driver, or a mobile push.
+service LocationGatewayService {
+  // Shows a ride offer card to one driver. core-platform finds the gateway pod
+  // holding that driver's socket in Redis (ws:conn:{driver_id}) and calls it.
+  rpc PushRideOffer(PushRideOfferRequest) returns (PushRideOfferResponse);
+
+  // Sends one trip update (driver assigned, arrived, started, completed,
+  // cancelled, safety check) to one rider's or driver's socket.
+  rpc PushTripEvent(PushTripEventRequest) returns (PushTripEventResponse);
+
+  // Starts or stops forwarding the driver's live location to the rider.
+  rpc SyncTripTracking(SyncTripTrackingRequest) returns (SyncTripTrackingResponse);
+}
+
+// What happened to a push. An explicit status lets core-platform react without
+// parsing error text: anything other than DELIVERED means "fall back".
+enum DeliveryStatus {
+  // 0 is what a reader sees when the field was never set. It must not mean
+  // success, so a bug that forgets to set the status is never read as DELIVERED.
+  DELIVERY_STATUS_UNSPECIFIED = 0;
+  // Written to the user's WebSocket send buffer.
+  DELIVERY_STATUS_DELIVERED = 1;
+  // This pod has no socket for the user (they disconnected or moved pods).
+  DELIVERY_STATUS_OFFLINE = 2;
+  // The user's connection is too slow and its send buffer is full. The frame
+  // was dropped instead of blocking the gateway.
+  DELIVERY_STATUS_BUFFER_FULL = 3;
+  // The offer arrived after expires_at; it was not shown.
+  DELIVERY_STATUS_EXPIRED = 4;
+}
+
+// --- PushRideOffer -----------------------------------------------------------
+
+message PushRideOfferRequest {
+  // UUIDv7. A retry sends the same offer_id; the gateway shows it only once.
+  string offer_id = 1;
+  string trip_id = 2;
+  string driver_id = 3;
+
+  // Shown on the driver's offer card.
+  double pickup_lat = 4;
+  double pickup_lng = 5;
+  string pickup_address = 6;
+  double drop_lat = 7;
+  double drop_lng = 8;
+  string drop_address = 9;
+
+  // Money: whole minor units (paise, cents) plus the ISO 4217 code, exactly as
+  // in the database. Never a double: 0.1 + 0.2 is not 0.3 in floating point.
+  int64 estimated_fare_minor_units = 10;
+  string currency = 11;
+
+  // Driving time to the pickup, from OSRM.
+  int32 pickup_eta_seconds = 12;
+
+  // When the offer ends (the driver's 15 s Redis lock expires). The gateway
+  // drops an offer that arrives later (DELIVERY_STATUS_EXPIRED), and the
+  // driver app uses it for the countdown.
+  google.protobuf.Timestamp expires_at = 13;
+}
+
+message PushRideOfferResponse {
+  DeliveryStatus status = 1;
+  // Which gateway pod answered, for debugging.
+  string pod_id = 2;
+  // When the frame was written to the socket. Set only when DELIVERED.
+  google.protobuf.Timestamp delivered_at = 3;
+}
+
+// --- PushTripEvent -----------------------------------------------------------
+
+message PushTripEventRequest {
+  // UUIDv7, the same as the outbox event_id: lets the app ignore duplicates.
+  string event_id = 1;
+  string trip_id = 2;
+  // The rider or driver who receives this update.
+  string target_user_id = 3;
+
+  // Exactly one of these is set; which one says what happened. Each has its
+  // own typed fields, so neither side has to parse free-form JSON.
+  oneof event {
+    DriverAssigned driver_assigned = 10;
+    DriverArrived driver_arrived = 11;
+    TripStarted trip_started = 12;
+    TripCompleted trip_completed = 13;
+    TripCancelled trip_cancelled = 14;
+    RideCheckAlert ride_check_alert = 15;
+  }
+}
+
+message PushTripEventResponse {
+  DeliveryStatus status = 1;
+  string pod_id = 2;
+}
+
+// Sent to the rider when a driver accepts.
+message DriverAssigned {
+  string driver_id = 1;
+  string driver_name = 2;
+  string vehicle_plate = 3;
+  string vehicle_model = 4;
+  int32 pickup_eta_seconds = 5;
+  // The 4-digit PIN the rider tells the driver to start the ride. Secret:
+  // never log this message. Careful: protobuf's own printing (Java toString(),
+  // Go String()/%v) still shows it. debug_redact = true is the machine-readable
+  // "sensitive" marker a log helper can check before printing a message;
+  // the contract tests make sure it stays on this field.
+  string ride_pin = 6 [debug_redact = true];
+}
+
+message DriverArrived {
+  google.protobuf.Timestamp arrived_at = 1;
+}
+
+message TripStarted {
+  google.protobuf.Timestamp started_at = 1;
+}
+
+message TripCompleted {
+  int64 final_fare_minor_units = 1;
+  string currency = 2;
+}
+
+message TripCancelled {
+  CancelledBy cancelled_by = 1;
+  // Short code, e.g. NO_DRIVER_FOUND (same as trips.cancellation_reason).
+  string reason = 2;
+}
+
+// Same values as trips.cancelled_by in the database.
+enum CancelledBy {
+  CANCELLED_BY_UNSPECIFIED = 0;
+  CANCELLED_BY_RIDER = 1;
+  CANCELLED_BY_DRIVER = 2;
+  CANCELLED_BY_SYSTEM = 3;
+}
+
+// Safety check-in: "Is everything OK?" shown to rider and driver.
+message RideCheckAlert {
+  RideCheckReason reason = 1;
+}
+
+enum RideCheckReason {
+  RIDE_CHECK_REASON_UNSPECIFIED = 0;
+  // The car has not moved for an unusually long time.
+  RIDE_CHECK_REASON_LONG_STOP = 1;
+  // The car is far off the expected route.
+  RIDE_CHECK_REASON_ROUTE_DEVIATION = 2;
+}
+
+// --- SyncTripTracking --------------------------------------------------------
+
+message SyncTripTrackingRequest {
+  string trip_id = 1;
+  string driver_id = 2;
+  string rider_id = 3;
+  // true: start forwarding the driver's location pings to the rider (when a
+  // driver is assigned). false: stop at once (trip completed or cancelled), so
+  // the rider can never follow the driver after the trip.
+  bool active = 4;
+}
+
+message SyncTripTrackingResponse {
+  bool acknowledged = 1;
+  string pod_id = 2;
+}

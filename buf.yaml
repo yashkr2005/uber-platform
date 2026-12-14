@@ -1,0 +1,15 @@
+# Buf: the rules for the .proto contracts in api/proto.
+#   make proto-lint      style rules (naming, versioned packages, enum zero values)
+#   make proto-breaking  fails if a change would break pods still running the
+#                        previous version (renumbered/retyped/removed fields, ...)
+version: v2
+modules:
+  - path: api/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    # Strictest level: wire format, JSON names and generated-code
+    # compatibility (both Java and Go compile against this contract).
+    - FILE
