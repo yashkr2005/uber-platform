@@ -52,6 +52,24 @@
             <artifactId>flyway-database-postgresql</artifactId>
         </dependency>
 
+        <!-- gRPC contract with location-gateway: the Java classes generated from
+             api/proto use the protobuf runtime and the gRPC stub API directly, so
+             both are declared here. Versions come from Spring Boot (gRPC 1.84.1,
+             protobuf 4.36.2), tested together. The network transport is added when
+             the first client is written. -->
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-protobuf</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-stub</artifactId>
+        </dependency>
+
         <!-- /actuator/health with liveness and readiness probes -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -62,6 +80,12 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <!-- In-memory gRPC server and channel for contract tests -->
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-inprocess</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -81,6 +105,21 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+            <!-- Generates Java classes from the shared contracts in ../../api/proto
+                 on every build (into target/, never committed). Spring Boot's parent
+                 already configures protoc and the gRPC Java generator at the versions
+                 above; we only say where the .proto files are. Imports such as
+                 google/protobuf/timestamp.proto are read from the protobuf-java jar
+                 declared above (without that declaration the plugin picked 3.25.9). -->
+            <plugin>
+                <groupId>io.github.ascopes</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <configuration>
+                    <sourceDirectories>
+                        <sourceDirectory>${project.basedir}/../../api/proto</sourceDirectory>
+                    </sourceDirectories>
+                </configuration>
             </plugin>
             <!-- Runs *IT classes (real Postgres + PgBouncer in Docker) during `verify`;
                  plain *Test classes run earlier in the `test` phase. -->
