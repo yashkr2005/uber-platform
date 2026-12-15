@@ -32,7 +32,7 @@ psql_in_pg() { docker exec -e PGPASSWORD="$1" uber-postgres psql "$2" -v ON_ERRO
 kafka() { docker exec uber-kafka "$@"; }
 
 echo "Containers"
-for c in uber-postgres uber-pgbouncer uber-redis uber-kafka; do
+for c in uber-postgres uber-pgbouncer uber-redis uber-kafka uber-envoy; do
   check "$c is healthy" healthy "$c"
 done
 check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
@@ -79,8 +79,16 @@ check "UI responds on http://localhost:16686" curl -fsS -o /dev/null http://loca
 check "OTLP/HTTP accepts traces on :4318" bash -c \
   "curl -fsS -o /dev/null -X POST -H 'Content-Type: application/json' -d '{\"resourceSpans\":[]}' http://localhost:4318/v1/traces"
 
+echo "Envoy (the apps' entry point)"
+http_code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
+check "admin reports LIVE" bash -c "curl -fsS http://localhost:9901/ready | grep -qx LIVE"
+check "unknown paths get 404 from Envoy itself" test "$(http_code http://localhost:8000/)" = 404
+check "/actuator is not reachable through the edge" test "$(http_code http://localhost:8000/actuator/health)" = 404
+check "circuit breaker is loaded (core_platform: 256 requests in flight)" bash -c \
+  "curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::default_priority::max_requests::256'"
+
 echo "Ports on your Mac"
-for p in 5432 6432 6379 9092 4317 4318 16686; do
+for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901; do
   check "localhost:$p is reachable" nc -z -G 2 127.0.0.1 "$p"
 done
 check "no port is published beyond 127.0.0.1" bash -c \

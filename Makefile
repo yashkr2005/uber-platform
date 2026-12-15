@@ -6,7 +6,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down ps logs check db-verify psql redis-cli reset core-test core-run proto-lint proto-breaking proto-gen gateway-test
+.PHONY: help env up down ps logs check db-verify psql redis-cli reset core-test core-run proto-lint proto-breaking proto-gen gateway-test edge-verify
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -55,6 +55,9 @@ check: ## Prove every service works (logins, auth, topics, ports)
 
 db-verify: ## Run all migrations + guardrail tests in a rolled-back transaction
 	@scripts/db/verify-migrations.sh
+
+edge-verify: ## Test envoy.yaml in a real Envoy against stub backends
+	@GO_IMAGE=$(GO_IMAGE) scripts/edge/verify-envoy.sh
 
 psql: ## Open psql inside the Postgres container
 	docker exec -it uber-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
