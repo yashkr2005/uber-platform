@@ -193,6 +193,31 @@ services:
     networks:
       - uber-net
 
+  # ---------------------------------------------------------------------------
+  # 7. Envoy (edge proxy): the single entry point for the apps.
+  # /api/* goes to core-platform, /ws/* to location-gateway; both are found by
+  # name on uber-net (`make core-run` joins it as "core-platform"). Starts fine
+  # without them and answers 503 until they run. Rules: envoy/envoy.yaml,
+  # tested by `make edge-verify`.
+  # ---------------------------------------------------------------------------
+  envoy:
+    image: envoyproxy/envoy:v1.40.2
+    container_name: uber-envoy
+    ports:
+      - "127.0.0.1:8000:8000"           # Entry point for the apps (REST + WebSockets)
+      - "127.0.0.1:9901:9901"           # Admin: stats, clusters, readiness. Never expose publicly.
+    volumes:
+      - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    healthcheck:
+      # The image has no curl: ask the admin /ready endpoint with bash's /dev/tcp.
+      # HTTP/1.1, because Envoy refuses HTTP/1.0 (426 Upgrade Required).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9901 && printf 'GET /ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q LIVE <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - uber-net
+
 volumes:
   pg_data:
   kafka_data:

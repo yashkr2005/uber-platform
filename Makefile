@@ -69,7 +69,8 @@ core-test: ## Build core-platform and run its unit + integration tests
 	  $(MAVEN_IMAGE) mvn -B -ntp verify
 
 core-run: ## Run core-platform on the local stack (API :8080, health :8081)
-	$(MVN_RUN) -i $$([ -t 0 ] && echo -t) --name uber-core-platform --network $(STACK_NET) \
+	@# --network-alias: Envoy finds the app by this name, like a Kubernetes Service.
+	$(MVN_RUN) -i $$([ -t 0 ] && echo -t) --name uber-core-platform --network $(STACK_NET) --network-alias core-platform \
 	  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
 	  -e SPRING_PROFILES_ACTIVE=local \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
