@@ -35,9 +35,11 @@ spring:
       # Fixed-size pool (no minimum-idle), as HikariCP recommends. Connections
       # to PgBouncer are cheap; PgBouncer caps the real Postgres connections.
       maximum-pool-size: 20
-      # Fail fast (3s) when the database is unreachable instead of piling up
-      # waiting requests.
-      connection-timeout: 3000
+      # Fail fast (2 s) when no DB connection is free or the database is
+      # unreachable, instead of piling up waiting requests. Must stay below
+      # Envoy's 2.5 s route timeout (infra/envoy/envoy.yaml), so the app answers
+      # with its own error before Envoy gives up on it.
+      connection-timeout: 2000
       data-source-properties:
         # Shows up in pg_stat_activity, so DBAs can see who runs a query.
         ApplicationName: core-platform
@@ -69,6 +71,11 @@ spring:
 server:
   port: 8080
   shutdown: graceful
+  tomcat:
+    # Keep an idle connection from Envoy open for 75 s. Envoy closes idle
+    # connections after 60 s (infra/envoy/envoy.yaml); the side that closes
+    # must be Envoy, or a request can race a closing connection and fail.
+    keep-alive-timeout: 75s
 
 # --- Health and metrics on a separate port -----------------------------------
 # 8081 is for Kubernetes probes and Prometheus only. Envoy routes public traffic

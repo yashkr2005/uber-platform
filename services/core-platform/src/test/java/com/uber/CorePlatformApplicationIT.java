@@ -1,5 +1,7 @@
 package com.uber;
 
+import com.zaxxer.hikari.HikariDataSource;
+import org.apache.coyote.http11.AbstractHttp11Protocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -7,6 +9,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.tomcat.TomcatWebServer;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.annotation.Import;
 import com.uber.common.db.TripPartitionMaintenance;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -115,6 +119,9 @@ class CorePlatformApplicationIT {
 
     @Autowired
     ScheduledTaskHolder scheduledTasks;
+
+    @Autowired
+    WebServerApplicationContext webServerContext;
 
     @Value("${local.server.port}")
     int serverPort;
@@ -295,6 +302,23 @@ class CorePlatformApplicationIT {
 
         assertThat(get(serverPort, "/actuator/health", null).statusCode())
                 .as("public port does not expose actuator").isEqualTo(404);
+    }
+
+    // --- Settings Envoy relies on (infra/envoy/envoy.yaml) ----------------------
+
+    /**
+     * Spring Boot silently ignores a misspelled property, so this reads the values
+     * from the running Tomcat connector and connection pool.
+     */
+    @Test
+    void timeoutsFitEnvoysEdgeTimeouts() {
+        var tomcat = ((TomcatWebServer) webServerContext.getWebServer()).getTomcat().getConnector();
+        assertThat(((AbstractHttp11Protocol<?>) tomcat.getProtocolHandler()).getKeepAliveTimeout())
+                .as("Tomcat keeps idle connections longer than Envoy's 60 s, so Envoy closes them first")
+                .isEqualTo(75_000);
+        assertThat(((HikariDataSource) dataSource).getConnectionTimeout())
+                .as("waiting for a DB connection gives up before Envoy's 2.5 s route timeout")
+                .isEqualTo(2_000L);
     }
 
     // --- helpers -------------------------------------------------------------
