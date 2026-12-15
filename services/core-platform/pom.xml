@@ -22,6 +22,8 @@
         <!-- Java 25 LTS: virtual threads no longer get pinned to their carrier
              thread inside synchronized blocks (JEP 491, fixed since Java 24). -->
         <java.version>25</java.version>
+        <!-- Not managed by Spring Boot; latest release at the time of writing -->
+        <bouncycastle.version>1.87</bouncycastle.version>
     </properties>
 
     <dependencies>
@@ -68,6 +70,39 @@
         <dependency>
             <groupId>io.grpc</groupId>
             <artifactId>grpc-stub</artifactId>
+        </dependency>
+
+        <!-- Accounts and tokens (Day 8). The resource-server starter brings Spring
+             Security and Nimbus JOSE: it verifies access tokens on every request,
+             and the same library signs them (RS256) and publishes the public key
+             (JWKS), so one JWT library is used for both. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+        </dependency>
+        <!-- RestClient.Builder (its own module since Boot 4): outgoing HTTP calls,
+             here Cloudflare Turnstile, with Boot's JSON setup and observability -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-restclient</artifactId>
+        </dependency>
+        <!-- Bean Validation: makes @Valid / @NotBlank on request records work -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <!-- Redis (Lettuce): refresh-token sessions, login risk counters, the
+             user-ID Bloom filter and the profile cache -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+        <!-- Argon2id: Spring Security's Argon2PasswordEncoder uses BouncyCastle,
+             which Spring Boot does not manage, so its version is pinned here -->
+        <dependency>
+            <groupId>org.bouncycastle</groupId>
+            <artifactId>bcprov-jdk18on</artifactId>
+            <version>${bouncycastle.version}</version>
         </dependency>
 
         <!-- /actuator/health with liveness and readiness probes -->

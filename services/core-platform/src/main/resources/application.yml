@@ -68,9 +68,50 @@ spring:
     # Refuse to start if an already-applied migration file was edited.
     validate-on-migrate: true
 
+  # --- Redis: sessions (refresh tokens), login risk counters, Bloom filter -----
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Fail fast: a stalled Redis must not hold a request past Envoy's 2.5 s.
+      timeout: 500ms
+      connect-timeout: 500ms
+
+# --- Accounts and tokens (com.uber.auth, Day 8) -------------------------------
+# The four secrets have no default: the app refuses to start without them.
+# Locally they come from infra/.env (created by `make env`); in production from
+# the secret store.
+uber:
+  auth:
+    issuer: uber-platform
+    audience: uber-apps
+    access-token-ttl: 15m       # short: a stolen access token is useless soon
+    refresh-token-ttl: 7d       # a session ends after 7 days without use
+    jwt-private-key: ${AUTH_JWT_PRIVATE_KEY}
+    phone-pepper: ${AUTH_PHONE_PEPPER}
+    pii-key: ${AUTH_PII_KEY_V1}
+    password-hashing:
+      max-concurrent: 0         # Argon2id hashes at once; 0 = one per CPU
+      max-wait: 1s              # then 503 AUTH_BUSY, well inside Envoy's 2.5 s
+    captcha:
+      secret-key: ${TURNSTILE_SECRET}
+      verify-url: https://challenges.cloudflare.com/turnstile/v0/siteverify
+      timeout: 1500ms
+      phone-fail-threshold: 3   # failed logins for one phone ...
+      phone-window: 15m         # ... within 15 minutes -> CAPTCHA first
+      ip-fail-threshold: 10     # failed logins from one address ...
+      ip-window: 10m            # ... within 10 minutes -> CAPTCHA first
+    user-bloom-filter:
+      capacity: 10000000        # 10 M users at 0.1% false positives: ~18 MB in Redis
+      error-rate: 0.001
+
 server:
   port: 8080
   shutdown: graceful
+  # Envoy appends the real client address to X-Forwarded-For. "native" makes
+  # Tomcat read it from there (trusting only private-network proxies such as
+  # Envoy), so request.getRemoteAddr() is the client, not Envoy.
+  forward-headers-strategy: native
   tomcat:
     # Keep an idle connection from Envoy open for 75 s. Envoy closes idle
     # connections after 60 s (infra/envoy/envoy.yaml); the side that closes

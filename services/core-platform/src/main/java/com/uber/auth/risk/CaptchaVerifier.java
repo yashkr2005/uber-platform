@@ -1,0 +1,65 @@
+package com.uber.auth.risk;
+
+import com.uber.auth.AuthProperties;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.stereotype.Component;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+
+import java.net.http.HttpClient;
+
+/**
+ * Checks a Cloudflare Turnstile token with Cloudflare's siteverify API. Each token
+ * is single-use and short-lived; Cloudflare enforces both.
+ *
+ * <p>Fails closed: if Cloudflare is slow (over the timeout, 1.5 s by default) or
+ * unreachable, the answer is "not verified". Only logins that already look
+ * suspicious get here, so blocking them for a moment is the safe side.
+ */
+@Component
+public class CaptchaVerifier {
+
+    private static final Logger log = LoggerFactory.getLogger(CaptchaVerifier.class);
+
+    private final RestClient client;
+    private final AuthProperties.Captcha config;
+
+    public CaptchaVerifier(AuthProperties properties, RestClient.Builder builder) {
+        this.config = properties.captcha();
+        HttpClient http = HttpClient.newBuilder().connectTimeout(config.timeout()).build();
+        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(http);
+        requests.setReadTimeout(config.timeout());
+        this.client = builder.requestFactory(requests).build();
+    }
+
+    record SiteVerifyResponse(boolean success) {
+    }
+
+    public boolean verify(String token, String clientAddress) {
+        if (token == null || token.isBlank() || token.length() > 2048) {
+            return false;
+        }
+        MultiValueMap<String, String> form = new LinkedMultiValueMap<>();
+        form.add("secret", config.secretKey());
+        form.add("response", token);
+        form.add("remoteip", clientAddress);
+        try {
+            SiteVerifyResponse response = client.post()
+                    .uri(config.verifyUrl())
+                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                    .body(form)
+                    .retrieve()
+                    .body(SiteVerifyResponse.class);
+            return response != null && response.success();
+        } catch (RestClientException e) {
+            // Only the error type: a message could echo the request.
+            log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("captcha_verify_unavailable");
+            return false;
+        }
+    }
+}
