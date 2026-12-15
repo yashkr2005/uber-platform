@@ -1,0 +1,508 @@
+package com.uber.auth;
+
+import com.nimbusds.jose.JWSVerifier;
+import com.nimbusds.jose.crypto.RSASSAVerifier;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.uber.auth.crypto.PiiCipher;
+import com.uber.common.id.UuidV7;
+import com.uber.support.IntegrationTest;
+import com.uber.support.TestKeys;
+import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.persistence.EntityManagerFactory;
+import org.hibernate.SessionFactory;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Date;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Sign-up, login, tokens, step-up CAPTCHA and the cache-penetration shield,
+ * through real HTTP against the running service, PostgreSQL (via PgBouncer)
+ * and Redis. Every test uses its own phone numbers and client addresses, so
+ * the risk counters of one test never affect another.
+ */
+@ExtendWith(OutputCaptureExtension.class)
+class AuthApiIT extends IntegrationTest {
+
+    private static final String PASSWORD = "correct horse battery staple";
+
+    @Autowired
+    JdbcTemplate jdbc;
+
+    @Autowired
+    StringRedisTemplate redis;
+
+    @Autowired
+    PiiCipher pii;
+
+    @Autowired
+    com.uber.auth.user.UserIdBloomFilter bloom;
+
+    @Autowired
+    MeterRegistry meters;
+
+    @Autowired
+    EntityManagerFactory entityManagerFactory;
+
+    @Value("${local.server.port}")
+    int port;
+
+    private final HttpClient http = HttpClient.newHttpClient();
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    // --- Sign-up ---------------------------------------------------------------
+
+    @Test
+    void signUpStoresOnlyProtectedPhoneDataAndAnArgon2idHash() throws Exception {
+        String phone = newPhone();
+        HttpResponse<String> response = post("/api/v1/auth/register", Map.of(
+                "phone", spaced(phone), "fullName", "Asha Rao", "password", PASSWORD, "cityId", "blr",
+                "role", "ADMIN"), newAddress());   // "role" must be ignored (mass assignment)
+
+        assertThat(response.statusCode()).isEqualTo(201);
+        JsonNode body = json.readTree(response.body());
+        UUID id = UUID.fromString(body.path("userId").asString());
+        assertThat(id.version()).as("UUIDv7").isEqualTo(7);
+        assertThat(body.path("role").asString()).isEqualTo("RIDER");
+        assertThat(body.path("tokenType").asString()).isEqualTo("Bearer");
+        assertThat(body.path("expiresIn").asLong()).isEqualTo(900);
+
+        Map<String, Object> row = jdbc.queryForMap(
+                "SELECT role, phone_hash, phone_encrypted, pii_key_version, password_hash, city_id FROM users WHERE id = ?", id);
+        assertThat(row.get("role")).isEqualTo("RIDER");
+        assertThat(row.get("city_id")).isEqualTo("BLR");
+        assertThat(row.get("phone_hash")).as("HMAC with the pepper, of the normalized number")
+                .isEqualTo(hmac(phone)).isNotEqualTo(sha256(phone));
+        byte[] sealed = (byte[]) row.get("phone_encrypted");
+        assertThat(new String(sealed, StandardCharsets.ISO_8859_1)).as("no plaintext digits in the column")
+                .doesNotContain(phone.substring(1));
+        assertThat(pii.decrypt(sealed, id)).isEqualTo(phone);
+        assertThat(((Number) row.get("pii_key_version")).intValue()).isEqualTo(1);
+        assertThat((String) row.get("password_hash")).startsWith("$argon2id$v=19$m=19456,t=2,p=1$");
+
+        HttpResponse<String> again = post("/api/v1/auth/register", Map.of(
+                "phone", phone, "fullName", "Someone Else", "password", PASSWORD, "cityId", "BLR"), newAddress());
+        assertThat(again.statusCode()).as("same number in another format is the same account").isEqualTo(409);
+        assertThat(code(again)).isEqualTo("ACCOUNT_ALREADY_EXISTS");
+    }
+
+    @Test
+    void badSignUpsAreRefusedWithoutEchoingTheInput() throws Exception {
+        HttpResponse<String> noPlus = post("/api/v1/auth/register", Map.of(
+                "phone", "919876543210", "fullName", "Asha", "password", PASSWORD, "cityId", "BLR"), newAddress());
+        assertThat(noPlus.statusCode()).isEqualTo(400);
+        assertThat(code(noPlus)).isEqualTo("INVALID_PHONE");
+
+        String secretPassword = "short7!";
+        HttpResponse<String> weak = post("/api/v1/auth/register", Map.of(
+                "phone", newPhone(), "fullName", "Asha\nINFO fake log line", "password", secretPassword, "cityId", "B"),
+                newAddress());
+        assertThat(weak.statusCode()).isEqualTo(400);
+        assertThat(code(weak)).isEqualTo("VALIDATION_FAILED");
+        assertThat(weak.headers().firstValue("Content-Type")).hasValue("application/problem+json");
+        assertThat(json.readTree(weak.body()).path("fields").toString())
+                .contains("password", "fullName", "cityId");
+        assertThat(weak.body()).as("the rejected values are never echoed").doesNotContain(secretPassword, "fake log line");
+        assertThat(json.readTree(weak.body()).path("request_id").asString()).isNotBlank();
+    }
+
+    // --- Login and tokens --------------------------------------------------------
+
+    @Test
+    void loginIssuesTokensSignedWithThePublishedKey() throws Exception {
+        String phone = newPhone();
+        UUID id = register(phone);
+
+        JsonNode tokens = json.readTree(login(phone, PASSWORD, newAddress(), null).body());
+        SignedJWT access = SignedJWT.parse(tokens.path("accessToken").asString());
+
+        HttpResponse<String> jwksResponse = get("/.well-known/jwks.json", null);
+        assertThat(jwksResponse.statusCode()).isEqualTo(200);
+        assertThat(jwksResponse.body()).as("public key only").doesNotContain("\"d\"", "\"p\"", "\"q\"");
+        RSAKey published = (RSAKey) JWKSet.parse(jwksResponse.body()).getKeys().getFirst();
+
+        assertThat(access.getHeader().getAlgorithm().getName()).isEqualTo("RS256");
+        assertThat(access.getHeader().getKeyID()).isEqualTo(published.getKeyID());
+        JWSVerifier verifier = new RSASSAVerifier(published.toRSAPublicKey());
+        assertThat(access.verify(verifier)).isTrue();
+
+        JWTClaimsSet claims = access.getJWTClaimsSet();
+        assertThat(claims.getIssuer()).isEqualTo("uber-platform");
+        assertThat(claims.getAudience()).containsExactly("uber-apps");
+        assertThat(claims.getSubject()).isEqualTo(id.toString());
+        assertThat(claims.getStringClaim("role")).isEqualTo("RIDER");
+        assertThat(Duration.between(claims.getIssueTime().toInstant(), claims.getExpirationTime().toInstant()))
+                .isEqualTo(Duration.ofMinutes(15));
+        assertThat(claims.toString()).as("no personal data in the token").doesNotContain(phone, "Asha");
+    }
+
+    @Test
+    void protectedEndpointsNeedAValidToken() throws Exception {
+        String phone = newPhone();
+        UUID id = register(phone);
+        String path = "/api/v1/users/" + id;
+        JWTClaimsSet valid = new JWTClaimsSet.Builder()
+                .issuer("uber-platform").audience("uber-apps").subject(id.toString()).claim("role", "RIDER")
+                .issueTime(new Date()).expirationTime(Date.from(Instant.now().plusSeconds(300))).build();
+
+        HttpResponse<String> none = get(path, null);
+        assertThat(none.statusCode()).isEqualTo(401);
+        assertThat(code(none)).isEqualTo("UNAUTHENTICATED");
+        assertThat(none.headers().firstValue("WWW-Authenticate")).hasValueSatisfying(h -> assertThat(h).startsWith("Bearer"));
+
+        assertThat(get(path, TestKeys.sign(KEYS.stranger(), valid)).statusCode()).as("signed by another key").isEqualTo(401);
+        assertThat(get(path, TestKeys.sign(KEYS.signing(), new JWTClaimsSet.Builder(valid)
+                .expirationTime(Date.from(Instant.now().minusSeconds(120))).build())).statusCode()).as("expired").isEqualTo(401);
+        assertThat(get(path, TestKeys.sign(KEYS.signing(), new JWTClaimsSet.Builder(valid)
+                .audience("someone-else").build())).statusCode()).as("other audience").isEqualTo(401);
+        assertThat(get(path, TestKeys.sign(KEYS.signing(), new JWTClaimsSet.Builder(valid)
+                .issuer("evil").build())).statusCode()).as("other issuer").isEqualTo(401);
+        String unsigned = new com.nimbusds.jwt.PlainJWT(valid).serialize();
+        assertThat(get(path, unsigned).statusCode()).as("alg=none").isEqualTo(401);
+
+        HttpResponse<String> ok = get(path, TestKeys.sign(KEYS.signing(), valid));
+        assertThat(ok.statusCode()).isEqualTo(200);
+        JsonNode profile = json.readTree(ok.body());
+        assertThat(profile.path("displayName").asString()).as("first name only").isEqualTo("Asha");
+        assertThat(ok.body()).doesNotContain("Rao", phone, "password", "phone");
+    }
+
+    // --- Cache-penetration shield ------------------------------------------------
+
+    @Test
+    void unknownUserIdsAreAnsweredWithoutTheDatabase() throws Exception {
+        String token = accessToken(newPhone());
+        awaitBloomFilter();
+        long statements = statements();
+        double rejected = lookups("bloom_rejected");
+
+        for (int i = 0; i < 20; i++) {
+            HttpResponse<String> response = get("/api/v1/users/" + UuidV7.next(), token);
+            assertThat(response.statusCode()).isEqualTo(404);
+            assertThat(code(response)).isEqualTo("USER_NOT_FOUND");
+        }
+
+        assertThat(statements()).as("no SQL for 20 made-up IDs").isEqualTo(statements);
+        assertThat(lookups("bloom_rejected") - rejected).isEqualTo(20);
+    }
+
+    @Test
+    void aBloomFalsePositiveCostsOneQueryThenTheNullMarkerAnswers() throws Exception {
+        String token = accessToken(newPhone());
+        awaitBloomFilter();
+        UUID ghost = UuidV7.next();
+        bloom.add(ghost);   // in the filter, not in the database: exactly what a false positive is
+
+        long before = statements();
+        assertThat(get("/api/v1/users/" + ghost, token).statusCode()).isEqualTo(404);
+        long afterFirst = statements();
+        assertThat(get("/api/v1/users/" + ghost, token).statusCode()).isEqualTo(404);
+        assertThat(get("/api/v1/users/" + ghost, token).statusCode()).isEqualTo(404);
+
+        assertThat(afterFirst - before).as("first lookup asks the database once").isEqualTo(1);
+        assertThat(statements()).as("then the NULL marker answers").isEqualTo(afterFirst);
+        assertThat(redis.opsForValue().get("cache:user:" + ghost)).isEqualTo("NULL");
+        assertThat(redis.getExpire("cache:user:" + ghost)).isBetween(1L, 60L);
+    }
+
+    @Test
+    void aNewUserIsInTheFilterRightAfterSignUp() throws Exception {
+        awaitBloomFilter();
+        String phone = newPhone();
+        UUID id = register(phone);
+
+        assertThat(bloomContains(id)).isTrue();
+        assertThat(get("/api/v1/users/" + id, login(phone)).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void aLostBloomFilterFallsBackToTheDatabaseAndIsRebuilt() throws Exception {
+        String phone = newPhone();
+        UUID id = register(phone);
+        String token = login(phone);
+        awaitBloomFilter();
+
+        redis.delete("bf:users");   // what a Redis restart does: the filter is gone
+        assertThat(get("/api/v1/users/" + id, token).statusCode()).as("existing user still found").isEqualTo(200);
+
+        awaitBloomFilter();
+        assertThat(bloomContains(id)).as("rebuilt from PostgreSQL, including this user").isTrue();
+        assertThat(bloomContains(UuidV7.next())).isFalse();
+    }
+
+    // --- Step-up CAPTCHA ---------------------------------------------------------
+
+    @Test
+    void threeWrongPasswordsRequireACaptchaFirst() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String address = newAddress();
+
+        for (int i = 0; i < 3; i++) {
+            HttpResponse<String> wrong = login(phone, "wrong password " + i, address, null);
+            assertThat(wrong.statusCode()).isEqualTo(401);
+            assertThat(code(wrong)).isEqualTo("INVALID_CREDENTIALS");
+        }
+
+        HttpResponse<String> challenged = login(phone, PASSWORD, address, null);
+        assertThat(challenged.statusCode()).as("even the right password needs the CAPTCHA now").isEqualTo(403);
+        assertThat(code(challenged)).isEqualTo("CAPTCHA_REQUIRED");
+        assertThat(login(phone, PASSWORD, address, "forged").statusCode()).isEqualTo(403);
+
+        HttpResponse<String> solved = login(phone, PASSWORD, address, "pass");
+        assertThat(solved.statusCode()).isEqualTo(200);
+        assertThat(TURNSTILE.lastRemoteIp()).as("Cloudflare is told the real client address").isEqualTo(address);
+        assertThat(login(phone, PASSWORD, address, null).statusCode()).as("success clears the phone's counter").isEqualTo(200);
+    }
+
+    @Test
+    void captchaCheckFailsClosedWhenTheProviderIsSlow() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String address = newAddress();
+        for (int i = 0; i < 3; i++) {
+            login(phone, "wrong", address, null);
+        }
+
+        long started = System.nanoTime();
+        HttpResponse<String> response = login(phone, PASSWORD, address, "slow");
+        Duration took = Duration.ofNanos(System.nanoTime() - started);
+
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(took).as("gives up after its 500 ms test timeout, not the 3 s the provider takes").isLessThan(Duration.ofSeconds(2));
+    }
+
+    @Test
+    void theAddressCounterUsesTheRealClientAddress() throws Exception {
+        String busyAddress = newAddress();
+        for (int i = 0; i < 10; i++) {   // 10 different unknown phones from one address
+            assertThat(login(newPhone(), "guess", busyAddress, null).statusCode()).isEqualTo(401);
+        }
+
+        assertThat(code(login(newPhone(), "guess", busyAddress, null))).isEqualTo("CAPTCHA_REQUIRED");
+        assertThat(login(newPhone(), "guess", newAddress(), null).statusCode())
+                .as("another client behind the same proxy is not challenged").isEqualTo(401);
+    }
+
+    @Test
+    void anUnknownPhoneCostsTheSameArgon2idWorkAsAWrongPassword() throws Exception {
+        double before = meters.counter("auth.password.operations", "operation", "verify").count();
+        HttpResponse<String> response = login(newPhone(), PASSWORD, newAddress(), null);
+
+        assertThat(response.statusCode()).isEqualTo(401);
+        assertThat(code(response)).as("same answer as a wrong password").isEqualTo("INVALID_CREDENTIALS");
+        assertThat(meters.counter("auth.password.operations", "operation", "verify").count() - before)
+                .as("one full Argon2id check ran anyway").isEqualTo(1);
+    }
+
+    // --- Refresh-token rotation --------------------------------------------------
+
+    @Test
+    void refreshRotatesAndReuseEndsTheWholeSession() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String first = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
+
+        HttpResponse<String> r1 = refresh(first);
+        assertThat(r1.statusCode()).isEqualTo(200);
+        String second = json.readTree(r1.body()).path("refreshToken").asString();
+        assertThat(second).isNotEqualTo(first);
+        assertThat(json.readTree(r1.body()).path("accessToken").asString()).isNotBlank();
+
+        String sessionKey = "auth:session:" + second.substring(0, 36);
+        assertThat(redis.opsForHash().entries(sessionKey).toString()).as("Redis holds only hashes")
+                .doesNotContain(second, first).contains(sha256(second));
+
+        HttpResponse<String> replay = refresh(first);   // e.g. a thief with a copied token
+        assertThat(replay.statusCode()).isEqualTo(401);
+        assertThat(code(replay)).isEqualTo("REFRESH_TOKEN_REUSED");
+        assertThat(refresh(second).statusCode()).as("the newer token dies too").isEqualTo(401);
+        assertThat(redis.hasKey(sessionKey)).isFalse();
+
+        assertThat(code(refresh("not-a-token"))).isEqualTo("INVALID_REFRESH_TOKEN");
+    }
+
+    @Test
+    void concurrentRefreshesWithOneTokenLetExactlyOneWin() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String token = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
+
+        List<Callable<Integer>> calls = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            calls.add(() -> refresh(token).statusCode());
+        }
+        int wins = 0;
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Future<Integer> f : pool.invokeAll(calls)) {
+                wins += f.get() == 200 ? 1 : 0;
+            }
+        }
+        assertThat(wins).as("the Lua check-and-swap is atomic").isEqualTo(1);
+    }
+
+    @Test
+    void logoutEndsTheSession() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String token = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
+
+        assertThat(post("/api/v1/auth/logout", Map.of("refreshToken", token), newAddress()).statusCode()).isEqualTo(204);
+        assertThat(refresh(token).statusCode()).isEqualTo(401);
+    }
+
+    // --- Log hygiene ---------------------------------------------------------------
+
+    @Test
+    void logsNeverContainPhoneNumbersPasswordsOrTokens(CapturedOutput output) throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String address = newAddress();
+        login(phone, "a wrong password", address, null);
+        JsonNode tokens = json.readTree(login(phone, PASSWORD, address, null).body());
+        refresh(tokens.path("refreshToken").asString());
+
+        assertThat(output.getAll())
+                .contains("user_registered", "user_logged_in", "login_failed")
+                .doesNotContain(phone, phone.substring(1), PASSWORD, "a wrong password",
+                        tokens.path("accessToken").asString(), tokens.path("refreshToken").asString(), KEYS.phonePepper());
+    }
+
+    // --- helpers -------------------------------------------------------------------
+
+    private UUID register(String phone) throws Exception {
+        HttpResponse<String> response = post("/api/v1/auth/register", Map.of(
+                "phone", phone, "fullName", "Asha Rao", "password", PASSWORD, "cityId", "BLR"), newAddress());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
+        return UUID.fromString(json.readTree(response.body()).path("userId").asString());
+    }
+
+    /** Registers a new user and returns an access token for it. */
+    private String accessToken(String phone) throws Exception {
+        register(phone);
+        return login(phone);
+    }
+
+    /** Logs an existing user in and returns the access token. */
+    private String login(String phone) throws Exception {
+        return json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("accessToken").asString();
+    }
+
+    private HttpResponse<String> login(String phone, String password, String clientAddress, String captchaToken) throws Exception {
+        HttpRequest.Builder request = jsonPost("/api/v1/auth/login", Map.of("phone", phone, "password", password), clientAddress);
+        if (captchaToken != null) {
+            request.header("X-Captcha-Token", captchaToken);
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> refresh(String refreshToken) throws Exception {
+        return post("/api/v1/auth/refresh", Map.of("refreshToken", refreshToken), newAddress());
+    }
+
+    private HttpResponse<String> post(String path, Map<String, String> body, String clientAddress) throws Exception {
+        return http.send(jsonPost(path, body, clientAddress).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** X-Forwarded-For as Envoy sends it; the app trusts it from a private-network proxy (here: localhost). */
+    private HttpRequest.Builder jsonPost(String path, Map<String, String> body, String clientAddress) {
+        return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("X-Forwarded-For", clientAddress)
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+    }
+
+    private HttpResponse<String> get(String path, String bearer) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .timeout(Duration.ofSeconds(10));
+        if (bearer != null) {
+            request.header("Authorization", "Bearer " + bearer);
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String code(HttpResponse<String> response) {
+        return json.readTree(response.body()).path("code").asString();
+    }
+
+    private long statements() {
+        return entityManagerFactory.unwrap(SessionFactory.class).getStatistics().getPrepareStatementCount();
+    }
+
+    private double lookups(String result) {
+        return meters.counter("user.profile.lookups", "result", result).count();
+    }
+
+    private boolean bloomContains(UUID id) {
+        return bloom.check(id) == com.uber.auth.user.UserIdBloomFilter.Answer.MAYBE_PRESENT;
+    }
+
+    private void awaitBloomFilter() throws InterruptedException {
+        for (Instant deadline = Instant.now().plusSeconds(15); Instant.now().isBefore(deadline); Thread.sleep(100)) {
+            if (Boolean.TRUE.equals(redis.hasKey("bf:users"))) {
+                return;
+            }
+        }
+        throw new AssertionError("bf:users was not (re)built within 15 s");
+    }
+
+    /** +91 99 and 8 random digits: a new, valid number for every call. */
+    private static String newPhone() {
+        return "+9199" + String.format("%08d", ThreadLocalRandom.current().nextInt(100_000_000));
+    }
+
+    private static String spaced(String phone) {
+        return phone.substring(0, 3) + " " + phone.substring(3, 8) + "-" + phone.substring(8);
+    }
+
+    /** A documentation-range address (TEST-NET-3), new for every call. */
+    private static String newAddress() {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        return "203.0." + random.nextInt(256) + "." + random.nextInt(1, 255);
+    }
+
+    private static String hmac(String phone) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(Base64.getDecoder().decode(KEYS.phonePepper()), "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(phone.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static String sha256(String value) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+}

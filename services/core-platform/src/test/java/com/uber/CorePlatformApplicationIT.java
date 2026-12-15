@@ -6,27 +6,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
-import org.springframework.context.annotation.Import;
 import com.uber.common.db.TripPartitionMaintenance;
+import com.uber.support.IntegrationTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.config.CronTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RestController;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.Network;
-import org.testcontainers.containers.wait.strategy.Wait;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.MountableFile;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -53,60 +42,12 @@ import java.util.concurrent.Future;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Boots the whole service against the production topology, in Docker:
- * <pre>
- *   app queries ──► PgBouncer (infra/pgbouncer.ini, transaction pooling) ──► PostgreSQL 16
- *   Flyway      ─────────────────────────────────────────────────────────► PostgreSQL 16
- * </pre>
+ * The service as a whole: migrations, partitions, PgBouncer prepared statements,
+ * virtual threads, JSON logs and health probes. Containers come from
+ * {@link IntegrationTest}.
  */
-@SpringBootTest(
-        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "management.server.port=0")
-@Import(CorePlatformApplicationIT.ThreadProbeController.class)
-@Testcontainers
 @ExtendWith(OutputCaptureExtension.class)
-class CorePlatformApplicationIT {
-
-    private static final String DB = "uber_core";
-    private static final String USER = "uber_admin";
-    private static final String PASSWORD = "it-" + UUID.randomUUID();
-    private static final Network NETWORK = Network.newNetwork();
-
-    @Container
-    static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16.16-alpine")
-            .withDatabaseName(DB)
-            .withUsername(USER)
-            .withPassword(PASSWORD)
-            .withNetwork(NETWORK)
-            .withNetworkAliases("postgres");   // host name used in infra/pgbouncer.ini
-
-    @Container
-    static final GenericContainer<?> PGBOUNCER = new GenericContainer<>("edoburu/pgbouncer:v1.23.1-p0")
-            .dependsOn(POSTGRES)
-            .withNetwork(NETWORK)
-            .withEnv("DB_USER", USER)
-            .withEnv("DB_PASSWORD", PASSWORD)
-            .withEnv("AUTH_TYPE", "scram-sha-256")
-            .withEnv("PGPASSWORD", PASSWORD)   // lets the test's psql log in to the admin console
-            .withCopyFileToContainer(
-                    MountableFile.forHostPath("../../infra/pgbouncer.ini", 0644),
-                    "/etc/pgbouncer/pgbouncer.ini")
-            .withExposedPorts(5432)
-            .waitingFor(Wait.forListeningPort());
-
-    @DynamicPropertySource
-    static void databaseProperties(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", () -> pgBouncerUrl(DB));
-        registry.add("spring.datasource.username", () -> USER);
-        registry.add("spring.datasource.password", () -> PASSWORD);
-        registry.add("spring.flyway.url", POSTGRES::getJdbcUrl);
-        registry.add("spring.flyway.user", () -> USER);
-        registry.add("spring.flyway.password", () -> PASSWORD);
-    }
-
-    private static String pgBouncerUrl(String database) {
-        return "jdbc:postgresql://%s:%d/%s".formatted(PGBOUNCER.getHost(), PGBOUNCER.getMappedPort(5432), database);
-    }
+class CorePlatformApplicationIT extends IntegrationTest {
 
     @Autowired
     JdbcTemplate jdbc;
@@ -301,7 +242,8 @@ class CorePlatformApplicationIT {
         assertThat(liveness.path("components").has("db")).as("liveness must not depend on the DB").isFalse();
 
         assertThat(get(serverPort, "/actuator/health", null).statusCode())
-                .as("public port does not expose actuator").isEqualTo(404);
+                .as("public port does not expose actuator (anonymous calls get 401 before any routing)")
+                .isEqualTo(401);
     }
 
     // --- Settings Envoy relies on (infra/envoy/envoy.yaml) ----------------------
@@ -345,14 +287,5 @@ class CorePlatformApplicationIT {
             Thread.sleep(50);
         }
         throw new AssertionError("no JSON log line with message=" + message + " and request_id=" + requestId);
-    }
-
-    /** Test-only endpoint: reports whether the request was served on a virtual thread. */
-    @RestController
-    static class ThreadProbeController {
-        @GetMapping("/__it/thread")
-        String thread() {
-            return Thread.currentThread().isVirtual() ? "virtual" : "platform";
-        }
     }
 }

@@ -1,0 +1,134 @@
+package com.uber.support;
+
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestComponent;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.annotation.Order;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.lifecycle.Startables;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.MountableFile;
+
+import java.util.UUID;
+
+/**
+ * Base for integration tests: the whole service against the production topology,
+ * in Docker, started once per test run and shared by every test class (one
+ * Spring context, one set of containers):
+ * <pre>
+ *   app queries ──► PgBouncer (infra/pgbouncer.ini, transaction pooling) ──► PostgreSQL 16
+ *   Flyway      ─────────────────────────────────────────────────────────► PostgreSQL 16
+ *   app         ──► Redis Stack (with RedisBloom, same image as infra/docker-compose.yml)
+ *   app         ──► FakeTurnstile (stands in for Cloudflare)
+ * </pre>
+ */
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {
+                "management.server.port=0",
+                "spring.jpa.properties.hibernate.generate_statistics=true",
+                "uber.auth.captcha.timeout=500ms",
+        })
+@Import(IntegrationTest.TestEndpoints.class)
+public abstract class IntegrationTest {
+
+    protected static final String DB = "uber_core";
+    protected static final String USER = "uber_admin";
+    protected static final String PASSWORD = "it-" + UUID.randomUUID();
+    private static final Network NETWORK = Network.newNetwork();
+
+    protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16.16-alpine")
+            .withDatabaseName(DB)
+            .withUsername(USER)
+            .withPassword(PASSWORD)
+            .withNetwork(NETWORK)
+            .withNetworkAliases("postgres");   // host name used in infra/pgbouncer.ini
+
+    protected static final GenericContainer<?> PGBOUNCER = new GenericContainer<>("edoburu/pgbouncer:v1.23.1-p0")
+            .dependsOn(POSTGRES)
+            .withNetwork(NETWORK)
+            .withEnv("DB_USER", USER)
+            .withEnv("DB_PASSWORD", PASSWORD)
+            .withEnv("AUTH_TYPE", "scram-sha-256")
+            .withEnv("PGPASSWORD", PASSWORD)   // lets tests' psql log in to the admin console
+            .withCopyFileToContainer(
+                    MountableFile.forHostPath("../../infra/pgbouncer.ini", 0644),
+                    "/etc/pgbouncer/pgbouncer.ini")
+            .withExposedPorts(5432)
+            .waitingFor(Wait.forListeningPort());
+
+    protected static final GenericContainer<?> REDIS = new GenericContainer<>("redis/redis-stack-server:7.4.0-v0")
+            .withExposedPorts(6379)
+            .waitingFor(Wait.forLogMessage(".*Ready to accept connections.*", 1));
+
+    protected static final FakeTurnstile TURNSTILE = FakeTurnstile.start();
+    protected static final TestKeys KEYS = TestKeys.generate();
+
+    static {
+        // Started once for the whole run; Testcontainers removes them when the JVM exits.
+        Startables.deepStart(POSTGRES, PGBOUNCER, REDIS).join();
+    }
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> pgBouncerUrl(DB));
+        registry.add("spring.datasource.username", () -> USER);
+        registry.add("spring.datasource.password", () -> PASSWORD);
+        registry.add("spring.flyway.url", POSTGRES::getJdbcUrl);
+        registry.add("spring.flyway.user", () -> USER);
+        registry.add("spring.flyway.password", () -> PASSWORD);
+        registry.add("spring.data.redis.host", REDIS::getHost);
+        registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
+        registry.add("uber.auth.jwt-private-key", KEYS::signingKeyPkcs8);
+        registry.add("uber.auth.phone-pepper", KEYS::phonePepper);
+        registry.add("uber.auth.pii-key", KEYS::piiKey);
+        registry.add("uber.auth.captcha.secret-key", () -> FakeTurnstile.SECRET);
+        registry.add("uber.auth.captcha.verify-url", TURNSTILE::verifyUrl);
+    }
+
+    protected static String pgBouncerUrl(String database) {
+        return "jdbc:postgresql://%s:%d/%s".formatted(PGBOUNCER.getHost(), PGBOUNCER.getMappedPort(5432), database);
+    }
+
+    /** Test-only endpoints, open without a token (they exist only in tests). */
+    @TestConfiguration
+    public static class TestEndpoints {
+
+        @Bean
+        @Order(0)
+        SecurityFilterChain testEndpointsAreOpen(HttpSecurity http) throws Exception {
+            return http.securityMatcher("/__it/**")
+                    .authorizeHttpRequests(requests -> requests.anyRequest().permitAll())
+                    .build();
+        }
+
+        @Bean
+        ThreadProbeController threadProbeController() {
+            return new ThreadProbeController();
+        }
+    }
+
+    /**
+     * Reports whether the request was served on a virtual thread. @TestComponent
+     * keeps component scanning (which also sees test classes under com.uber) from
+     * registering it a second time next to the @Bean above.
+     */
+    @TestComponent
+    @RestController
+    public static class ThreadProbeController {
+        @GetMapping("/__it/thread")
+        String thread() {
+            return Thread.currentThread().isVirtual() ? "virtual" : "platform";
+        }
+    }
+}
