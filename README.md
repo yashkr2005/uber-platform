@@ -27,6 +27,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
  Jaeger collects traces from both services (OTLP).
 ```
 
+- **Envoy** is the only way in for the apps (:8000): `/api/*` goes to core-platform, `/ws/*` to location-gateway, everything else gets 404. It sheds overload, ejects failing pods and cuts off hung requests before they reach the database (see [Envoy](#envoy-edge-proxy)).
 - **PostgreSQL** is the source of truth. Schema changes are Flyway migrations (`V1__…`, `V2__…`), never hand-edited tables.
 - **PgBouncer** (transaction pooling, SCRAM-SHA-256) sits in front of Postgres so thousands of app connections share a small pool. Flyway and admin tools connect to Postgres directly.
 - **Kafka** carries events. Topics are created explicitly at startup; auto-create is off, so a typo in a topic name fails instead of creating a new topic.
@@ -54,6 +55,7 @@ Requirements: Docker Desktop and `make`. Java, Maven and Go are not needed on yo
 make up          # creates infra/.env with a random password, starts the stack, waits until healthy
 make check       # verifies every service: logins, auth, topics, ports
 make db-verify   # runs all migrations + guardrail tests in a transaction that is rolled back
+make edge-verify # tests infra/envoy/envoy.yaml in a real Envoy against stub backends
 make core-test   # builds core-platform, runs unit tests + integration tests (real Postgres + PgBouncer)
 make core-run    # runs core-platform on the stack: API on :8080, health on :8081 (Ctrl+C stops it)
 make proto-lint      # checks the .proto contracts against Buf's style rules
@@ -67,8 +69,9 @@ make help        # lists all commands
 Try it while `make core-run` is running:
 
 ```bash
-curl -i -H 'X-Request-Id: my-test-1' http://localhost:8080/api/v1/ping   # 404 for now; the ID comes back in X-Request-Id
+curl -i -H 'X-Request-Id: my-test-1' http://localhost:8000/api/v1/ping   # through Envoy: 404 for now; the ID comes back in X-Request-Id
 curl http://localhost:8081/actuator/health                                # {"status":"UP", "components":{"db":{"status":"UP"}, ...}}
+docker logs uber-envoy 2>/dev/null | tail -1                              # Envoy's JSON line with the same request_id (written every 10 s)
 ```
 
 All ports are bound to `127.0.0.1` only:
@@ -81,7 +84,9 @@ All ports are bound to `127.0.0.1` only:
 | Kafka | 9092 |
 | Jaeger UI | 16686 |
 | OTLP gRPC / HTTP | 4317 / 4318 |
-| core-platform API | 8080 |
+| Envoy: entry point for the apps | 8000 |
+| Envoy admin (stats, clusters) | 9901 |
+| core-platform API (direct, bypassing Envoy) | 8080 |
 | core-platform health / probes | 8081 |
 
 ## Secrets
@@ -121,6 +126,22 @@ Rules for changing a contract (`make proto-lint` and `make proto-breaking` enfor
 
 Contract tests run the generated code over a real in-memory gRPC connection in both languages (`internal/contract` in Go with bufconn, `LocationGatewayContractTest` in Java with the in-process transport): fields arrive unchanged, nanosecond timestamps survive, an expired deadline stops the call and the server's work, unset enums read as `UNSPECIFIED`, unknown fields survive, and `ride_pin` keeps its marker.
 
+## Envoy (edge proxy)
+
+`infra/envoy/envoy.yaml`, Envoy 1.40. Backends are found by name on the Docker network (`core-platform`, `location-gateway`), as a Kubernetes Service name would be; until they run, Envoy answers 503.
+
+- **Routing:** `/api/*` → core-platform :8080 (REST), `/ws/*` → location-gateway :8090 (WebSockets only there). Anything else, including `/actuator`, gets 404 from Envoy itself.
+- **Load balancing:** `STRICT_DNS` makes every pod behind the name a backend; "least request, power of two choices" sends each request (or new WebSocket) to the less busy of two random pods.
+- **Circuit breaker:** at most 256 requests in flight to core-platform; the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
+- **Outlier detection:** a pod that returns 5 errors in a row is ejected for 30 s (never more than half the pods).
+- **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform's own DB wait is shorter (2 s), so it normally answers first. Envoy closes idle backend connections after 60 s, before Tomcat (75 s), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
+- **Retries:** once, only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice.
+- **Untrusted clients:** every client is treated as external: its `x-envoy-*` headers (e.g. a longer timeout) are stripped and a faked `X-Forwarded-For` is ignored. Paths are cleaned before routing (`/api/../actuator` → 404), header names with underscores are refused, headers must arrive within 10 s, and open connections are capped at 60,000.
+- **Request IDs:** the app's `X-Request-Id` is kept (or a UUID created) and returned on every answer, so Envoy's and core-platform's log lines share one `request_id`.
+- **Access log:** one JSON line per request with the same field names as core-platform, plus `upstream_cluster`, `upstream_host` and `response_flags` (`UO` overflow, `UT` timeout, `UH` no healthy backend, `NR` no route). Never the query string, headers or body.
+
+`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with two stub backends behind it (one can be slow or fail on purpose), and checks every rule above: 36 checks, including 500 simultaneous requests against the circuit breaker and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these limits loaded.
+
 ## Database tests
 
 `scripts/db/verify-migrations.sh` applies every migration into a temporary schema, runs the SQL tests in `services/core-platform/src/test/resources/db/verify/`, then rolls everything back. The tests check behavior, not just that the SQL parses:
@@ -134,6 +155,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, Prometheus, OSRM
 scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks
+scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations; gen/ holds the generated gRPC code
@@ -149,4 +171,5 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 3 | Trips, ledger and outbox schema (V2) | Done |
 | 4 | Spring Boot bootstrap: Flyway on startup, PgBouncer pool, virtual threads, JSON logs, health probes | Done |
 | 5 | gRPC contracts: dispatch.v1 proto, Buf lint and breaking checks, generated Go and Java code, contract tests | Done |
-| 6+ | Services, dispatch, payments, observability | Planned |
+| 6 | Envoy edge proxy: routing, load balancing, circuit breaker, outlier detection, timeouts, JSON access log, edge tests | Done |
+| 7+ | Rate limiting, services, dispatch, payments, observability | Planned |
