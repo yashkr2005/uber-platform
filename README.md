@@ -69,9 +69,14 @@ make help        # lists all commands
 Try it while `make core-run` is running:
 
 ```bash
-curl -i -H 'X-Request-Id: my-test-1' http://localhost:8000/api/v1/ping   # through Envoy: 404 for now; the ID comes back in X-Request-Id
-curl http://localhost:8081/actuator/health                                # {"status":"UP", "components":{"db":{"status":"UP"}, ...}}
-docker logs uber-envoy 2>/dev/null | tail -1                              # Envoy's JSON line with the same request_id (written every 10 s)
+# sign up, then log in (through Envoy); the answer holds an access token and a refresh token
+curl -s -X POST http://localhost:8000/api/v1/auth/register -H 'Content-Type: application/json' \
+  -d '{"phone":"+919876543210","fullName":"Asha Rao","password":"correct horse battery staple","cityId":"BLR"}'
+curl -s -X POST http://localhost:8000/api/v1/auth/login -H 'Content-Type: application/json' \
+  -d '{"phone":"+919876543210","password":"correct horse battery staple"}'
+curl -i http://localhost:8000/api/v1/users/<userId> -H 'Authorization: Bearer <accessToken>'   # 401 without a token
+curl http://localhost:8081/actuator/health                                # {"status":"UP", "components":{"db":..., "redis":...}}
+docker logs uber-envoy 2>/dev/null | tail -1                              # Envoy's JSON line for the last request (written every 10 s)
 ```
 
 All ports are bound to `127.0.0.1` only:
@@ -91,7 +96,7 @@ All ports are bound to `127.0.0.1` only:
 
 ## Secrets
 
-- Real credentials live only in `infra/.env`, which is git-ignored. `make env` generates it with a random password.
+- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
 - `infra/.env.example` documents the variables with a placeholder value.
 - Docker Compose refuses to start if a required variable is missing.
 
@@ -104,7 +109,17 @@ All ports are bound to `127.0.0.1` only:
 - **Health** is on a separate port (8081) that is never routed publicly. `/actuator/health/liveness` does not check the database, so a DB outage does not restart every pod; `/actuator/health/readiness` does, so traffic stops going to a pod that has lost its DB.
 - **Shutdown** is graceful: on SIGTERM it waits up to 30 s for in-flight requests.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
-- **Config** has no secrets: `DB_PASSWORD` comes from the environment (the app refuses to start without it). The `local` profile reads `infra/.env`.
+- **Config** has no secrets: `DB_PASSWORD` and the auth secrets come from the environment (the app refuses to start without them). The `local` profile reads `infra/.env`.
+
+## Accounts and tokens (`com.uber.auth`)
+
+- **Sign-up** (`POST /api/v1/auth/register`): the phone number is normalized (`+91 98765-43210` → `+919876543210`), stored as an HMAC-SHA256 with a secret pepper (`phone_hash`, for lookups) and as AES-256-GCM ciphertext bound to the user's ID (`phone_encrypted`, for later SMS/calls); never in plain text. Passwords are Argon2id (19 MiB, 2 passes, OWASP), with at most one hash per CPU at a time (else 503 `AUTH_BUSY`), so a login flood cannot exhaust memory. Public sign-up always creates a RIDER: request bodies are records, so extra fields such as `role` are ignored.
+- **Login** (`POST /api/v1/auth/login`): an unknown phone, a wrong password and a disabled account get the same 401 after the same Argon2id work, so neither the answer nor its timing reveals who has an account. After 3 failures for one phone (15 min) or 10 from one client address (10 min), the next login needs a Cloudflare Turnstile token in `X-Captcha-Token` (403 `CAPTCHA_REQUIRED` otherwise); the check times out after 1.5 s and then refuses. The client address is the real one: Envoy appends it to `X-Forwarded-For`, which Tomcat trusts from private-network proxies only.
+- **Access tokens**: RS256 JWTs valid for 15 minutes (`iss`, `aud`, `sub`, `role`, `city_id`), signed with a key from the environment and named by `kid`. The public key is at `GET /.well-known/jwks.json` for Envoy and the Go gateway (Day 9). Every other endpoint requires a valid token: right key, issuer, audience, not expired.
+- **Refresh tokens** (`POST /api/v1/auth/refresh`, `/logout`): opaque, valid for 7 days of inactivity, swapped on every use. Redis keeps only a hash of the current token per session; presenting an older token of the session (a stolen copy) ends the whole session, thief included. The check-and-swap is one Lua script, so two refreshes at once cannot both win.
+- **Cache-penetration shield** (`GET /api/v1/users/{id}`): a RedisBloom filter of live user IDs answers "no such user" for made-up IDs without touching the cache or PostgreSQL; a "NULL" marker (60 s) absorbs the filter's rare false positives. If Redis loses the filter, lookups go to PostgreSQL and the filter is rebuilt from it in the background (one pod at a time). Counted in the metric `user.profile.lookups`, not logged.
+- **Errors** are `application/problem+json` with a stable `code` and the `request_id`; validation errors list the fields, never the rejected values.
+- **Logs** carry user IDs only: never phone numbers, names, passwords or tokens (an integration test checks the log output).
 
 ## gRPC contracts (`api/proto`)
 
@@ -132,7 +147,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 
 - **Routing:** `/api/*` → core-platform :8080 (REST), `/ws/*` → location-gateway :8090 (WebSockets only there). Anything else, including `/actuator`, gets 404 from Envoy itself.
 - **Rate limiting:** each client address has its own token bucket: bursts of 200 requests, then 100 per second. Over that: 429 with `x-ratelimit-limit`, `-remaining` and `-reset`, so the app knows when to retry. One busy or hostile client uses up only its own budget. Generous on purpose, because many phones can share one carrier address; per-user limits follow once logins exist (Day 8). Buckets live in each Envoy pod.
-- **ID checks:** `/api/v1/trips/{id}` and `/api/v1/drivers/{id}` must carry a UUID; anything else (`abc123`, `1' OR 1=1`) gets 400 `INVALID_ID_FORMAT` from Envoy and never costs a cache or database lookup. Done by route matching (RE2 regex, linear time), not a script.
+- **ID checks:** `/api/v1/trips/{id}`, `/api/v1/drivers/{id}` and `/api/v1/users/{id}` must carry a UUID; anything else (`abc123`, `1' OR 1=1`) gets 400 `INVALID_ID_FORMAT` from Envoy and never costs a cache or database lookup. Done by route matching (RE2 regex, linear time), not a script.
 - **Load balancing:** `STRICT_DNS` makes every pod behind the name a backend; "least request, power of two choices" sends each request (or new WebSocket) to the less busy of two random pods.
 - **Circuit breaker:** at most 256 requests in flight to core-platform; the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
 - **Outlier detection:** a pod that returns 5 errors in a row is ejected for 30 s (never more than half the pods).
@@ -142,7 +157,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Request IDs:** the app's `X-Request-Id` is kept if it is 1–64 letters, digits or `. _ : -` (the same rule as core-platform), refused with 400 otherwise, and created as a UUID when missing. It is returned on every answer, so Envoy's and core-platform's log lines always share one `request_id`.
 - **Access log:** one JSON line per request with the same field names as core-platform, plus `upstream_cluster`, `upstream_host`, `upstream_attempts`, `response_flags` (`RL` rate limited, `UO` overflow, `UT` timeout, `UH` no healthy backend, `NR` no route) and `edge_rejected` (which edge rule refused the request). Never the query string, headers or body.
 
-`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose or refuse connections) and two client addresses in front, and checks every rule above: 62 checks, including 300 simultaneous requests against the circuit breaker, one client flooding while another is unaffected, retries while a pod refuses connections, and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
+`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose or refuse connections) and two client addresses in front, and checks every rule above: 64 checks, including 300 simultaneous requests against the circuit breaker, one client flooding while another is unaffected, retries while a pod refuses connections, and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
 
 ## Database tests
 
@@ -175,4 +190,5 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 5 | gRPC contracts: dispatch.v1 proto, Buf lint and breaking checks, generated Go and Java code, contract tests | Done |
 | 6 | Envoy edge proxy: routing, load balancing, circuit breaker, outlier detection, timeouts, JSON access log, edge tests | Done |
 | 7 | Envoy: per-client rate limiting, 20% retry budget, UUID and request-ID checks at the edge | Done |
-| 8+ | Auth, services, dispatch, payments, observability | Planned |
+| 8 | Accounts and tokens: Argon2id, RS256 JWT + rotating refresh tokens, encrypted phone numbers, step-up CAPTCHA, RedisBloom shield | Done |
+| 9+ | Envoy JWT check and global rate limits, Go gateway, dispatch, payments, observability | Planned |
