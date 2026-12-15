@@ -5,7 +5,7 @@
 #          (429 when over it), then:
 #            bad X-Request-Id              -> 400 from Envoy
 #            /ws/*                         -> location-gateway  (WebSockets, Go, :8090)
-#            /api/v1/trips|drivers/<id>    -> core-platform if <id> is a UUID, else 400
+#            /api/v1/trips|drivers|users/<id> -> core-platform if <id> is a UUID, else 400
 #            /api/*                        -> core-platform     (REST, Spring Boot, :8080)
 #            anything else -> 404 from Envoy itself (e.g. /actuator is never routed)
 #   :9901  admin: stats, clusters, readiness. Published on 127.0.0.1 only and
@@ -193,8 +193,8 @@ static_resources:
                             timeout: 5s
                             idle_timeout: 65s
 
-                        # IDs in /api/v1/trips/{id}/... and /api/v1/drivers/{id}/...
-                        # must be UUIDs. A valid one goes on like any /api/ call;
+                        # IDs in /api/v1/trips/{id}/..., /api/v1/drivers/{id}/... and
+                        # /api/v1/users/{id}/... must be UUIDs. A valid one goes on like any /api/ call;
                         # anything else (abc123, 1' OR 1=1, made-up IDs from a
                         # scraper) gets 400 from Envoy, so it never costs a Redis
                         # or database lookup. Checked by RE2 route matching, not a
@@ -203,7 +203,7 @@ static_resources:
                         # resource, add it to both patterns.
                         - match:
                             safe_regex:
-                              regex: "^/api/v1/(trips|drivers)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(/.*)?$"
+                              regex: "^/api/v1/(trips|drivers|users)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(/.*)?$"
                           # &core_api names this route action so /api/ below reuses
                           # it unchanged (*core_api), instead of a copy that could drift.
                           route: &core_api
@@ -233,7 +233,7 @@ static_resources:
                                     "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
                               host_selection_retry_max_attempts: 10
                         - match:
-                            safe_regex: { regex: "^/api/v1/(trips|drivers)/[^/]+(/.*)?$" }
+                            safe_regex: { regex: "^/api/v1/(trips|drivers|users)/[^/]+(/.*)?$" }
                           direct_response:
                             status: 400
                             body:

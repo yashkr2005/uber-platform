@@ -136,6 +136,7 @@ func checkTraffic() {
 		"/api/v1/trips/" + strings.ToUpper(uuid7),
 		"/api/v1/trips/" + uuid7 + "/cancel",
 		"/api/v1/drivers/" + uuid7 + "?expand=vehicle",
+		"/api/v1/users/" + uuid7,
 		"/api/v1/trips",
 	} {
 		r := get(edge+path, nil)
@@ -145,6 +146,7 @@ func checkTraffic() {
 		"/api/v1/trips/not-a-uuid",
 		"/api/v1/trips/1%27%20OR%201=1",
 		"/api/v1/drivers/abc123",
+		"/api/v1/users/42",
 		"/api/v1/trips/" + uuid7 + "x",
 	} {
 		r := get(edge+path, nil)
