@@ -30,8 +30,8 @@ GO_TOOLS   := go install $(BUF) && go install $(GEN_GO) && go install $(GEN_GO_G
 help: ## List the commands
 	@grep -E '^[a-z-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "} {printf "  make %-15s %s\n", $$1, $$2}'
 
-env: ## Create infra/.env with a random password (only if missing)
-	@test -f infra/.env || { sed "s/change-me/$$(openssl rand -hex 16)/" infra/.env.example > infra/.env && chmod 600 infra/.env && echo "Created infra/.env"; }
+env: ## Create infra/.env, or add secrets it is missing (never changes existing ones)
+	@scripts/dev/ensure-env.sh
 
 up: env ## Start everything and wait until it is healthy
 	$(COMPOSE) up -d --wait
@@ -76,6 +76,7 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	$(MVN_RUN) -i $$([ -t 0 ] && echo -t) --name uber-core-platform --network $(STACK_NET) --network-alias core-platform \
 	  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
 	  -e SPRING_PROFILES_ACTIVE=local \
+	  -e REDIS_HOST=redis \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
