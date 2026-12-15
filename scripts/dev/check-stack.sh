@@ -84,6 +84,11 @@ http_code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 check "admin reports LIVE" bash -c "curl -fsS http://localhost:9901/ready | grep -qx LIVE"
 check "unknown paths get 404 from Envoy itself" test "$(http_code http://localhost:8000/)" = 404
 check "/actuator is not reachable through the edge" test "$(http_code http://localhost:8000/actuator/health)" = 404
+check "a trip ID that is not a UUID gets 400 from Envoy" test "$(http_code http://localhost:8000/api/v1/trips/not-a-uuid)" = 400
+check "an unsafe X-Request-Id gets 400 from Envoy" bash -c \
+  "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Request-Id: bad id' http://localhost:8000/api/v1/ping)\" = 400 ]"
+check "rate limiting answers with x-ratelimit headers" bash -c \
+  "curl -s -D - -o /dev/null http://localhost:8000/api/v1/ping | grep -qi '^x-ratelimit-limit: 200'"
 check "circuit breaker is loaded (core_platform: 256 requests in flight)" bash -c \
   "curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::default_priority::max_requests::256'"
 

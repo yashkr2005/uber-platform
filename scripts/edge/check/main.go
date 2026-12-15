@@ -27,6 +27,10 @@ import (
 const (
 	edge  = "http://envoy:8000"
 	admin = "http://envoy:9901"
+	// The same Envoy reached over a second Docker network, so these requests
+	// come from another client address (a second user, for the rate limit).
+	edgeB = "http://envoy-b:8000"
+	uuid7 = "01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218"
 )
 
 var passed, failed int
@@ -59,19 +63,20 @@ func main() {
 
 func checkTraffic() {
 	fmt.Println("Startup")
-	expect(waitForBackends(30*time.Second), "Envoy is LIVE and sees 2 core-platform pods and 1 gateway pod",
+	expect(waitForBackends(30*time.Second), "Envoy is LIVE and sees 3 core-platform pods and 1 gateway pod",
 		"admin /clusters never showed them: %.300s", get(admin+"/clusters", nil).body)
 
 	fmt.Println("Routing and load balancing")
 	served := map[string]int{}
-	for range 20 {
+	for range 30 {
 		r := get(edge+"/api/v1/echo", nil)
 		if r.status == 200 && r.header.Get("X-Stub-Port") == "8080" {
 			served[r.header.Get("X-Stub-Instance")]++
 		}
 	}
-	expect(served["a"]+served["b"] == 20, "/api/* reaches core-platform (:8080)", "served: %v", served)
-	expect(served["a"] > 0 && served["b"] > 0, "requests are spread over both pods (STRICT_DNS)", "served: %v", served)
+	expect(served["a"]+served["b"]+served["c"] == 30, "/api/* reaches core-platform (:8080)", "served: %v", served)
+	expect(served["a"] > 0 && served["b"] > 0 && served["c"] > 0, "requests are spread over all three pods (STRICT_DNS)",
+		"served: %v", served)
 
 	fmt.Println("Outlier detection")
 	// Pod b fails every /api/flaky call, pod a never does. Which pod answers is
@@ -86,6 +91,11 @@ func checkTraffic() {
 			afterEjection++
 		case code == 500:
 			errors++
+			if errors == 5 {
+				// Envoy decides the ejection on its main thread and then tells
+				// its worker threads; give that a moment before checking.
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
 	}
 	expect(errors == 5 && afterEjection == 10, "a pod is ejected after exactly 5 errors in a row; then only the good pod answers",
@@ -107,6 +117,43 @@ func checkTraffic() {
 	r = get(edge+"/no-such-route", nil)
 	expect(r.status == 404 && uuid.MatchString(r.header.Get("X-Request-Id")),
 		"Envoy's own error answers carry an X-Request-Id too", "status %d, id %q", r.status, r.header.Get("X-Request-Id"))
+	for name, id := range map[string]string{
+		"spaces":          "bad id",
+		"65 characters":   strings.Repeat("a", 65),
+		"a JSON log line": `{"level":"ERROR"}`,
+	} {
+		r = get(edge+"/api/v1/echo", http.Header{"X-Request-Id": {id}})
+		expect(r.status == 400 && r.header.Get("X-Edge-Rejected") == "invalid-request-id" && !r.fromStub(),
+			"an X-Request-Id with "+name+" is refused (400) and never reaches a backend", "status %d", r.status)
+	}
+	r = get(edge+"/api/v1/echo", http.Header{"X-Request-Id": {strings.Repeat("a", 64)}})
+	expect(r.status == 200 && r.upstream("X-Request-Id") == strings.Repeat("a", 64),
+		"an X-Request-Id of exactly 64 safe characters is kept", "status %d", r.status)
+
+	fmt.Println("IDs in paths")
+	for _, path := range []string{
+		"/api/v1/trips/" + uuid7,
+		"/api/v1/trips/" + strings.ToUpper(uuid7),
+		"/api/v1/trips/" + uuid7 + "/cancel",
+		"/api/v1/drivers/" + uuid7 + "?expand=vehicle",
+		"/api/v1/trips",
+	} {
+		r := get(edge+path, nil)
+		expect(r.status == 200 && r.fromStub(), "GET "+path+" reaches core-platform", "status %d", r.status)
+	}
+	for _, path := range []string{
+		"/api/v1/trips/not-a-uuid",
+		"/api/v1/trips/1%27%20OR%201=1",
+		"/api/v1/drivers/abc123",
+		"/api/v1/trips/" + uuid7 + "x",
+	} {
+		r := get(edge+path, nil)
+		var body struct{ Error string }
+		_ = json.Unmarshal(r.body, &body)
+		expect(r.status == 400 && body.Error == "INVALID_ID_FORMAT" && r.header.Get("Content-Type") == "application/json" &&
+			r.header.Get("X-Edge-Rejected") == "invalid-id" && !r.fromStub(),
+			"GET "+path+" gets 400 INVALID_ID_FORMAT from Envoy", "status %d, body %.80s", r.status, r.body)
+	}
 
 	fmt.Println("Only /api/ and /ws/ are reachable")
 	for _, path := range []string{"/", "/actuator/health", "/api/../actuator/health", "/api"} {
@@ -143,9 +190,15 @@ func checkTraffic() {
 		"a hung request is cut off after 2.5 s with 504", "status %d after %v", r.status, r.elapsed)
 	r = get(edge+"/api/slow?ms=1500", nil)
 	expect(r.status == 200, "a 1.5 s request still succeeds (no hidden shorter limit)", "status %d after %v", r.status, r.elapsed)
+	r = get(edge+"/api/v1/trips/"+uuid7+"?ms=3500", nil)
+	expect(r.status == 504 && r.elapsed < 3200*time.Millisecond, "the trips/{uuid} route has the same 2.5 s limit",
+		"status %d after %v", r.status, r.elapsed)
 
 	fmt.Println("Circuit breaker")
 	checkCircuitBreaker()
+
+	fmt.Println("Rate limiting")
+	checkRateLimit()
 
 	fmt.Println("WebSockets")
 	checkWebSocket()
@@ -154,25 +207,126 @@ func checkTraffic() {
 		"Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="},
 	})
 	expect(r.status == 403 && !r.fromStub(), "a WebSocket upgrade on /api/ is refused (403)", "status %d", r.status)
+
+	fmt.Println("Retries")
+	checkRetries()
 }
 
-// checkCircuitBreaker sends 500 requests of 0.6 s at once. core_platform allows
-// 256 in flight; the rest must be refused at once rather than queue. (A request
-// that briefly waits for a new connection still ends far inside 2.5 s.)
+// checkRateLimit drains client A's bucket (200 tokens, refilled with 100 every
+// second) with 400 quick requests, 16 at a time. Client B, at another address,
+// must not notice, and A must recover once its bucket refills.
+func checkRateLimit() {
+	time.Sleep(2 * time.Second) // the circuit breaker test spent A's tokens: start from a full bucket
+	const n, workers = 400, 16
+	var mu sync.Mutex
+	ok, limited, other := 0, 0, 0
+	var sample response
+	jobs := make(chan struct{}, n)
+	for range n {
+		jobs <- struct{}{}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range jobs {
+				r := get(edge+"/api/v1/echo", nil)
+				mu.Lock()
+				switch r.status {
+				case 200:
+					ok++
+				case 429:
+					limited++
+					if sample.status == 0 {
+						sample = r
+					}
+				default:
+					other++
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	expect(limited > 0 && ok >= 200 && other == 0, "a client over its budget gets 429 (bursts of 200, then 100/s)",
+		"200: %d, 429: %d, other: %d", ok, limited, other)
+	h := sample.header
+	expect(h.Get("X-Ratelimit-Limit") == "200" && h.Get("X-Ratelimit-Remaining") == "0" && h.Get("X-Ratelimit-Reset") != "" &&
+		h.Get("X-Edge-Rejected") == "rate-limited" && !sample.fromStub(),
+		"a 429 says when to try again (x-ratelimit-*) and never reaches a backend", "headers: %v", h)
+
+	bOK := 0
+	for range 5 {
+		if get(edgeB+"/api/v1/echo", nil).status == 200 {
+			bOK++
+		}
+	}
+	expect(bOK == 5, "right after client A is limited, client B at another address is not", "%d of 5 requests from B succeeded", bOK)
+
+	time.Sleep(1100 * time.Millisecond)
+	r := get(edge+"/api/v1/echo", nil)
+	expect(r.status == 200, "client A can continue once its bucket refills (1 s)", "status %d", r.status)
+	time.Sleep(2 * time.Second) // let A's bucket fill up again for the tests that follow
+}
+
+// checkRetries makes pod c refuse connections, like a crashed pod that is still
+// listed in DNS. A refused connection is safe to retry (the request never
+// reached the app), so Envoy sends it to another pod and the client sees no error.
+func checkRetries() {
+	// Wait until pod b's ejection (outlier test) has ended. Envoy never ejects
+	// more than half the pods, so while b is out, a dead pod c could not be
+	// ejected and would keep getting half the traffic: a worse case than the
+	// one this test is about (one pod dies).
+	for deadline := time.Now().Add(40 * time.Second); time.Now().Before(deadline) &&
+		stat("cluster.core_platform.outlier_detection.ejections_active") != 0; {
+		time.Sleep(500 * time.Millisecond)
+	}
+	if r := get("http://stub-c:9999/refuse", nil); r.status != 200 {
+		expect(false, "pod c can be made to refuse connections", "status %d", r.status)
+		return
+	}
+	// Give Envoy a moment to see pod c close its open connections. A request
+	// sent down such a connection in that instant is reset, not refused, and is
+	// not retried (it may have reached the app); that is a different case.
+	time.Sleep(500 * time.Millisecond)
+	before := stat("cluster.core_platform.upstream_rq_retry")
+	codes, why := map[int]int{}, map[string]int{}
+	for range 30 {
+		r := get(edge+"/api/v1/echo", nil)
+		codes[r.status]++
+		if r.status != 200 {
+			why[strings.TrimSpace(string(r.body))]++
+		}
+	}
+	expect(codes[200] == 30, "while a pod refuses connections, Envoy retries elsewhere: the client sees only 200s",
+		"status codes: %v, failures: %v", codes, why)
+	after := stat("cluster.core_platform.upstream_rq_retry")
+	expect(after > before, "Envoy counted the retries", "upstream_rq_retry %d -> %d", before, after)
+}
+
+// checkCircuitBreaker sends 300 requests of 0.6 s at once, half from each client
+// address (each address may burst 200, so the rate limit stays out of the way).
+// core_platform allows 256 in flight; the rest must be refused at once rather
+// than queue. (A request that briefly waits for a new connection still ends far
+// inside 2.5 s.)
 func checkCircuitBreaker() {
 	type result struct {
 		status     int
 		overloaded bool
 		elapsed    time.Duration
 	}
-	const n = 500
+	const n = 300
 	results := make([]result, n)
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: n}}
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Go(func() {
 			start := time.Now()
-			resp, err := client.Get(edge + "/api/slow?ms=600")
+			target := edge
+			if i%2 == 1 {
+				target = edgeB
+			}
+			resp, err := client.Get(target + "/api/slow?ms=600")
 			if err != nil {
 				return
 			}
@@ -318,7 +472,7 @@ func waitForBackends(limit time.Duration) bool {
 		clusters := string(get(admin+"/clusters", nil).body)
 		if strings.TrimSpace(string(get(admin+"/ready", nil).body)) == "LIVE" &&
 			strings.Count(clusters, "core_platform::") > 0 &&
-			countHosts(clusters, "core_platform", ":8080") == 2 && countHosts(clusters, "location_gateway", ":8090") == 1 {
+			countHosts(clusters, "core_platform", ":8080") == 3 && countHosts(clusters, "location_gateway", ":8090") == 1 {
 			return true
 		}
 	}
@@ -346,7 +500,7 @@ func checkAccessLog(in io.Reader) {
 		}
 		lines = append(lines, entry)
 	}
-	expect(len(lines) > 500 && bad == 0, "every request is one JSON line", "%d JSON lines, %d other lines", len(lines), bad)
+	expect(len(lines) > 700 && bad == 0, "every request is one JSON line", "%d JSON lines, %d other lines", len(lines), bad)
 
 	missing, example := 0, map[string]any(nil)
 	for _, e := range lines {
@@ -366,19 +520,32 @@ func checkAccessLog(in io.Reader) {
 		"%d lines are incomplete, e.g. %v", missing, example)
 
 	var marked map[string]any
-	flags := map[string]bool{}
+	flags, rejected := map[string]bool{}, map[string]bool{}
+	longest, retried := 0, false
 	for _, e := range lines {
 		if e["request_id"] == "edge-test-log-1" {
 			marked = e
 		}
 		flags[fmt.Sprint(e["response_flags"])] = true
+		rejected[fmt.Sprint(e["edge_rejected"])] = true
+		if id, ok := e["request_id"].(string); ok {
+			longest = max(longest, len(id))
+		}
+		if e["upstream_attempts"] == float64(2) && e["http_status"] == float64(200) {
+			retried = true
+		}
 	}
+	expect(longest <= 64, "no request_id in the log is longer than 64 characters", "longest: %d", longest)
+	for _, reason := range []string{"rate-limited", "invalid-request-id", "invalid-id"} {
+		expect(rejected[reason], "edge_rejected records "+reason, "values seen: %v", rejected)
+	}
+	expect(retried, "a retried request is logged with upstream_attempts 2", "no such line")
 	expect(marked != nil && marked["http_path"] == "/api/v1/echo" && marked["upstream_cluster"] == "core_platform" &&
 		marked["http_status"] == float64(200),
 		"a request is logged with its request_id, path, cluster and status", "line: %v", marked)
 	expect(!strings.Contains(raw.String(), "edge-secret-123"), "query strings are never logged (they can hold tokens)",
 		"the secret query value appears in the log")
-	for flag, meaning := range map[string]string{"UT": "upstream timeout", "UO": "circuit breaker overflow", "NR": "no route"} {
+	for flag, meaning := range map[string]string{"UT": "upstream timeout", "UO": "circuit breaker overflow", "NR": "no route", "RL": "rate limited"} {
 		expect(flags[flag], fmt.Sprintf("response_flags records %s (%s)", flag, meaning), "flags seen: %v", flags)
 	}
 }

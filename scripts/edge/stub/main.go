@@ -4,6 +4,10 @@
 //
 //	STUB_INSTANCE  name returned in every answer (which backend served it)
 //	STUB_FLAKY     "true": /api/flaky answers 500 (a broken pod)
+//
+// Any request with ?ms=N waits N milliseconds before answering. On :9999,
+// GET /refuse closes :8080, so from then on connections to it are refused
+// (a crashed pod that is still in DNS).
 package main
 
 import (
@@ -27,9 +31,9 @@ func main() {
 	instance := os.Getenv("STUB_INSTANCE")
 	flaky := os.Getenv("STUB_FLAKY") == "true"
 
+	servers := map[string]*http.Server{}
 	for _, port := range []string{"8080", "8090"} {
 		mux := http.NewServeMux()
-		mux.HandleFunc("/api/slow", slow)
 		mux.HandleFunc("/api/flaky", func(w http.ResponseWriter, r *http.Request) {
 			if flaky {
 				http.Error(w, "broken on purpose", http.StatusInternalServerError)
@@ -40,9 +44,22 @@ func main() {
 		mux.HandleFunc("/ws/", websocketEcho)
 		mux.HandleFunc("/", echo)
 
-		server := &http.Server{Addr: ":" + port, Handler: stamp(instance, port, mux), ReadHeaderTimeout: 5 * time.Second}
-		go func() { log.Fatal(server.ListenAndServe()) }()
+		server := &http.Server{Addr: ":" + port, Handler: stamp(instance, port, delay(mux)), ReadHeaderTimeout: 5 * time.Second}
+		servers[port] = server
+		go func() {
+			if err := server.ListenAndServe(); err != http.ErrServerClosed {
+				log.Fatal(err)
+			}
+		}()
 	}
+
+	control := http.NewServeMux()
+	control.HandleFunc("/refuse", func(w http.ResponseWriter, _ *http.Request) {
+		_ = servers["8080"].Close() // closes the listener and every open connection
+		fmt.Fprintf(w, "stub %s now refuses connections on :8080\n", instance)
+	})
+	go func() { log.Fatal(http.ListenAndServe(":9999", control)) }()
+
 	log.Printf("stub %s listening on :8080 and :8090", instance)
 	select {}
 }
@@ -66,14 +83,19 @@ func echo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// slow waits ?ms=N milliseconds, or stops early if Envoy gives up on it.
-func slow(w http.ResponseWriter, r *http.Request) {
-	ms, _ := strconv.Atoi(r.URL.Query().Get("ms"))
-	select {
-	case <-time.After(time.Duration(ms) * time.Millisecond):
-		fmt.Fprintf(w, "slept %d ms\n", ms)
-	case <-r.Context().Done():
-	}
+// delay makes a request with ?ms=N wait N milliseconds before it is answered,
+// or stops early if Envoy gives up on it.
+func delay(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ms, err := strconv.Atoi(r.URL.Query().Get("ms")); err == nil {
+			select {
+			case <-time.After(time.Duration(ms) * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // websocketEcho accepts a WebSocket upgrade, then sends back every byte it
