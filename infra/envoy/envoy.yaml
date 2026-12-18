@@ -1,13 +1,18 @@
 # =============================================================================
 # Envoy: the single front door (edge proxy) for the rider, driver and ops apps.
 #
-#   :8000  public traffic. Every request first passes the per-client rate limit
-#          (429 when over it), then:
-#            bad X-Request-Id              -> 400 from Envoy
-#            /ws/*                         -> location-gateway  (WebSockets, Go, :8090)
-#            /api/v1/trips|drivers|users/<id> -> core-platform if <id> is a UUID, else 400
-#            /api/*                        -> core-platform     (REST, Spring Boot, :8080)
-#            anything else -> 404 from Envoy itself (e.g. /actuator is never routed)
+#   :8000  public traffic. Every request passes, in this order:
+#            1. per-client local rate limit (this pod)         -> 429
+#            2. access token check (JWT, RS256) for /api/* and /ws/*,
+#               except /api/v1/auth/*                           -> 401
+#            3. global rate limit (all pods, counters in Redis) -> 429
+#            4. routes:
+#               bad X-Request-Id                  -> 400 from Envoy
+#               /ws/*                             -> location-gateway (WebSockets, Go, :8090)
+#               /api/v1/trips|drivers|users/<id>  -> core-platform if <id> is a UUID, else 400
+#               /api/v1/auth/*                    -> core-platform, DEFAULT priority
+#               /api/*                            -> core-platform, HIGH priority
+#               anything else -> 404 from Envoy itself (e.g. /actuator is never routed)
 #   :9901  admin: stats, clusters, readiness. Published on 127.0.0.1 only and
 #          never exposed publicly (it can change log levels or stop Envoy).
 #
@@ -150,6 +155,60 @@ static_resources:
                             typed_config:
                               "@type": type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery
 
+                # --- Envoy's own answers in the API's error format ----------------
+                # A 401 (no or bad token), 403 (a genuine token issued for another
+                # audience, or a WebSocket upgrade outside /ws/) or 429 (rate
+                # limited) written by Envoy itself gets the same
+                # application/problem+json body and "code" as core-platform's, so
+                # apps handle one format whichever layer refused them.
+                local_reply_config:
+                  mappers:
+                    - filter:
+                        status_code_filter:
+                          comparison: { op: EQ, value: { default_value: 401, runtime_key: edge.local_reply.401 } }
+                      headers_to_add:
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: x-edge-rejected, value: unauthenticated }
+                      body_format_override:
+                        content_type: application/problem+json
+                        json_format:
+                          type: about:blank
+                          title: Unauthorized
+                          status: 401
+                          detail: "A valid access token is required (Authorization: Bearer <token>)"
+                          code: UNAUTHENTICATED
+                          request_id: "%REQ(X-REQUEST-ID):64%"
+                    - filter:
+                        status_code_filter:
+                          comparison: { op: EQ, value: { default_value: 403, runtime_key: edge.local_reply.403 } }
+                      headers_to_add:
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: x-edge-rejected, value: forbidden }
+                      body_format_override:
+                        content_type: application/problem+json
+                        json_format:
+                          type: about:blank
+                          title: Forbidden
+                          status: 403
+                          detail: Not allowed
+                          code: FORBIDDEN
+                          request_id: "%REQ(X-REQUEST-ID):64%"
+                    - filter:
+                        status_code_filter:
+                          comparison: { op: EQ, value: { default_value: 429, runtime_key: edge.local_reply.429 } }
+                      headers_to_add:
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: x-edge-rejected, value: rate-limited }
+                      body_format_override:
+                        content_type: application/problem+json
+                        json_format:
+                          type: about:blank
+                          title: Too Many Requests
+                          status: 429
+                          detail: Too many requests; slow down and try again shortly
+                          code: RATE_LIMITED
+                          request_id: "%REQ(X-REQUEST-ID):64%"
+
                 route_config:
                   name: edge_routes
                   virtual_hosts:
@@ -208,12 +267,17 @@ static_resources:
                           # it unchanged (*core_api), instead of a copy that could drift.
                           route: &core_api
                             cluster: core_platform
+                            # HIGH priority: its own circuit-breaker pool (clusters
+                            # below), kept apart from logins. Only reachable with a
+                            # token Envoy has verified (jwt_authn), so a made-up
+                            # "Bearer" header cannot jump the queue.
+                            priority: HIGH
                             # Give up on a hung request after 2.5 s (e.g. cache misses
                             # piling onto the database) instead of holding the
                             # connection. core-platform's own waits are shorter
                             # (DB connection: 2 s), so it normally answers first.
                             timeout: 2.5s
-                            retry_policy:
+                            retry_policy: &safe_retries
                               # Retry once, and only when the request certainly never
                               # reached the app (connection refused, or HTTP/2 stream
                               # refused). Never after a timeout or a 5xx: a booking
@@ -232,6 +296,18 @@ static_resources:
                                   typed_config:
                                     "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
                               host_selection_retry_max_attempts: 10
+                            # Global limit: 60 requests a minute per user. The user is
+                            # the "sub" of the token jwt_authn has just verified, read
+                            # from its metadata: never from a header, which a client
+                            # could set itself to dodge the limit.
+                            rate_limits:
+                              - actions:
+                                  - generic_key: { descriptor_key: route_group, descriptor_value: api }
+                                  - metadata:
+                                      descriptor_key: user_id
+                                      metadata_key:
+                                        key: envoy.filters.http.jwt_authn
+                                        path: [{ key: jwt_payload }, { key: sub }]
                         - match:
                             safe_regex: { regex: "^/api/v1/(trips|drivers|users)/[^/]+(/.*)?$" }
                           direct_response:
@@ -244,28 +320,42 @@ static_resources:
                             - append_action: OVERWRITE_IF_EXISTS_OR_ADD
                               header: { key: x-edge-rejected, value: invalid-id }
 
+                        # Sign-up, login, refresh, logout: no token yet. DEFAULT
+                        # priority: in overload, logins share a small slice of
+                        # core-platform's capacity, so a login flood cannot crowd
+                        # out riders who are already logged in (HIGH). Global limit:
+                        # 30 a minute per client address, across all Envoy pods.
+                        - match: { prefix: "/api/v1/auth/" }
+                          route:
+                            cluster: core_platform
+                            priority: DEFAULT
+                            timeout: 2.5s
+                            retry_policy: *safe_retries
+                            rate_limits:
+                              - actions:
+                                  - generic_key: { descriptor_key: route_group, descriptor_value: auth }
+                                  - remote_address: {}
+
                         # All other REST calls to Spring Boot (same route action).
                         - match: { prefix: "/api/" }
                           route: *core_api
 
-                # Filters run top to bottom on every request. The rate limit comes
-                # first, so a flood is turned away before any other work; the
-                # router (last) applies the routes above.
+                # Filters run top to bottom on every request: the cheapest refusal
+                # first. The local rate limit turns a flood away before any other
+                # work; the token check comes before the global limit, which needs
+                # the verified user; the router (last) applies the routes above.
                 http_filters:
-                  # --- Rate limit: one token bucket per client address -----------
+                  # --- 1. Local rate limit: one token bucket per client address --
                   # Each client address gets its own bucket of 200 requests,
                   # refilled with 100 every second: bursts up to 200, then 100/s.
-                  # Over that, 429 with x-ratelimit-limit / -remaining / -reset, so
-                  # the app knows when to try again. Per client, not one shared
+                  # Over that, 429 with Retry-After: 1. Per client, not one shared
                   # bucket: a buggy or hostile client uses up only its own budget,
                   # never everyone's.
                   # The address is the real peer (use_remote_address), so a faked
                   # X-Forwarded-For cannot dodge it. It is deliberately generous:
-                  # many phones can share one carrier address (CGNAT). Once logins
-                  # exist (Day 8), the precise limit is per user (JWT subject).
-                  # Buckets live in each Envoy pod; with N pods a client can get up
-                  # to N times this. Exact fleet-wide limits need a shared rate
-                  # limit service (Redis), a later step.
+                  # many phones can share one carrier address (CGNAT). It is a flood
+                  # shield for this pod; the precise, fleet-wide limits per user and
+                  # per address are the global ones (filter 3).
                   - name: envoy.filters.http.local_ratelimit
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
@@ -294,10 +384,72 @@ static_resources:
                         default_value: { numerator: 100, denominator: HUNDRED }
                       filter_enforced:
                         default_value: { numerator: 100, denominator: HUNDRED }
-                      enable_x_ratelimit_headers: DRAFT_VERSION_03
                       response_headers_to_add:
                         - append_action: OVERWRITE_IF_EXISTS_OR_ADD
                           header: { key: x-edge-rejected, value: rate-limited }
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: retry-after, value: "1" }   # the bucket refills every second
+
+                  # --- 2. Access token check (JWT) --------------------------------
+                  # Checks the RS256 signature against core-platform's public key
+                  # (JWKS), the issuer, the audience and expiry, before the request
+                  # costs anything upstream. A missing, forged or expired token
+                  # gets 401 here. The token is still forwarded (forward: true):
+                  # core-platform checks it again, so a request that bypasses
+                  # Envoy is not trusted either. The verified claims go into
+                  # request metadata (jwt_payload) for the global limit; no
+                  # identity headers are added, because a client could send those
+                  # itself.
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        core_platform:
+                          issuer: uber-platform
+                          audiences: [uber-apps]
+                          forward: true
+                          payload_in_metadata: jwt_payload
+                          remote_jwks:
+                            http_uri:
+                              uri: http://core-platform:8080/.well-known/jwks.json
+                              cluster: core_platform
+                              timeout: 1s
+                            # Keys are fetched at startup and every 5 minutes, so a
+                            # newly added signing key is picked up without a restart.
+                            # If core-platform is not up, Envoy logs a warning and
+                            # tries again every 5 s; until it has the key, calls that
+                            # need a token get 401 (nothing can be verified).
+                            cache_duration: 300s
+                            async_fetch:
+                              failed_refetch_duration: 5s
+                            retry_policy:
+                              num_retries: 3
+                              retry_back_off: { base_interval: 0.2s, max_interval: 2s }
+                      rules:
+                        - match: { prefix: "/api/v1/auth/" }   # public: no token yet
+                        - match: { prefix: "/api/" }
+                          requires: { provider_name: core_platform }
+                        - match: { prefix: "/ws/" }            # sockets hold memory: only for logged-in apps
+                          requires: { provider_name: core_platform }
+
+                  # --- 3. Global rate limit: counters shared by all Envoy pods ------
+                  # Asks the rate limit service (infra/ratelimit) with the
+                  # descriptors of the route (per user, or per address for logins).
+                  # Fails open: if the service or its Redis is down or slower than
+                  # 100 ms, the request goes on, still guarded by the local limit,
+                  # circuit breaker and app checks: a Redis blip must not stop rides.
+                  - name: envoy.filters.http.ratelimit
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.ratelimit.v3.RateLimit
+                      domain: uber-edge
+                      timeout: 0.1s
+                      failure_mode_deny: false
+                      # x-ratelimit-limit / -remaining / -reset for the global (user-facing) limits
+                      enable_x_ratelimit_headers: DRAFT_VERSION_03
+                      rate_limit_service:
+                        transport_api_version: V3
+                        grpc_service:
+                          envoy_grpc: { cluster_name: rate_limit_service }
 
                   - name: envoy.filters.http.router
                     typed_config:
@@ -334,21 +486,37 @@ static_resources:
       # once. Above it, requests get an immediate 503 (flag UO) instead of
       # queueing inside the app until the 20-connection database pool and
       # PgBouncer drown. Sized for one local pod; scale with the pod count.
+      #
+      # Two separate pools (priority load shedding), 256 in flight in total:
+      # HIGH for logged-in calls (192), DEFAULT for sign-up and login (64).
+      # A login flood fills only DEFAULT and gets 503 there, while riders and
+      # drivers who are already logged in keep their 192. The pools do not
+      # lend each other spare room, so HIGH + DEFAULT is sized to what
+      # core-platform can take.
+      #
+      # max_connections is well above max_requests on purpose: idle
+      # connections count too, and each Envoy worker thread keeps its own
+      # pool; at max_connections = max_requests, idle connections parked in
+      # one thread blocked another thread's queue until its requests timed
+      # out (found by `make edge-verify`).
+      #
+      # Retry budget: retries in flight may be at most 20% of the requests in
+      # flight (but always 3 allowed, so a quiet system still retries). In an
+      # outage every failed request wants a retry; a fixed count would double
+      # the load on a struggling backend, the budget keeps it at +20%.
       circuit_breakers:
         thresholds:
+          - priority: HIGH
+            max_requests: 192
+            max_pending_requests: 96
+            max_connections: 768
+            retry_budget:
+              budget_percent: { value: 20.0 }
+              min_retry_concurrency: 3
           - priority: DEFAULT
-            max_requests: 256           # requests in flight: the real limit
-            max_pending_requests: 128   # requests waiting for a connection to open
-            # Well above max_requests on purpose: idle connections count too,
-            # and each Envoy worker thread keeps its own pool. At 256, idle
-            # connections parked in one thread blocked another thread's queue
-            # until its requests timed out (found by `make edge-verify`).
-            max_connections: 1024
-            # Retry budget: retries in flight may be at most 20% of the requests
-            # in flight (but always 3 allowed, so a quiet system still retries).
-            # In an outage every failed request wants a retry; a fixed count
-            # would double the load on a struggling backend, the budget keeps it
-            # at +20%. (Replaces max_retries.)
+            max_requests: 64
+            max_pending_requests: 32
+            max_connections: 256
             retry_budget:
               budget_percent: { value: 20.0 }
               min_retry_concurrency: 3
@@ -395,3 +563,24 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: location-gateway, port_value: 8090 }
+
+    # -------------------------------------------------------------------------
+    # Global rate limit service (envoyproxy/ratelimit): gRPC, so HTTP/2.
+    # -------------------------------------------------------------------------
+    - name: rate_limit_service
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 0.25s
+      lb_policy: ROUND_ROBIN
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: rate_limit_service
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: ratelimit, port_value: 8081 }
