@@ -1,8 +1,12 @@
 package com.uber.auth;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import org.hibernate.validator.constraints.time.DurationMax;
@@ -11,6 +15,7 @@ import org.springframework.validation.annotation.Validated;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 
 /**
  * Settings under {@code uber.auth} (application.yml). The secrets have no default:
@@ -35,7 +40,10 @@ public record AuthProperties(
         @NotBlank String piiKey,
         @Valid @NotNull PasswordHashing passwordHashing,
         @Valid @NotNull Captcha captcha,
-        @Valid @NotNull UserBloomFilter userBloomFilter) {
+        @Valid @NotNull UserBloomFilter userBloomFilter,
+        @Valid @NotNull Otp otp,
+        /* Allows test integrations (Cloudflare test secrets, dev SMS outbox). Local runs and tests only. */
+        boolean devIntegrationsAllowed) {
 
     /** At most {@code maxConcurrent} Argon2id hashes at once (0 = one per CPU). */
     public record PasswordHashing(@PositiveOrZero int maxConcurrent, @NotNull Duration maxWait) {
@@ -52,5 +60,18 @@ public record AuthProperties(
     }
 
     public record UserBloomFilter(@Positive long capacity, @Positive double errorRate) {
+    }
+
+    /** Sign-up phone verification by SMS code. */
+    public record Otp(
+            @NotNull @DurationMax(minutes = 10) Duration codeTtl,
+            @Min(1) @Max(10) int maxAttempts,
+            @Positive int sendsPerPhone,
+            @NotNull Duration sendWindow,
+            @Positive int sendsPerPhonePerDay,
+            @Positive int sendsPerMinute,
+            @NotNull @DurationMax(minutes = 30) Duration verificationTtl,
+            @NotEmpty List<@Pattern(regexp = "\\+[1-9][0-9]{0,3}") String> allowedCountryCodes,
+            @NotBlank String smsProvider) {
     }
 }

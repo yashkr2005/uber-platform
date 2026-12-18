@@ -2,10 +2,12 @@ package com.uber.auth;
 
 import com.uber.auth.api.AuthDtos.AuthResponse;
 import com.uber.auth.api.AuthDtos.LoginRequest;
+import com.uber.auth.api.AuthDtos.OtpCheckResponse;
 import com.uber.auth.api.AuthDtos.RegisterRequest;
 import com.uber.auth.crypto.PasswordHasher;
 import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.auth.crypto.PiiCipher;
+import com.uber.auth.otp.PhoneVerification;
 import com.uber.auth.risk.CaptchaVerifier;
 import com.uber.auth.risk.LoginRisk;
 import com.uber.auth.token.AccessTokens;
@@ -47,10 +49,11 @@ public class AuthService {
     private final UserIdBloomFilter bloom;
     private final LoginRisk risk;
     private final CaptchaVerifier captcha;
+    private final PhoneVerification phoneVerification;
 
     public AuthService(UserRepository users, PhoneNumbers phones, PiiCipher pii, PasswordHasher passwords,
                        AccessTokens accessTokens, RefreshTokens refreshTokens, UserIdBloomFilter bloom,
-                       LoginRisk risk, CaptchaVerifier captcha) {
+                       LoginRisk risk, CaptchaVerifier captcha, PhoneVerification phoneVerification) {
         this.users = users;
         this.phones = phones;
         this.pii = pii;
@@ -60,11 +63,27 @@ public class AuthService {
         this.bloom = bloom;
         this.risk = risk;
         this.captcha = captcha;
+        this.phoneVerification = phoneVerification;
+    }
+
+    public void sendPhoneCode(String phone, String captchaToken, String clientAddress) {
+        phoneVerification.sendCode(normalizedPhone(phone), captchaToken, clientAddress);
+    }
+
+    public OtpCheckResponse checkPhoneCode(String phone, String code) {
+        PhoneVerification.Verification verification = phoneVerification.checkCode(normalizedPhone(phone), code);
+        return new OtpCheckResponse(verification.token(), verification.expiresIn().toSeconds());
     }
 
     public AuthResponse register(RegisterRequest request) {
         String phone = normalizedPhone(request.phone());
         String phoneHash = phones.hash(phone);
+        // Ownership first: only someone who received the code learns whether the
+        // number already has an account (409), so sign-up cannot list accounts.
+        if (!phoneVerification.consumeVerification(phoneHash, request.verificationToken())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "PHONE_NOT_VERIFIED",
+                    "Verify the phone number first (POST /api/v1/auth/otp/request, then /otp/verify)");
+        }
         if (users.existsByPhoneHashAndDeletedAtIsNull(phoneHash)) {
             throw new ApiException(HttpStatus.CONFLICT, "ACCOUNT_ALREADY_EXISTS", "An account with this phone number already exists");
         }

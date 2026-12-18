@@ -3,6 +3,9 @@ package com.uber.auth.api;
 import com.uber.auth.AuthService;
 import com.uber.auth.api.AuthDtos.AuthResponse;
 import com.uber.auth.api.AuthDtos.LoginRequest;
+import com.uber.auth.api.AuthDtos.OtpCheckRequest;
+import com.uber.auth.api.AuthDtos.OtpCheckResponse;
+import com.uber.auth.api.AuthDtos.OtpSendRequest;
 import com.uber.auth.api.AuthDtos.RefreshRequest;
 import com.uber.auth.api.AuthDtos.RegisterRequest;
 import jakarta.servlet.http.HttpServletRequest;
@@ -29,6 +32,25 @@ public class AuthController {
         this.auth = auth;
     }
 
+    /**
+     * Step 1 of sign-up: text a code to the number. Needs a CAPTCHA token in
+     * X-Captcha-Token. 202 whether or not the number has an account.
+     */
+    @PostMapping("/otp/request")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public void requestCode(@Valid @RequestBody OtpSendRequest request,
+                            @RequestHeader(name = "X-Captcha-Token", required = false) String captchaToken,
+                            HttpServletRequest http) {
+        auth.sendPhoneCode(request.phone(), captchaToken, http.getRemoteAddr());
+    }
+
+    /** Step 2: the typed code, exchanged for a verification token (single use, 10 minutes). */
+    @PostMapping("/otp/verify")
+    public OtpCheckResponse verifyCode(@Valid @RequestBody OtpCheckRequest request) {
+        return auth.checkPhoneCode(request.phone(), request.code());
+    }
+
+    /** Step 3: the account, with the verification token from step 2. */
     @PostMapping("/register")
     @ResponseStatus(HttpStatus.CREATED)
     public AuthResponse register(@Valid @RequestBody RegisterRequest request) {

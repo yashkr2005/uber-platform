@@ -6,6 +6,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.auth.crypto.PiiCipher;
 import com.uber.common.id.UuidV7;
 import com.uber.support.IntegrationTest;
@@ -93,6 +94,7 @@ class AuthApiIT extends IntegrationTest {
         String phone = newPhone();
         HttpResponse<String> response = post("/api/v1/auth/register", Map.of(
                 "phone", spaced(phone), "fullName", "Asha Rao", "password", PASSWORD, "cityId", "blr",
+                "verificationToken", verifyPhone(spaced(phone)),
                 "role", "ADMIN"), newAddress());   // "role" must be ignored (mass assignment)
 
         assertThat(response.statusCode()).isEqualTo(201);
@@ -117,7 +119,8 @@ class AuthApiIT extends IntegrationTest {
         assertThat((String) row.get("password_hash")).startsWith("$argon2id$v=19$m=19456,t=2,p=1$");
 
         HttpResponse<String> again = post("/api/v1/auth/register", Map.of(
-                "phone", phone, "fullName", "Someone Else", "password", PASSWORD, "cityId", "BLR"), newAddress());
+                "phone", phone, "fullName", "Someone Else", "password", PASSWORD, "cityId", "BLR",
+                "verificationToken", verifyPhone(phone)), newAddress());
         assertThat(again.statusCode()).as("same number in another format is the same account").isEqualTo(409);
         assertThat(code(again)).isEqualTo("ACCOUNT_ALREADY_EXISTS");
     }
@@ -125,13 +128,15 @@ class AuthApiIT extends IntegrationTest {
     @Test
     void badSignUpsAreRefusedWithoutEchoingTheInput() throws Exception {
         HttpResponse<String> noPlus = post("/api/v1/auth/register", Map.of(
-                "phone", "919876543210", "fullName", "Asha", "password", PASSWORD, "cityId", "BLR"), newAddress());
+                "phone", "919876543210", "fullName", "Asha", "password", PASSWORD, "cityId", "BLR",
+                "verificationToken", "x"), newAddress());
         assertThat(noPlus.statusCode()).isEqualTo(400);
         assertThat(code(noPlus)).isEqualTo("INVALID_PHONE");
 
         String secretPassword = "short7!";
         HttpResponse<String> weak = post("/api/v1/auth/register", Map.of(
-                "phone", newPhone(), "fullName", "Asha\nINFO fake log line", "password", secretPassword, "cityId", "B"),
+                "phone", newPhone(), "fullName", "Asha\nINFO fake log line", "password", secretPassword, "cityId", "B",
+                "verificationToken", "x"),
                 newAddress());
         assertThat(weak.statusCode()).isEqualTo(400);
         assertThat(code(weak)).isEqualTo("VALIDATION_FAILED");
@@ -140,6 +145,93 @@ class AuthApiIT extends IntegrationTest {
                 .contains("password", "fullName", "cityId");
         assertThat(weak.body()).as("the rejected values are never echoed").doesNotContain(secretPassword, "fake log line");
         assertThat(json.readTree(weak.body()).path("request_id").asString()).isNotBlank();
+    }
+
+    // --- Phone verification (SMS code) -----------------------------------------
+
+    @Test
+    void signUpNeedsTheCodeSentToThatNumber() throws Exception {
+        String phone = newPhone();
+        HttpResponse<String> unverified = post("/api/v1/auth/register", signUp(phone, "made-up-token"), newAddress());
+        assertThat(unverified.statusCode()).isEqualTo(400);
+        assertThat(code(unverified)).isEqualTo("PHONE_NOT_VERIFIED");
+
+        String otherNumbersToken = verifyPhone(newPhone());
+        assertThat(code(post("/api/v1/auth/register", signUp(phone, otherNumbersToken), newAddress())))
+                .as("a token only works for the number it was sent to").isEqualTo("PHONE_NOT_VERIFIED");
+
+        String token = verifyPhone(phone);
+        assertThat(post("/api/v1/auth/register", signUp(phone, token), newAddress()).statusCode()).isEqualTo(201);
+        assertThat(code(post("/api/v1/auth/register", signUp(phone, token), newAddress())))
+                .as("single use, and no hint that the account now exists").isEqualTo("PHONE_NOT_VERIFIED");
+    }
+
+    @Test
+    void aCodeAllowsFiveTriesAndWorksOnce() throws Exception {
+        String phone = newPhone();
+        assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        String right = smsCode(phone);
+        String wrong = "000000".equals(right) ? "111111" : "000000";
+        for (int i = 1; i <= 4; i++) {
+            assertThat(code(checkCode(phone, wrong))).isEqualTo("INVALID_CODE");
+        }
+        HttpResponse<String> fifth = checkCode(phone, wrong);
+        assertThat(fifth.statusCode()).isEqualTo(429);
+        assertThat(code(fifth)).isEqualTo("TOO_MANY_ATTEMPTS");
+        assertThat(code(checkCode(phone, right))).as("5 wrong tries delete the code").isEqualTo("CODE_EXPIRED");
+
+        assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        String fresh = smsCode(phone);
+        assertThat(checkCode(phone, fresh).statusCode()).isEqualTo(200);
+        assertThat(code(checkCode(phone, fresh))).as("a right code works once").isEqualTo("CODE_EXPIRED");
+    }
+
+    @Test
+    void codesNeedACaptchaAnAllowedCountryAndStayWithinThePerNumberLimit() throws Exception {
+        String phone = newPhone();
+        HttpResponse<String> noCaptcha = requestCode(phone, null, newAddress());
+        assertThat(noCaptcha.statusCode()).isEqualTo(403);
+        assertThat(code(noCaptcha)).isEqualTo("CAPTCHA_REQUIRED");
+        assertThat(redis.hasKey("dev:sms:" + phone)).as("no SMS without a CAPTCHA").isFalse();
+
+        assertThat(code(requestCode("+447700900123", "pass", newAddress()))).as("+44 is not on the list")
+                .isEqualTo("UNSUPPORTED_COUNTRY");
+
+        for (int i = 0; i < 3; i++) {
+            assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        }
+        HttpResponse<String> fourth = requestCode(phone, "pass", newAddress());
+        assertThat(fourth.statusCode()).as("3 codes per number per 10 minutes, from any address").isEqualTo(429);
+        assertThat(code(fourth)).isEqualTo("OTP_RATE_LIMITED");
+    }
+
+    @Test
+    void aGlobalBudgetCapsTheSmsBill() throws Exception {
+        long minute = Instant.now().getEpochSecond() / 60;
+        List<String> budgetKeys = List.of("otp:budget:" + minute, "otp:budget:" + (minute + 1));
+        budgetKeys.forEach(key -> redis.opsForValue().set(key, "300", Duration.ofMinutes(2)));   // as if 300 went out
+        try {
+            HttpResponse<String> response = requestCode(newPhone(), "pass", newAddress());
+            assertThat(response.statusCode()).isEqualTo(503);
+            assertThat(code(response)).isEqualTo("OTP_UNAVAILABLE");
+        } finally {
+            redis.delete(budgetKeys);
+        }
+    }
+
+    @Test
+    void redisKeepsOnlyHashesOfTheCodeAndTheVerification() throws Exception {
+        String phone = newPhone();
+        assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        String code = smsCode(phone);
+        String prefix = "otp:{" + hmac(phone) + "}:";
+
+        Map<Object, Object> stored = redis.opsForHash().entries(prefix + "code");
+        assertThat(stored).containsKeys("mac", "attempts");
+        assertThat(stored.toString()).as("an HMAC with the server's pepper, not the code").doesNotContain(code);
+
+        String token = json.readTree(checkCode(phone, code).body()).path("verificationToken").asString();
+        assertThat(redis.opsForValue().get(prefix + "verified")).isEqualTo(sha256(token));
     }
 
     // --- Login and tokens --------------------------------------------------------
@@ -447,6 +539,7 @@ class AuthApiIT extends IntegrationTest {
 
             assertThat(get("/api/v1/users/" + userId, access).statusCode())
                     .as("a logged-in user's request is answered from the database").isEqualTo(200);
+
         } finally {
             REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
         }
@@ -462,25 +555,60 @@ class AuthApiIT extends IntegrationTest {
     @Test
     void logsNeverContainPhoneNumbersPasswordsOrTokens(CapturedOutput output) throws Exception {
         String phone = newPhone();
-        register(phone);
+        assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        String smsCode = smsCode(phone);
+        String verificationToken = json.readTree(checkCode(phone, smsCode).body()).path("verificationToken").asString();
+        assertThat(post("/api/v1/auth/register", signUp(phone, verificationToken), newAddress()).statusCode()).isEqualTo(201);
         String address = newAddress();
         login(phone, "a wrong password", address, null);
         JsonNode tokens = json.readTree(login(phone, PASSWORD, address, null).body());
         refresh(tokens.path("refreshToken").asString());
 
         assertThat(output.getAll())
-                .contains("user_registered", "user_logged_in", "login_failed")
-                .doesNotContain(phone, phone.substring(1), PASSWORD, "a wrong password",
+                .contains("otp_sent", "otp_verified", "user_registered", "user_logged_in", "login_failed")
+                .doesNotContain(phone, phone.substring(1), PASSWORD, "a wrong password", smsCode, verificationToken,
                         tokens.path("accessToken").asString(), tokens.path("refreshToken").asString(), KEYS.phonePepper());
     }
 
     // --- helpers -------------------------------------------------------------------
 
     private UUID register(String phone) throws Exception {
-        HttpResponse<String> response = post("/api/v1/auth/register", Map.of(
-                "phone", phone, "fullName", "Asha Rao", "password", PASSWORD, "cityId", "BLR"), newAddress());
+        HttpResponse<String> response = post("/api/v1/auth/register", signUp(phone, verifyPhone(phone)), newAddress());
         assertThat(response.statusCode()).as(response.body()).isEqualTo(201);
         return UUID.fromString(json.readTree(response.body()).path("userId").asString());
+    }
+
+    private static Map<String, String> signUp(String phone, String verificationToken) {
+        return Map.of("phone", phone, "fullName", "Asha Rao", "password", PASSWORD, "cityId", "BLR",
+                "verificationToken", verificationToken);
+    }
+
+    /** The whole SMS step: request a code, read it from the dev outbox, exchange it for a verification token. */
+    private String verifyPhone(String phone) throws Exception {
+        HttpResponse<String> sent = requestCode(phone, "pass", newAddress());
+        assertThat(sent.statusCode()).as(sent.body()).isEqualTo(202);
+        HttpResponse<String> checked = checkCode(phone, smsCode(phone));
+        assertThat(checked.statusCode()).as(checked.body()).isEqualTo(200);
+        return json.readTree(checked.body()).path("verificationToken").asString();
+    }
+
+    private HttpResponse<String> requestCode(String phone, String captchaToken, String clientAddress) throws Exception {
+        HttpRequest.Builder request = jsonPost("/api/v1/auth/otp/request", Map.of("phone", phone), clientAddress);
+        if (captchaToken != null) {
+            request.header("X-Captcha-Token", captchaToken);
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> checkCode(String phone, String code) throws Exception {
+        return post("/api/v1/auth/otp/verify", Map.of("phone", phone, "code", code), newAddress());
+    }
+
+    /** The code from the text the dev outbox kept ("123456 is your verification code ..."). */
+    private String smsCode(String phone) {
+        String text = redis.opsForValue().get("dev:sms:" + PhoneNumbers.normalize(phone).orElseThrow());
+        assertThat(text).as("an SMS went out").isNotNull();
+        return text.substring(0, 6);
     }
 
     /** Registers a new user and returns an access token for it. */

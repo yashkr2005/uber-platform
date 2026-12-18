@@ -31,7 +31,7 @@ import java.util.List;
 
 /**
  * Who may call what. Every request needs a valid access token, except:
- * sign-up, login, refresh and logout; the public key (JWKS); and the actuator
+ * phone verification, sign-up, login, refresh and logout; the public key (JWKS); and the actuator
  * endpoints, which live only on the management port 8081 that Envoy never
  * routes.
  *
@@ -60,7 +60,8 @@ public class SecurityConfig {
                 .requestCache(AbstractHttpConfigurer::disable)
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(EndpointRequest.toAnyEndpoint()).permitAll()
-                        .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login",
+                        .requestMatchers(HttpMethod.POST, "/api/v1/auth/otp/request", "/api/v1/auth/otp/verify",
+                                "/api/v1/auth/register", "/api/v1/auth/login",
                                 "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.GET, "/.well-known/jwks.json").permitAll()
                         .requestMatchers("/error").permitAll()

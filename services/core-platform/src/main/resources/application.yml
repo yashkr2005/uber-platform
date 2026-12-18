@@ -108,6 +108,25 @@ uber:
     user-bloom-filter:
       capacity: 10000000        # 10 M users at 0.1% false positives: ~18 MB in Redis
       error-rate: 0.001
+    # Phone ownership: sign-up needs a code sent by SMS (com.uber.auth.otp).
+    otp:
+      code-ttl: 5m              # a code works for 5 minutes ...
+      max-attempts: 5           # ... and for 5 wrong tries, then it is deleted
+      sends-per-phone: 3        # codes per number ...
+      send-window: 10m          # ... per 10 minutes
+      sends-per-phone-per-day: 10
+      sends-per-minute: 300     # all numbers together: caps the SMS bill if bots get through
+      verification-ttl: 10m     # time to finish sign-up after entering the code
+      # SMS pumping (toll fraud) goes to expensive foreign numbers: only these
+      # country codes get codes.
+      allowed-country-codes: ["+91"]
+      # Only "dev-outbox" exists (stores the text in Redis for local runs); a
+      # production SMS provider still has to be chosen and added.
+      sms-provider: dev-outbox
+    # Test integrations (Cloudflare's test CAPTCHA secrets, the dev SMS outbox)
+    # make security checks pass by themselves. The app refuses to start with them
+    # unless this is true, which only application-local.yml and tests set.
+    dev-integrations-allowed: false
 
 server:
   port: 8080

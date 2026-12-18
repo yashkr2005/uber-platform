@@ -25,7 +25,23 @@ public final class AuthDtos {
             /* Length only (NIST SP 800-63B): long passphrases are welcome. */
             @NotBlank @Size(min = 8, max = 128) String password,
             @NotBlank @Pattern(regexp = "[A-Za-z][A-Za-z0-9_]{1,31}", message = "must be a city code such as BLR")
-            String cityId) {
+            String cityId,
+            /* From POST /otp/verify: proves this phone number belongs to the caller. */
+            @NotBlank @Size(max = 128) String verificationToken) {
+    }
+
+    public record OtpSendRequest(
+            @NotBlank @Size(max = 32) String phone) {
+    }
+
+    public record OtpCheckRequest(
+            @NotBlank @Size(max = 32) String phone,
+            @NotBlank @Pattern(regexp = "[0-9]{6}", message = "must be the 6-digit code") String code) {
+    }
+
+    public record OtpCheckResponse(
+            String verificationToken,
+            long expiresIn) {
     }
 
     public record LoginRequest(

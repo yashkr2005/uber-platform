@@ -13,3 +13,9 @@ spring:
   flyway:
     user: ${POSTGRES_USER}
     password: ${POSTGRES_PASSWORD}
+
+# Local development only: allows Cloudflare's test CAPTCHA secret (from
+# infra/.env) and the dev SMS outbox (`make sms-code PHONE=+91...` shows a code).
+uber:
+  auth:
+    dev-integrations-allowed: true

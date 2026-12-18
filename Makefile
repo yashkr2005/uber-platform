@@ -6,7 +6,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down ps logs check db-verify psql redis-cli reset core-test core-run proto-lint proto-breaking proto-gen gateway-test edge-verify
+.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test edge-verify
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -64,6 +64,13 @@ psql: ## Open psql inside the Postgres container
 
 redis-cli: ## Open redis-cli inside the Redis container
 	docker exec -it uber-redis redis-cli
+
+sms-code: ## Show the last SMS the local app "sent" to PHONE (dev outbox), e.g. PHONE=+919876543210
+	@# PHONE comes from the command line, which make exports to this shell:
+	@# read as $$PHONE (never pasted into the command) and checked first.
+	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' || { echo "Usage: make sms-code PHONE=+919876543210 (E.164, no spaces)"; exit 1; }
+	@msg=$$(docker exec uber-redis redis-cli --raw GET "dev:sms:$$PHONE"); \
+	  [ -n "$$msg" ] && echo "$$msg" || echo "No SMS for $$PHONE: none was requested, or it expired (5 min)."
 
 core-test: ## Build core-platform and run its unit + integration tests
 	@# Integration tests start their own Postgres + PgBouncer through the Docker socket.
