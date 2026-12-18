@@ -11,6 +11,7 @@ import com.uber.auth.crypto.PiiCipher;
 import com.uber.common.id.UuidV7;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestKeys;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.persistence.EntityManagerFactory;
 import org.hibernate.SessionFactory;
@@ -77,6 +78,9 @@ class AuthApiIT extends IntegrationTest {
 
     @Autowired
     MeterRegistry meters;
+
+    @Autowired
+    CircuitBreaker redisCircuitBreaker;
 
     @Autowired
     EntityManagerFactory entityManagerFactory;
@@ -540,14 +544,25 @@ class AuthApiIT extends IntegrationTest {
             assertThat(get("/api/v1/users/" + userId, access).statusCode())
                     .as("a logged-in user's request is answered from the database").isEqualTo(200);
 
+            // Five failed Redis calls so far (login, refresh, then the profile's three):
+            // the breaker is open, and calls no longer wait for Redis' timeout.
+            assertThat(redisCircuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
+            started = System.nanoTime();
+            HttpResponse<String> fastLogin = login(phone, PASSWORD, newAddress(), null);
+            assertThat(fastLogin.statusCode()).isEqualTo(503);
+            assertThat((System.nanoTime() - started) / 1_000_000).as("open breaker: 503 at once").isLessThan(250);
+            started = System.nanoTime();
+            assertThat(get("/api/v1/users/" + userId, access).statusCode()).isEqualTo(200);
+            assertThat((System.nanoTime() - started) / 1_000_000).as("open breaker: straight to Postgres").isLessThan(400);
         } finally {
             REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
         }
+        awaitLoginWorks(phone);   // trial calls after the breaker's pause close it again
+        assertThat(redisCircuitBreaker.getState()).isEqualTo(CircuitBreaker.State.CLOSED);
         // The timed-out refresh may still have run once Redis woke up (it was already
         // sent). Either way the app's retry, within the grace window, keeps the session.
         HttpResponse<String> retry = refresh(refreshToken);
         assertThat(retry.statusCode()).as(retry.body()).isEqualTo(200);
-        assertThat(login(phone, PASSWORD, newAddress(), null).statusCode()).isEqualTo(200);
     }
 
     // --- Log hygiene ---------------------------------------------------------------
@@ -609,6 +624,15 @@ class AuthApiIT extends IntegrationTest {
         String text = redis.opsForValue().get("dev:sms:" + PhoneNumbers.normalize(phone).orElseThrow());
         assertThat(text).as("an SMS went out").isNotNull();
         return text.substring(0, 6);
+    }
+
+    private void awaitLoginWorks(String phone) throws Exception {
+        for (Instant deadline = Instant.now().plusSeconds(15); Instant.now().isBefore(deadline); Thread.sleep(250)) {
+            if (login(phone, PASSWORD, newAddress(), null).statusCode() == 200) {
+                return;
+            }
+        }
+        throw new AssertionError("logins did not recover within 15 s after Redis came back");
     }
 
     /** Registers a new user and returns an access token for it. */

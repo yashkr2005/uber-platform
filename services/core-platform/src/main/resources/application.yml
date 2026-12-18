@@ -128,6 +128,18 @@ uber:
     # unless this is true, which only application-local.yml and tests set.
     dev-integrations-allowed: false
 
+  # --- Redis circuit breaker (com.uber.common.redis) ----------------------------
+  # After most recent Redis calls failed, calls fail at once for a while instead
+  # of each waiting 500 ms; fallbacks (Postgres for profiles, 503 for logins)
+  # answer right away.
+  redis:
+    circuit-breaker:
+      failure-rate-threshold: 50          # open when half ...
+      sliding-window-size: 10             # ... of the last 10 calls failed
+      minimum-number-of-calls: 5          # (once 5 were made)
+      wait-in-open-state: 5s              # then fail fast for 5 s (= Retry-After)
+      permitted-calls-in-half-open-state: 3   # then 3 trial calls decide
+
 server:
   port: 8080
   shutdown: graceful

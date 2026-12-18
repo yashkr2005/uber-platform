@@ -97,6 +97,7 @@ public abstract class IntegrationTest {
         registry.add("uber.auth.captcha.secret-key", () -> FakeTurnstile.SECRET);
         registry.add("uber.auth.captcha.verify-url", TURNSTILE::verifyUrl);
         registry.add("uber.auth.dev-integrations-allowed", () -> "true");   // the dev SMS outbox
+        registry.add("uber.redis.circuit-breaker.wait-in-open-state", () -> "2s");   // shorter, for the outage test
     }
 
     protected static String pgBouncerUrl(String database) {
