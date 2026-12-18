@@ -538,7 +538,7 @@ static_resources:
                     socket_address: { address: core-platform, port_value: 8080 }
 
     # -------------------------------------------------------------------------
-    # location-gateway: long-lived WebSockets (built from Day 9).
+    # location-gateway: long-lived WebSockets (built from Day 10).
     # -------------------------------------------------------------------------
     - name: location_gateway
       type: STRICT_DNS
