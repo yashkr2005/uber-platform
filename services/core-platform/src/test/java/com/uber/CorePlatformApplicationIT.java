@@ -221,6 +221,42 @@ class CorePlatformApplicationIT extends IntegrationTest {
         assertThat(UUID.fromString(returned)).isNotNull();
     }
 
+    // --- Errors (ApiExceptionHandler) ----------------------------------------------
+
+    @Test
+    void aBugIsAPlain500ForTheClientAndAFullStackTraceForEngineers(CapturedOutput output) throws Exception {
+        HttpResponse<String> response = get(serverPort, "/__it/fail/bug", "it-bug-001");
+
+        assertThat(response.statusCode()).isEqualTo(500);
+        assertThat(response.headers().firstValue("Content-Type")).hasValueSatisfying(type ->
+                assertThat(type).startsWith("application/problem+json"));
+        JsonNode body = json.readTree(response.body());
+        assertThat(body.path("code").asString()).isEqualTo("INTERNAL_ERROR");
+        assertThat(body.path("request_id").asString()).as("to quote to support").isEqualTo("it-bug-001");
+        assertThat(response.body()).as("no exception message, SQL, host name or class name")
+                .doesNotContain("leaky-detail", "SELECT", "db-primary", "IllegalStateException");
+
+        JsonNode line = awaitJsonLogLine(output, "unhandled_exception", "it-bug-001");
+        assertThat(line.path("log").path("level").asString()).isEqualTo("ERROR");
+        assertThat(line.path("error").path("message").asString()).contains("leaky-detail");
+        assertThat(line.path("error").path("stack_trace").asString())
+                .contains("IllegalStateException", "FailureProbeController");
+    }
+
+    @Test
+    void aDatabaseOutageIsARetryable503() throws Exception {
+        HttpResponse<String> response = get(serverPort, "/__it/fail/database", null);
+
+        assertThat(response.statusCode()).isEqualTo(503);
+        assertThat(response.headers().firstValue("Retry-After")).hasValue("5");
+        assertThat(json.readTree(response.body()).path("code").asString()).isEqualTo("DEPENDENCY_UNAVAILABLE");
+    }
+
+    @Test
+    void securityExceptionsKeepTheirStatusInsteadOfBecoming500() throws Exception {
+        assertThat(get(serverPort, "/__it/fail/denied", null).statusCode()).isEqualTo(403);
+    }
+
     // --- Health probes ------------------------------------------------------------
 
     @Test

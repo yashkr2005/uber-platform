@@ -6,10 +6,12 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.annotation.Order;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.testcontainers.containers.GenericContainer;
@@ -116,6 +118,11 @@ public abstract class IntegrationTest {
         ThreadProbeController threadProbeController() {
             return new ThreadProbeController();
         }
+
+        @Bean
+        FailureProbeController failureProbeController() {
+            return new FailureProbeController();
+        }
     }
 
     /**
@@ -129,6 +136,31 @@ public abstract class IntegrationTest {
         @GetMapping("/__it/thread")
         String thread() {
             return Thread.currentThread().isVirtual() ? "virtual" : "platform";
+        }
+    }
+
+    /** Fails on purpose, to check what a client sees when something breaks. */
+    @TestComponent
+    @RestController
+    public static class FailureProbeController {
+        public static final String BUG_DETAIL = "leaky-detail: SELECT * FROM users failed on db-primary.internal:5432";
+
+        /** A bug: an exception nobody handles, with a message that must not leak. */
+        @GetMapping("/__it/fail/bug")
+        String bug() {
+            throw new IllegalStateException(BUG_DETAIL);
+        }
+
+        /** What a database outage looks like when a query starts (Hikari found no connection in 2 s). */
+        @GetMapping("/__it/fail/database")
+        String database() {
+            throw new CannotCreateTransactionException("Could not open JPA EntityManager for transaction");
+        }
+
+        /** Spring Security's exceptions must keep their 401/403, not become 500. */
+        @GetMapping("/__it/fail/denied")
+        String denied() {
+            throw new AccessDeniedException("not yours");
         }
     }
 }
