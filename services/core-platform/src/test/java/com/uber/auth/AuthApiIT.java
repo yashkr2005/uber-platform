@@ -37,9 +37,11 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -332,7 +334,7 @@ class AuthApiIT extends IntegrationTest {
     // --- Refresh-token rotation --------------------------------------------------
 
     @Test
-    void refreshRotatesAndReuseEndsTheWholeSession() throws Exception {
+    void refreshRotatesAndReuseAfterTheGraceWindowEndsTheWholeSession() throws Exception {
         String phone = newPhone();
         register(phone);
         String first = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
@@ -344,9 +346,11 @@ class AuthApiIT extends IntegrationTest {
         assertThat(json.readTree(r1.body()).path("accessToken").asString()).isNotBlank();
 
         String sessionKey = "auth:session:" + second.substring(0, 36);
-        assertThat(redis.opsForHash().entries(sessionKey).toString()).as("Redis holds only hashes")
-                .doesNotContain(second, first).contains(sha256(second));
+        assertThat(redis.opsForHash().entries(sessionKey).toString())
+                .as("Redis holds hashes and a sealed copy, never a usable token")
+                .doesNotContain(second, first).contains(sha256(second), sha256(first));
 
+        endGraceWindow(sessionKey);
         HttpResponse<String> replay = refresh(first);   // e.g. a thief with a copied token
         assertThat(replay.statusCode()).isEqualTo(401);
         assertThat(code(replay)).isEqualTo("REFRESH_TOKEN_REUSED");
@@ -356,23 +360,49 @@ class AuthApiIT extends IntegrationTest {
         assertThat(code(refresh("not-a-token"))).isEqualTo("INVALID_REFRESH_TOKEN");
     }
 
+    /**
+     * An app waking up sends several requests at once; all find the access token
+     * expired and refresh with the same token. None of them may look like theft.
+     */
     @Test
-    void concurrentRefreshesWithOneTokenLetExactlyOneWin() throws Exception {
+    void parallelRefreshesFromOneAppAllGetTheSameNewToken() throws Exception {
         String phone = newPhone();
         register(phone);
         String token = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
 
-        List<Callable<Integer>> calls = new ArrayList<>();
+        List<Callable<HttpResponse<String>>> calls = new ArrayList<>();
         for (int i = 0; i < 8; i++) {
-            calls.add(() -> refresh(token).statusCode());
+            calls.add(() -> refresh(token));
         }
-        int wins = 0;
+        List<Integer> statuses = new ArrayList<>();
+        Set<String> newTokens = new HashSet<>();
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            for (Future<Integer> f : pool.invokeAll(calls)) {
-                wins += f.get() == 200 ? 1 : 0;
+            for (Future<HttpResponse<String>> f : pool.invokeAll(calls)) {
+                statuses.add(f.get().statusCode());
+                JsonNode body = json.readTree(f.get().body());
+                newTokens.add(body.path("refreshToken").asString());
+                assertThat(body.path("accessToken").asString()).isNotBlank();
             }
         }
-        assertThat(wins).as("the Lua check-and-swap is atomic").isEqualTo(1);
+        assertThat(statuses).as("no refresh looks like theft").containsOnly(200);
+        assertThat(newTokens).as("one swap (atomic Lua); the others got the same token").hasSize(1);
+
+        String shared = newTokens.iterator().next();
+        String sessionKey = "auth:session:" + shared.substring(0, 36);
+        assertThat(redis.opsForHash().get(sessionKey, "current")).isEqualTo(sha256(shared));
+        assertThat(refresh(shared).statusCode()).as("the session lives on").isEqualTo(200);
+    }
+
+    @Test
+    void theGraceWindowOnlyCoversTheLatestSwap() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String first = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
+        String second = json.readTree(refresh(first).body()).path("refreshToken").asString();
+        String third = json.readTree(refresh(second).body()).path("refreshToken").asString();
+
+        assertThat(code(refresh(first))).as("two swaps old: theft, even within 10 s").isEqualTo("REFRESH_TOKEN_REUSED");
+        assertThat(refresh(third).statusCode()).isEqualTo(401);
     }
 
     @Test
@@ -383,6 +413,48 @@ class AuthApiIT extends IntegrationTest {
 
         assertThat(post("/api/v1/auth/logout", Map.of("refreshToken", token), newAddress()).statusCode()).isEqualTo(204);
         assertThat(refresh(token).statusCode()).isEqualTo(401);
+    }
+
+    // --- Redis outage ---------------------------------------------------------------
+
+    /**
+     * Pauses Redis: connections stay open but nothing answers, the worst case
+     * (no quick "connection refused"). Sessions and risk counters live in Redis,
+     * so logins and refreshes stop, with a quick 503 that says when to retry;
+     * a refresh must not answer 401, or the app would throw its token away.
+     * Requests that only need an access token keep working.
+     */
+    @Test
+    void aRedisOutageIsAQuickRetryable503AndLoggedInUsersKeepWorking() throws Exception {
+        String phone = newPhone();
+        UUID userId = register(phone);
+        JsonNode tokens = json.readTree(login(phone, PASSWORD, newAddress(), null).body());
+        String access = tokens.path("accessToken").asString();
+        String refreshToken = tokens.path("refreshToken").asString();
+
+        REDIS.getDockerClient().pauseContainerCmd(REDIS.getContainerId()).exec();
+        try {
+            long started = System.nanoTime();
+            HttpResponse<String> loginDuringOutage = login(phone, PASSWORD, newAddress(), null);
+            long loginMillis = (System.nanoTime() - started) / 1_000_000;
+            assertThat(loginDuringOutage.statusCode()).isEqualTo(503);
+            assertThat(code(loginDuringOutage)).isEqualTo("DEPENDENCY_UNAVAILABLE");
+            assertThat(loginDuringOutage.headers().firstValue("Retry-After")).hasValue("5");
+            assertThat(loginMillis).as("well inside Envoy's 2.5 s timeout for auth calls").isLessThan(1_500);
+
+            HttpResponse<String> refreshDuringOutage = refresh(refreshToken);
+            assertThat(refreshDuringOutage.statusCode()).as("503, not 401: the app keeps its token").isEqualTo(503);
+
+            assertThat(get("/api/v1/users/" + userId, access).statusCode())
+                    .as("a logged-in user's request is answered from the database").isEqualTo(200);
+        } finally {
+            REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
+        }
+        // The timed-out refresh may still have run once Redis woke up (it was already
+        // sent). Either way the app's retry, within the grace window, keeps the session.
+        HttpResponse<String> retry = refresh(refreshToken);
+        assertThat(retry.statusCode()).as(retry.body()).isEqualTo(200);
+        assertThat(login(phone, PASSWORD, newAddress(), null).statusCode()).isEqualTo(200);
     }
 
     // --- Log hygiene ---------------------------------------------------------------
@@ -428,6 +500,11 @@ class AuthApiIT extends IntegrationTest {
             request.header("X-Captcha-Token", captchaToken);
         }
         return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /** As if 10 s had passed since the last swap. */
+    private void endGraceWindow(String sessionKey) {
+        redis.opsForHash().put(sessionKey, "rotated_at", "0");
     }
 
     private HttpResponse<String> refresh(String refreshToken) throws Exception {

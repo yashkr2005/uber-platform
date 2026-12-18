@@ -87,6 +87,10 @@ uber:
     audience: uber-apps
     access-token-ttl: 15m       # short: a stolen access token is useless soon
     refresh-token-ttl: 7d       # a session ends after 7 days without use
+    # An app waking up often sends 2-3 refreshes with the same token at once.
+    # For 10 s after a refresh, the old token gets the same new token instead of
+    # counting as theft (see RefreshTokens).
+    refresh-reuse-grace: 10s
     jwt-private-key: ${AUTH_JWT_PRIVATE_KEY}
     phone-pepper: ${AUTH_PHONE_PEPPER}
     pii-key: ${AUTH_PII_KEY_V1}

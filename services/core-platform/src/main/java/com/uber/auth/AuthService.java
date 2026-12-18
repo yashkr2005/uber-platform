@@ -112,15 +112,18 @@ public class AuthService {
         return startSession(user.get());
     }
 
+    /**
+     * Swaps the refresh token for a new one. A Redis outage surfaces as 503
+     * (ApiExceptionHandler), never as 401: an app that got 401 would throw its
+     * token away and log the user out over a short blip.
+     */
     public AuthResponse refresh(String refreshToken) {
         return switch (refreshTokens.rotate(refreshToken)) {
-            case Rotation.Rotated(UUID userId, String newToken) -> {
-                Optional<UserEntity> user = users.findByIdAndDeletedAtIsNull(userId).filter(UserEntity::isActive);
-                if (user.isEmpty()) {
-                    refreshTokens.revoke(newToken);
-                    throw invalidRefreshToken();
-                }
-                yield response(user.get(), newToken);
+            case Rotation.Rotated(UUID userId, String newToken) -> refreshed(userId, newToken);
+            case Rotation.Concurrent(UUID userId, String newToken) -> {
+                // Another request from the same app swapped this token moments ago.
+                log.atInfo().addKeyValue("user_id", userId).log("refresh_token_shared_within_grace");
+                yield refreshed(userId, newToken);
             }
             case Rotation.Reused(UUID userId) -> {
                 log.atWarn().addKeyValue("user_id", userId).log("refresh_token_reused");
@@ -133,6 +136,16 @@ public class AuthService {
 
     public void logout(String refreshToken) {
         refreshTokens.revoke(refreshToken);
+    }
+
+    /** A new access token for a still-active user; a deleted or disabled account ends the session. */
+    private AuthResponse refreshed(UUID userId, String refreshToken) {
+        Optional<UserEntity> user = users.findByIdAndDeletedAtIsNull(userId).filter(UserEntity::isActive);
+        if (user.isEmpty()) {
+            refreshTokens.revoke(refreshToken);
+            throw invalidRefreshToken();
+        }
+        return response(user.get(), refreshToken);
     }
 
     private AuthResponse startSession(UserEntity user) {
