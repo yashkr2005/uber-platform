@@ -408,6 +408,12 @@ static_resources:
                           issuer: uber-platform
                           audiences: [uber-apps]
                           forward: true
+                          # Only the Authorization header. Without this list Envoy also
+                          # accepts ?access_token=... in the URL, and URLs end up in
+                          # browser history, proxy logs and Referer headers.
+                          from_headers:
+                            - name: Authorization
+                              value_prefix: "Bearer "
                           payload_in_metadata: jwt_payload
                           remote_jwks:
                             http_uri:
@@ -520,12 +526,28 @@ static_resources:
             retry_budget:
               budget_percent: { value: 20.0 }
               min_retry_concurrency: 3
-      # Outlier detection: a pod that answers 5 errors (5xx) in a row is taken
-      # out of rotation for 30 s, longer each time it happens again. At most
-      # half the pods are ever ejected, so one bad dependency cannot empty the
-      # whole cluster.
-      outlier_detection:
-        consecutive_5xx: 5
+      # Outlier detection: a pod is taken out of rotation for 30 s (longer each
+      # time it happens again) after 5 failures in a row that show the POD is
+      # gone or stuck: connection refused or reset, or no answer in time.
+      #
+      # A pod that answers, even with a 5xx, stays. When Redis or the database
+      # is down, every pod answers 503; ejecting pods for that would move the
+      # traffic that still works (logged-in calls) onto half the pods, and
+      # keep the others out for 30 s after the outage ends (live run, after
+      # Day 9: 10 login 503s in a row and Envoy wanted to eject the only pod).
+      # A pod whose app is broken is the readiness probe's job.
+      #
+      # With 5+ pods, a pod much worse than its siblings is still ejected
+      # (success rate, relative); in a shared outage all are equally bad.
+      # At most half the pods are ever ejected.
+      outlier_detection: &pod_outliers
+        split_external_local_origin_errors: true
+        consecutive_local_origin_failure: 5
+        enforcing_consecutive_local_origin_failure: 100
+        enforcing_consecutive_5xx: 0
+        enforcing_consecutive_gateway_failure: 0
+        enforcing_success_rate: 100
+        success_rate_minimum_hosts: 5
         interval: 10s
         base_ejection_time: 30s
         max_ejection_percent: 50
@@ -556,6 +578,9 @@ static_resources:
             max_connections: 50000      # one connection per WebSocket
             max_requests: 50000
             max_pending_requests: 4096  # sockets waiting to connect (e.g. after a pod restart)
+      # Same rule as core-platform: a gateway pod that refuses or drops
+      # connections is ejected; one that answers is not.
+      outlier_detection: *pod_outliers
       load_assignment:
         cluster_name: location_gateway
         endpoints:

@@ -94,30 +94,32 @@ func checkTraffic() {
 		"served: %v", served)
 
 	fmt.Println("Outlier detection")
-	// Pod b fails every /api/flaky call, pod a never does. Which pod answers is
-	// random, so keep calling until b has failed 5 times, then 10 more calls.
+	// Pod b answers 500 to every /api/flaky call, pods a and c never do. A pod
+	// that answers is alive: a 5xx is also how every pod reports a shared
+	// outage (Redis or the database down), and ejecting pods for that would
+	// crowd the traffic that still works onto fewer pods. So b stays in
+	// rotation; pods that refuse connections are ejected (see Retries).
 	var codes []int
-	errors, afterEjection := 0, 0
-	for i := 0; i < 60 && afterEjection < 10; i++ {
+	errors := 0
+	for i := 0; i < 120 && errors < 10; i++ {
 		code := get(edge+"/api/flaky", nil).status
 		codes = append(codes, code)
-		switch {
-		case errors == 5 && code == 200:
-			afterEjection++
-		case code == 500:
+		if code == 500 {
 			errors++
 			if errors == 5 {
-				// Envoy decides the ejection on its main thread and then tells
-				// its worker threads; give that a moment before checking.
+				// Envoy decides ejections on its main thread, then tells the
+				// workers; give that a moment, as if it were going to eject.
 				time.Sleep(200 * time.Millisecond)
 			}
 		}
 	}
-	expect(errors == 5 && afterEjection == 10, "a pod is ejected after exactly 5 errors in a row; then only the good pod answers",
+	expect(errors == 10, "a pod that answers 500 keeps its share of traffic after 5 errors in a row (10 errors from b)",
 		"status codes: %v", codes)
-	expect(stat("cluster.core_platform.outlier_detection.ejections_enforced_consecutive_5xx") == 1,
-		"Envoy counted 1 ejection for consecutive 5xx", "stat = %d",
-		stat("cluster.core_platform.outlier_detection.ejections_enforced_consecutive_5xx"))
+	expect(stat("cluster.core_platform.outlier_detection.ejections_detected_consecutive_5xx") >= 1 &&
+		stat("cluster.core_platform.outlier_detection.ejections_enforced_total") == 0,
+		"Envoy notices the 5xx run but does not eject a pod that answers", "detected %d, enforced %d",
+		stat("cluster.core_platform.outlier_detection.ejections_detected_consecutive_5xx"),
+		stat("cluster.core_platform.outlier_detection.ejections_enforced_total"))
 
 	fmt.Println("Request IDs")
 	r := get(edge+"/api/v1/echo?token=edge-secret-123", http.Header{"X-Request-Id": {"edge-test-log-1"}})
@@ -327,6 +329,9 @@ func checkAccessTokens() {
 		"status %d, from stub %v, body %.100s", r.status, r.fromStub(), r.body)
 
 	token := tokenFor("edge-user-1")
+	r = get(target+"?access_token="+token, http.Header{"Authorization": {""}})
+	expect(r.status == 401 && !r.fromStub(), "a valid token in the URL (?access_token=) is refused: only the Authorization header counts",
+		"status %d, from stub %v", r.status, r.fromStub())
 	r = get(target, http.Header{"Authorization": {"Bearer " + token}})
 	expect(r.status == 200 && r.fromStub(), "a valid token gets through", "status %d", r.status)
 	expect(r.upstream("Authorization") == "Bearer "+token, "the token is forwarded, so core-platform can check it again",
@@ -454,10 +459,9 @@ func checkPriorities() {
 // listed in DNS. A refused connection is safe to retry (the request never
 // reached the app), so Envoy sends it to another pod and the client sees no error.
 func checkRetries() {
-	// Wait until pod b's ejection (outlier test) has ended. Envoy never ejects
-	// more than half the pods, so while b is out, a dead pod c could not be
-	// ejected and would keep getting half the traffic: a worse case than the
-	// one this test is about (one pod dies).
+	// No pod may be ejected yet (b answers 500 but is alive). Envoy never ejects
+	// more than half the pods, so an earlier ejection would hide whether the
+	// dead pod c gets ejected.
 	for deadline := time.Now().Add(40 * time.Second); time.Now().Before(deadline) &&
 		stat("cluster.core_platform.outlier_detection.ejections_active") != 0; {
 		time.Sleep(500 * time.Millisecond)
@@ -471,18 +475,23 @@ func checkRetries() {
 	// not retried (it may have reached the app); that is a different case.
 	time.Sleep(500 * time.Millisecond)
 	before := stat("cluster.core_platform.upstream_rq_retry")
-	codes, why := map[int]int{}, map[string]int{}
-	for range 30 {
+	ejected := func() int { return stat("cluster.core_platform.outlier_detection.ejections_enforced_consecutive_local_origin_failure") }
+	codes, why, sent := map[int]int{}, map[string]int{}, 0
+	// At least 30 requests, and on until c has been tried (and refused) 5 times
+	// in a row and ejected: which pod Envoy tries first is random.
+	for ; sent < 30 || (ejected() == 0 && sent < 150); sent++ {
 		r := get(edge+"/api/v1/echo", nil)
 		codes[r.status]++
 		if r.status != 200 {
 			why[strings.TrimSpace(string(r.body))]++
 		}
 	}
-	expect(codes[200] == 30, "while a pod refuses connections, Envoy retries elsewhere: the client sees only 200s",
+	expect(codes[200] == sent, "while a pod refuses connections, Envoy retries elsewhere: the client sees only 200s",
 		"status codes: %v, failures: %v", codes, why)
 	after := stat("cluster.core_platform.upstream_rq_retry")
 	expect(after > before, "Envoy counted the retries", "upstream_rq_retry %d -> %d", before, after)
+	expect(ejected() == 1, "a pod that refuses connections 5 times in a row is ejected", "local-origin ejections %d after %d requests",
+		ejected(), sent)
 
 	// Bring pod c back, so later tests (phase 2) start with three healthy pods.
 	if r := get("http://stub-c:9999/accept", nil); r.status != 200 {
