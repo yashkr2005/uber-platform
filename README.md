@@ -146,10 +146,14 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 `infra/envoy/envoy.yaml`, Envoy 1.40. Backends are found by name on the Docker network (`core-platform`, `location-gateway`), as a Kubernetes Service name would be; until they run, Envoy answers 503.
 
 - **Routing:** `/api/*` → core-platform :8080 (REST), `/ws/*` → location-gateway :8090 (WebSockets only there). Anything else, including `/actuator`, gets 404 from Envoy itself.
-- **Rate limiting:** each client address has its own token bucket: bursts of 200 requests, then 100 per second. Over that: 429 with `x-ratelimit-limit`, `-remaining` and `-reset`, so the app knows when to retry. One busy or hostile client uses up only its own budget. Generous on purpose, because many phones can share one carrier address; per-user limits follow once logins exist (Day 8). Buckets live in each Envoy pod.
+- **Access tokens at the edge:** every `/api/*` and `/ws/*` request except `/api/v1/auth/*` needs a valid access token. Envoy checks the RS256 signature against core-platform's public key (fetched from `/.well-known/jwks.json` at startup and every 5 minutes), the issuer, the audience and expiry, and answers 401 itself for a missing, forged, expired or unsigned token, so nothing reaches the app. The token is still forwarded and core-platform checks it again. Envoy adds no identity headers (a client could fake those); the verified claims stay in Envoy's request metadata.
+- **Local rate limit (per Envoy pod, per client address):** a token bucket of 200 requests refilled with 100 per second turns floods away first. Over it: 429 with `Retry-After: 1`. Generous on purpose, because many phones share one carrier address.
+- **Global rate limits (all Envoy pods, counters in Redis):** the `envoyproxy/ratelimit` service (`infra/ratelimit/config/uber-edge.yaml`) counts 60 requests a minute per **user** (the verified token's subject, so changing addresses does not help) and 30 sign-up/login calls a minute per **client address**. Over it: 429 with `x-ratelimit-limit/-remaining/-reset`. If the service or its Redis is down or slower than 100 ms, Envoy lets requests through (fails open): a Redis blip must not stop rides, and the local limit still applies.
+- **Priority load shedding:** logged-in calls use the HIGH circuit-breaker pool (192 in flight), sign-up and login the DEFAULT pool (64). A login flood fills only its own pool and gets 503 there, while riders and drivers who are already logged in keep theirs; HIGH is only reachable with a verified token.
+- **Errors Envoy writes itself** (401, 429) use the same `application/problem+json` format and `code` as core-platform (`UNAUTHENTICATED`, `RATE_LIMITED`).
 - **ID checks:** `/api/v1/trips/{id}`, `/api/v1/drivers/{id}` and `/api/v1/users/{id}` must carry a UUID; anything else (`abc123`, `1' OR 1=1`) gets 400 `INVALID_ID_FORMAT` from Envoy and never costs a cache or database lookup. Done by route matching (RE2 regex, linear time), not a script.
 - **Load balancing:** `STRICT_DNS` makes every pod behind the name a backend; "least request, power of two choices" sends each request (or new WebSocket) to the less busy of two random pods.
-- **Circuit breaker:** at most 256 requests in flight to core-platform; the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
+- **Circuit breaker:** at most 256 requests in flight to core-platform (HIGH 192 + DEFAULT 64, see priorities); the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
 - **Outlier detection:** a pod that returns 5 errors in a row is ejected for 30 s (never more than half the pods).
 - **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform's own DB wait is shorter (2 s), so it normally answers first. Envoy closes idle backend connections after 60 s, before Tomcat (75 s), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
 - **Retries:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
@@ -157,7 +161,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Request IDs:** the app's `X-Request-Id` is kept if it is 1–64 letters, digits or `. _ : -` (the same rule as core-platform), refused with 400 otherwise, and created as a UUID when missing. It is returned on every answer, so Envoy's and core-platform's log lines always share one `request_id`.
 - **Access log:** one JSON line per request with the same field names as core-platform, plus `upstream_cluster`, `upstream_host`, `upstream_attempts`, `response_flags` (`RL` rate limited, `UO` overflow, `UT` timeout, `UH` no healthy backend, `NR` no route) and `edge_rejected` (which edge rule refused the request). Never the query string, headers or body.
 
-`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose or refuse connections) and two client addresses in front, and checks every rule above: 64 checks, including 300 simultaneous requests against the circuit breaker, one client flooding while another is unaffected, retries while a pod refuses connections, and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
+`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose, refuse connections, and serve a test JWKS), the rate limit service with its own Redis, and two client addresses in front, and checks every rule above: tokens that are missing, forged, expired, for another audience or issuer, or unsigned; the per-user and per-address global limits; 300 simultaneous requests against the circuit breaker; a login flood that must not slow logged-in calls; fail-open with the rate limit service stopped; retries while a pod refuses connections; and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
 
 ## Database tests
 
@@ -169,7 +173,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 ## Repository layout
 
 ```
-infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, Prometheus, OSRM
+infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus, OSRM
 scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
@@ -191,4 +195,5 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 6 | Envoy edge proxy: routing, load balancing, circuit breaker, outlier detection, timeouts, JSON access log, edge tests | Done |
 | 7 | Envoy: per-client rate limiting, 20% retry budget, UUID and request-ID checks at the edge | Done |
 | 8 | Accounts and tokens: Argon2id, RS256 JWT + rotating refresh tokens, encrypted phone numbers, step-up CAPTCHA, RedisBloom shield | Done |
-| 9+ | Envoy JWT check and global rate limits, Go gateway, dispatch, payments, observability | Planned |
+| 9 | Envoy checks access tokens (jwt_authn + JWKS), global per-user/per-address rate limits (envoyproxy/ratelimit + Redis), priority load shedding | Done |
+| 10+ | Go location gateway, dispatch, pricing, payments, observability | Planned |
