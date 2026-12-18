@@ -1,0 +1,33 @@
+# =============================================================================
+# Global (fleet-wide) rate limits, enforced by envoyproxy/ratelimit with its
+# counters in Redis. Every Envoy pod asks this one service, so a limit holds no
+# matter how many Envoy pods run (Envoy's own local limit is per pod).
+#
+# For each request Envoy sends a list of "descriptors" built by the route's
+# rate_limits (infra/envoy/envoy.yaml); the most specific rule below that
+# matches is counted. Windows are fixed calendar minutes.
+# =============================================================================
+domain: uber-edge
+descriptors:
+  # Sign-up, login, refresh, logout: per client address. Caps password
+  # guessing from one machine at 30 tries a minute across all Envoy pods (the
+  # app adds per-phone CAPTCHA on top). Per address, never one shared bucket:
+  # a shared one would let a single attacker lock every rider out of login.
+  - key: route_group
+    value: auth
+    descriptors:
+      - key: remote_address
+        rate_limit:
+          unit: minute
+          requests_per_unit: 30
+
+  # Everything that needs a login: per user, keyed by the subject of the token
+  # Envoy has just verified. Rotating addresses does not help a scripted
+  # account; it is the same user.
+  - key: route_group
+    value: api
+    descriptors:
+      - key: user_id
+        rate_limit:
+          unit: minute
+          requests_per_unit: 60

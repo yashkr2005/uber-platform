@@ -194,7 +194,36 @@ services:
       - uber-net
 
   # ---------------------------------------------------------------------------
-  # 7. Envoy (edge proxy): the single entry point for the apps.
+  # 7. Global rate limit service: one set of counters (in Redis) for every
+  # Envoy pod, so per-user and per-address limits hold fleet-wide. Rules:
+  # ratelimit/config/uber-edge.yaml. Internal only: Envoy reaches it on uber-net
+  # (gRPC :8081); no port is published (8081 on the Mac is core-platform's).
+  # Pinned to a commit tag: the project publishes no version numbers.
+  # ---------------------------------------------------------------------------
+  ratelimit:
+    image: envoyproxy/ratelimit:a7a61514
+    container_name: uber-ratelimit
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_SOCKET_TYPE: tcp
+      REDIS_URL: redis:6379
+      RUNTIME_ROOT: /data
+      RUNTIME_SUBDIRECTORY: ratelimit
+      RUNTIME_WATCH_ROOT: "false"
+      RUNTIME_IGNOREDOTFILES: "true"
+      USE_STATSD: "false"
+      LOG_LEVEL: info
+      LOG_FORMAT: json
+    volumes:
+      - ./ratelimit:/data/ratelimit:ro
+    read_only: true                     # distroless, runs as a non-root user, writes nothing
+    networks:
+      - uber-net
+
+  # ---------------------------------------------------------------------------
+  # 8. Envoy (edge proxy): the single entry point for the apps.
   # /api/* goes to core-platform, /ws/* to location-gateway; both are found by
   # name on uber-net (`make core-run` joins it as "core-platform"). Starts fine
   # without them and answers 503 until they run. Rules: envoy/envoy.yaml,
