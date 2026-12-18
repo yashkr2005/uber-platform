@@ -4,10 +4,12 @@
 //
 //	STUB_INSTANCE  name returned in every answer (which backend served it)
 //	STUB_FLAKY     "true": /api/flaky answers 500 (a broken pod)
+//	STUB_JWKS      file served at /.well-known/jwks.json (the public key Envoy
+//	               checks access tokens with, like core-platform's)
 //
 // Any request with ?ms=N waits N milliseconds before answering. On :9999,
 // GET /refuse closes :8080, so from then on connections to it are refused
-// (a crashed pod that is still in DNS).
+// (a crashed pod that is still in DNS), and GET /accept opens it again.
 package main
 
 import (
@@ -21,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +33,7 @@ const websocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 func main() {
 	instance := os.Getenv("STUB_INSTANCE")
 	flaky := os.Getenv("STUB_FLAKY") == "true"
+	jwksFile := os.Getenv("STUB_JWKS")
 
 	servers := map[string]*http.Server{}
 	for _, port := range []string{"8080", "8090"} {
@@ -41,27 +45,45 @@ func main() {
 			}
 			echo(w, r)
 		})
+		mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			http.ServeFile(w, r, jwksFile)
+		})
 		mux.HandleFunc("/ws/", websocketEcho)
 		mux.HandleFunc("/", echo)
 
-		server := &http.Server{Addr: ":" + port, Handler: stamp(instance, port, delay(mux)), ReadHeaderTimeout: 5 * time.Second}
-		servers[port] = server
-		go func() {
-			if err := server.ListenAndServe(); err != http.ErrServerClosed {
-				log.Fatal(err)
-			}
-		}()
+		servers[port] = listen(port, stamp(instance, port, delay(mux)))
 	}
 
 	control := http.NewServeMux()
+	var mu sync.Mutex
 	control.HandleFunc("/refuse", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		_ = servers["8080"].Close() // closes the listener and every open connection
 		fmt.Fprintf(w, "stub %s now refuses connections on :8080\n", instance)
+	})
+	control.HandleFunc("/accept", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		handler := servers["8080"].Handler
+		servers["8080"] = listen("8080", handler)
+		fmt.Fprintf(w, "stub %s accepts connections on :8080 again\n", instance)
 	})
 	go func() { log.Fatal(http.ListenAndServe(":9999", control)) }()
 
 	log.Printf("stub %s listening on :8080 and :8090", instance)
 	select {}
+}
+
+func listen(port string, handler http.Handler) *http.Server {
+	server := &http.Server{Addr: ":" + port, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := server.ListenAndServe(); err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+	return server
 }
 
 // stamp marks every answer with the instance and port that produced it.

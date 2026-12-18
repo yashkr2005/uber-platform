@@ -1,8 +1,12 @@
 // Command check tests an Envoy that runs the real infra/envoy/envoy.yaml, with
 // stub backends behind it (started by scripts/edge/verify-envoy.sh).
 //
-//	check              requests through http://envoy:8000, plus the admin API
-//	check -access-log  checks Envoy's access log, read from stdin
+//	check -make-keys DIR   writes the test signing key and its JWKS into DIR
+//	check                  requests through http://envoy:8000, plus the admin API
+//	check -phase ratelimit-down
+//	                       with the global rate limit service stopped: fail-open
+//	                       and priority load shedding
+//	check -access-log      checks Envoy's access log, read from stdin
 package main
 
 import (
@@ -47,10 +51,21 @@ func expect(ok bool, name, detail string, args ...any) {
 
 func main() {
 	accessLog := flag.Bool("access-log", false, "check the access log on stdin")
+	makeKeysIn := flag.String("make-keys", "", "write a test signing key and its JWKS into this directory")
+	phase := flag.String("phase", "", "ratelimit-down: checks to run with the rate limit service stopped")
 	flag.Parse()
-	if *accessLog {
+	switch {
+	case *makeKeysIn != "":
+		if err := makeKeys(*makeKeysIn); err != nil {
+			fmt.Println("make-keys:", err)
+			os.Exit(1)
+		}
+		return
+	case *accessLog:
 		checkAccessLog(os.Stdin)
-	} else {
+	case *phase == "ratelimit-down":
+		checkWithoutRateLimitService()
+	default:
 		checkTraffic()
 	}
 	fmt.Println()
@@ -186,6 +201,9 @@ func checkTraffic() {
 	r = get(edge+"/api/slow?ms=3500", http.Header{"X-Envoy-Upstream-Rq-Timeout-Ms": {"10000"}})
 	expect(r.status == 504, "a client cannot raise its own timeout", "status %d after %v", r.status, r.elapsed)
 
+	fmt.Println("Access tokens at the edge")
+	checkAccessTokens()
+
 	fmt.Println("Timeouts")
 	r = get(edge+"/api/slow?ms=3500", nil)
 	expect(r.status == 504 && r.elapsed > 2400*time.Millisecond && r.elapsed < 3200*time.Millisecond,
@@ -199,16 +217,23 @@ func checkTraffic() {
 	fmt.Println("Circuit breaker")
 	checkCircuitBreaker()
 
-	fmt.Println("Rate limiting")
+	fmt.Println("Rate limiting (local, per client address)")
 	checkRateLimit()
 
+	fmt.Println("Global rate limits (all Envoy pods, counters in Redis)")
+	checkGlobalRateLimits()
+
 	fmt.Println("WebSockets")
+	r = get(edge+"/ws/driver", http.Header{"Authorization": {""}, "Connection": {"Upgrade"}, "Upgrade": {"websocket"},
+		"Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}})
+	expect(r.status == 401 && !r.fromStub(), "a WebSocket without an access token is refused (401)", "status %d", r.status)
 	checkWebSocket()
 	r = get(edge+"/api/v1/echo", http.Header{
 		"Connection": {"Upgrade"}, "Upgrade": {"websocket"},
 		"Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="},
 	})
-	expect(r.status == 403 && !r.fromStub(), "a WebSocket upgrade on /api/ is refused (403)", "status %d", r.status)
+	expect(r.status == 403 && !r.fromStub() && r.code() == "FORBIDDEN", "a WebSocket upgrade on /api/ is refused (403 FORBIDDEN)",
+		"status %d", r.status)
 
 	fmt.Println("Retries")
 	checkRetries()
@@ -253,9 +278,10 @@ func checkRateLimit() {
 	expect(limited > 0 && ok >= 200 && other == 0, "a client over its budget gets 429 (bursts of 200, then 100/s)",
 		"200: %d, 429: %d, other: %d", ok, limited, other)
 	h := sample.header
-	expect(h.Get("X-Ratelimit-Limit") == "200" && h.Get("X-Ratelimit-Remaining") == "0" && h.Get("X-Ratelimit-Reset") != "" &&
-		h.Get("X-Edge-Rejected") == "rate-limited" && !sample.fromStub(),
-		"a 429 says when to try again (x-ratelimit-*) and never reaches a backend", "headers: %v", h)
+	expect(h.Get("Retry-After") == "1" && h.Get("X-Edge-Rejected") == "rate-limited" && sample.code() == "RATE_LIMITED" &&
+		h.Get("Content-Type") == "application/problem+json" && !sample.fromStub(),
+		"a 429 says when to try again (Retry-After: 1), in the API's error format, and never reaches a backend",
+		"headers: %v, body %.120s", h, sample.body)
 
 	bOK := 0
 	for range 5 {
@@ -269,6 +295,159 @@ func checkRateLimit() {
 	r := get(edge+"/api/v1/echo", nil)
 	expect(r.status == 200, "client A can continue once its bucket refills (1 s)", "status %d", r.status)
 	time.Sleep(2 * time.Second) // let A's bucket fill up again for the tests that follow
+}
+
+// checkAccessTokens: Envoy refuses every bad token with 401 before anything
+// reaches a backend, lets a valid one through (and forwards it, so
+// core-platform can check it again), and leaves the login endpoints open.
+func checkAccessTokens() {
+	signing, stranger := keys()
+	valid := validClaims("edge-user-1")
+	past := time.Now().Add(-2 * time.Minute).Unix()
+	target := edge + "/api/v1/users/" + uuid7
+	for _, c := range []struct{ name, auth string }{
+		{"no token", ""},
+		{"a token that is not a JWT", "Bearer not.a.jwt"},
+		{"a token signed by an unknown key", "Bearer " + sign(stranger, valid)},
+		{"an expired token", "Bearer " + sign(signing, valid.with("exp", past))},
+		{"a token from another issuer", "Bearer " + sign(signing, valid.with("iss", "evil"))},
+		{"an unsigned token (alg none)", "Bearer " + unsigned(valid)},
+	} {
+		r := get(target, http.Header{"Authorization": {c.auth}})
+		expect(r.status == 401 && !r.fromStub() && r.code() == "UNAUTHENTICATED" &&
+			r.header.Get("Content-Type") == "application/problem+json" && strings.HasPrefix(r.header.Get("Www-Authenticate"), "Bearer"),
+			"with "+c.name+": 401 UNAUTHENTICATED from Envoy, never reaches a backend",
+			"status %d, from stub %v, body %.100s", r.status, r.fromStub(), r.body)
+	}
+	// Genuine, but issued for another service: Envoy answers 403 (refreshing the
+	// token would not help, unlike for a 401).
+	r := get(target, http.Header{"Authorization": {"Bearer " + sign(signing, valid.with("aud", []string{"someone-else"}))}})
+	expect(r.status == 403 && !r.fromStub() && r.code() == "FORBIDDEN" && r.header.Get("Content-Type") == "application/problem+json",
+		"with a token for another audience: 403 FORBIDDEN from Envoy, never reaches a backend",
+		"status %d, from stub %v, body %.100s", r.status, r.fromStub(), r.body)
+
+	token := tokenFor("edge-user-1")
+	r = get(target, http.Header{"Authorization": {"Bearer " + token}})
+	expect(r.status == 200 && r.fromStub(), "a valid token gets through", "status %d", r.status)
+	expect(r.upstream("Authorization") == "Bearer "+token, "the token is forwarded, so core-platform can check it again",
+		"backend saw %.40q", r.upstream("Authorization"))
+	// From address B: address A's 30 logins a minute are counted exactly below.
+	r = post(edgeB+"/api/v1/auth/login", nil)
+	expect(r.status == 200 && r.fromStub(), "login needs no token (/api/v1/auth/* is public)", "status %d", r.status)
+}
+
+// checkGlobalRateLimits: 60 requests a minute per user and 30 logins a minute
+// per address, counted in Redis for all Envoy pods (windows are calendar
+// minutes, so the test waits for a fresh one if the current one is nearly over).
+func checkGlobalRateLimits() {
+	if s := time.Now().Second(); s > 40 {
+		time.Sleep(time.Duration(61-s) * time.Second)
+	}
+	heavy := "edge-test-heavy-user"
+	ok := 0
+	for range 60 {
+		if get(edge+"/api/v1/echo", bearer(heavy)).status == 200 {
+			ok++
+		}
+	}
+	expect(ok == 60, "a user's first 60 requests in a minute pass", "%d of 60 passed", ok)
+	r := get(edge+"/api/v1/echo", bearer(heavy))
+	expect(r.status == 429 && !r.fromStub() && r.code() == "RATE_LIMITED" && r.header.Get("X-Envoy-Ratelimited") == "true" &&
+		strings.HasPrefix(r.header.Get("X-Ratelimit-Limit"), "60"),
+		"request 61 gets 429 RATE_LIMITED with x-ratelimit-limit 60", "status %d, headers %v", r.status, r.header)
+	r = get(edgeB+"/api/v1/echo", bearer(heavy))
+	expect(r.status == 429, "the same user from another address is still limited: the limit follows the user", "status %d", r.status)
+	spoofed := bearer(heavy)
+	spoofed.Set("X-User-Id", "someone-else")
+	r = get(edge+"/api/v1/echo", spoofed)
+	expect(r.status == 429, "a client-sent X-User-Id header does not change whose limit counts (it is the verified token's)",
+		"status %d", r.status)
+	r = get(edge+"/api/v1/echo", bearer("edge-test-light-user"))
+	expect(r.status == 200, "another user from the same address is not limited", "status %d", r.status)
+
+	ok = 0
+	for range 30 {
+		if post(edge+"/api/v1/auth/login", nil).status == 200 {
+			ok++
+		}
+	}
+	r = post(edge+"/api/v1/auth/login", nil)
+	expect(ok == 30 && r.status == 429 && r.code() == "RATE_LIMITED",
+		"30 logins a minute per address pass, the 31st gets 429", "%d of 30 passed, then %d", ok, r.status)
+	r = post(edgeB+"/api/v1/auth/login", nil)
+	expect(r.status == 200, "logins from another address are not affected", "status %d", r.status)
+}
+
+// checkWithoutRateLimitService runs after verify-envoy.sh stopped the global
+// rate limit service.
+func checkWithoutRateLimitService() {
+	fmt.Println("Global rate limit service down")
+	before := stat("cluster.core_platform.ratelimit.failure_mode_allowed")
+	codes := map[int]int{}
+	for range 5 {
+		codes[get(edge+"/api/v1/echo", bearer("edge-test-heavy-user")).status]++
+	}
+	expect(codes[200] == 5, "requests still go through: the edge fails open, rides do not stop", "status codes: %v", codes)
+	expect(stat("cluster.core_platform.ratelimit.failure_mode_allowed") >= before+5, "Envoy counted each fail-open",
+		"failure_mode_allowed %d -> %d", before, stat("cluster.core_platform.ratelimit.failure_mode_allowed"))
+
+	fmt.Println("Priority load shedding")
+	checkPriorities()
+}
+
+// checkPriorities floods logins (DEFAULT pool, 64 in flight) while logged-in
+// calls run (HIGH pool): the flood is shed with 503, logged-in calls are not.
+// The global limit (30 logins a minute) is down in this phase, which is what
+// lets 160 logins through to the circuit breaker at all.
+func checkPriorities() {
+	type result struct {
+		high       bool
+		status     int
+		overloaded bool
+	}
+	var mu sync.Mutex
+	var results []result
+	var wg sync.WaitGroup
+	for i := range 200 {
+		wg.Go(func() {
+			target := edge
+			if i%2 == 1 {
+				target = edgeB
+			}
+			high := i%5 == 0 // 40 logged-in calls among 160 logins
+			var r response
+			if high {
+				r = get(target+"/api/slow?ms=600", nil)
+			} else {
+				r = post(target+"/api/v1/auth/login?ms=1000", nil)
+			}
+			mu.Lock()
+			results = append(results, result{high, r.status, r.header.Get("X-Envoy-Overloaded") == "true"})
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	highOK, lowOK, lowShed, lowOther, highOther := 0, 0, 0, map[int]int{}, map[int]int{}
+	for _, r := range results {
+		switch {
+		case r.high && r.status == 200:
+			highOK++
+		case r.high:
+			highOther[r.status]++
+		case !r.high && r.status == 200:
+			lowOK++
+		case !r.high && r.status == 503 && r.overloaded:
+			lowShed++
+		case !r.high:
+			lowOther[r.status]++
+		}
+	}
+	expect(highOK == 40, "all 40 logged-in calls succeed during a login flood", "%d of 40 succeeded, others %v", highOK, highOther)
+	// 200 requests is less than the 256 the two pools hold together: logins are
+	// held to their own pool even though the HIGH pool has room to spare.
+	expect(lowShed > 0 && lowOK >= 64 && lowOK <= 96 && len(lowOther) == 0,
+		"logins get no more than their own pool (64 in flight, 32 waiting); the rest get 503 at once",
+		"logins: %d ok, %d shed, other %v", lowOK, lowShed, lowOther)
 }
 
 // checkRetries makes pod c refuse connections, like a crashed pod that is still
@@ -304,13 +483,19 @@ func checkRetries() {
 		"status codes: %v, failures: %v", codes, why)
 	after := stat("cluster.core_platform.upstream_rq_retry")
 	expect(after > before, "Envoy counted the retries", "upstream_rq_retry %d -> %d", before, after)
+
+	// Bring pod c back, so later tests (phase 2) start with three healthy pods.
+	if r := get("http://stub-c:9999/accept", nil); r.status != 200 {
+		expect(false, "pod c accepts connections again", "status %d", r.status)
+	}
 }
 
-// checkCircuitBreaker sends 300 requests of 0.6 s at once, half from each client
-// address (each address may burst 200, so the rate limit stays out of the way).
-// core_platform allows 256 in flight; the rest must be refused at once rather
-// than queue. (A request that briefly waits for a new connection still ends far
-// inside 2.5 s.)
+// checkCircuitBreaker sends 300 logged-in requests of 0.6 s at once, half from
+// each client address (each address may burst 200, so the local rate limit
+// stays out of the way; every request is a new user, so the per-user limit
+// does too). The HIGH pool allows 192 in flight; the rest must be refused at
+// once rather than queue. (A request that briefly waits for a new connection
+// still ends far inside 2.5 s.)
 func checkCircuitBreaker() {
 	type result struct {
 		status     int
@@ -328,7 +513,9 @@ func checkCircuitBreaker() {
 			if i%2 == 1 {
 				target = edgeB
 			}
-			resp, err := client.Get(target + "/api/slow?ms=600")
+			req, _ := http.NewRequest(http.MethodGet, target+"/api/slow?ms=600", nil)
+			req.Header.Set("Authorization", "Bearer "+tokenFor(newUser()))
+			resp, err := client.Do(req)
 			if err != nil {
 				return
 			}
@@ -355,7 +542,7 @@ func checkCircuitBreaker() {
 			others[fmt.Sprintf("%d after %v", r.status, r.elapsed.Round(100*time.Millisecond))]++
 		}
 	}
-	expect(shed > 0 && ok >= 256 && other == 0, "over the limit, extra requests get 503 and the rest succeed",
+	expect(shed > 0 && ok >= 192 && other == 0, "over the HIGH pool's 192, extra requests get 503 and the rest succeed",
 		"200: %d, 503 overloaded: %d, other: %d %v", ok, shed, other, others)
 	expect(shed > 0 && slowShed == 0, "refused requests are answered at once, not after waiting",
 		"%d of %d refusals took over 500 ms", slowShed, shed)
@@ -380,7 +567,7 @@ func checkWebSocket() {
 	_, _ = rand.Read(keyBytes)
 	key := base64.StdEncoding.EncodeToString(keyBytes)
 	fmt.Fprintf(conn, "GET /ws/driver HTTP/1.1\r\nHost: envoy\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
-		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", key)
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\nAuthorization: Bearer %s\r\n\r\n", key, tokenFor(newUser()))
 
 	reader := bufio.NewReader(conn)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -391,7 +578,7 @@ func checkWebSocket() {
 	}
 	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	expect(resp.StatusCode == 101 && resp.Header.Get("Sec-Websocket-Accept") == base64.StdEncoding.EncodeToString(sum[:]),
-		"/ws/* upgrades to a WebSocket", "status %d", resp.StatusCode)
+		"/ws/* with a valid token upgrades to a WebSocket", "status %d", resp.StatusCode)
 	expect(resp.Header.Get("X-Stub-Port") == "8090", "/ws/* reaches location-gateway (:8090)", "port %q", resp.Header.Get("X-Stub-Port"))
 
 	roundTrip := func(msg string) bool {
@@ -422,15 +609,33 @@ var plain = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// get sends the path exactly as written (no cleaning by Go), e.g. /api/../x.
 func get(url string, h http.Header) response {
+	return send(http.MethodGet, url, h)
+}
+
+func post(url string, h http.Header) response {
+	return send(http.MethodPost, url, h)
+}
+
+// send sends the path exactly as written (no cleaning by Go), e.g. /api/../x.
+// Calls to /api/ (except the public /api/v1/auth/) carry a valid access token
+// for a new random user, unless the test sets Authorization itself; an empty
+// Authorization value means "send no token".
+func send(method, url string, h http.Header) response {
 	base, path, _ := strings.Cut(strings.TrimPrefix(url, "http://"), "/")
-	req, err := http.NewRequest(http.MethodGet, "http://"+base+"/", nil)
+	req, err := http.NewRequest(method, "http://"+base+"/", nil)
 	if err != nil {
 		return response{}
 	}
 	req.URL.Opaque = "/" + path
+	protected := strings.HasPrefix("/"+path, "/api/") && !strings.HasPrefix("/"+path, "/api/v1/auth/")
+	if _, set := h["Authorization"]; !set && protected {
+		req.Header.Set("Authorization", "Bearer "+tokenFor(newUser()))
+	}
 	for k, v := range h {
+		if k == "Authorization" && len(v) == 1 && v[0] == "" {
+			continue
+		}
 		req.Header[k] = v
 	}
 	start := time.Now()
@@ -444,6 +649,13 @@ func get(url string, h http.Header) response {
 }
 
 func (r response) fromStub() bool { return r.header.Get("X-Stub-Instance") != "" }
+
+// code is the "code" field of a problem+json error body.
+func (r response) code() string {
+	var problem struct{ Code string }
+	_ = json.Unmarshal(r.body, &problem)
+	return problem.Code
+}
 
 // upstream returns a header as the backend received it (from the stub's echo).
 func (r response) upstream(name string) string {
@@ -538,10 +750,21 @@ func checkAccessLog(in io.Reader) {
 		}
 	}
 	expect(longest <= 64, "no request_id in the log is longer than 64 characters", "longest: %d", longest)
-	for _, reason := range []string{"rate-limited", "invalid-request-id", "invalid-id"} {
+	for _, reason := range []string{"rate-limited", "invalid-request-id", "invalid-id", "unauthenticated", "forbidden"} {
 		expect(rejected[reason], "edge_rejected records "+reason, "values seen: %v", rejected)
 	}
 	expect(retried, "a retried request is logged with upstream_attempts 2", "no such line")
+	tokenRefusals, reachedUpstream := 0, 0
+	for _, e := range lines {
+		if details, _ := e["response_code_details"].(string); strings.HasPrefix(details, "jwt_authn_access_denied") {
+			tokenRefusals++
+			if e["upstream_host"] != nil {
+				reachedUpstream++
+			}
+		}
+	}
+	expect(tokenRefusals >= 8 && reachedUpstream == 0, "token refusals are logged as jwt_authn_access_denied and never reached a backend",
+		"%d refusals, %d with an upstream host", tokenRefusals, reachedUpstream)
 	expect(marked != nil && marked["http_path"] == "/api/v1/echo" && marked["upstream_cluster"] == "core_platform" &&
 		marked["http_status"] == float64(200),
 		"a request is logged with its request_id, path, cluster and status", "line: %v", marked)

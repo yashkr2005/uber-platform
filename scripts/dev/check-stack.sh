@@ -36,6 +36,7 @@ for c in uber-postgres uber-pgbouncer uber-redis uber-kafka uber-envoy; do
   check "$c is healthy" healthy "$c"
 done
 check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
+check "uber-ratelimit is running" test "$(docker inspect -f '{{.State.Running}}' uber-ratelimit 2>/dev/null)" = true
 check "uber-kafka-init created the topics and exited cleanly" \
   test "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' uber-kafka-init 2>/dev/null)" = "exited 0"
 
@@ -84,13 +85,30 @@ http_code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 check "admin reports LIVE" bash -c "curl -fsS http://localhost:9901/ready | grep -qx LIVE"
 check "unknown paths get 404 from Envoy itself" test "$(http_code http://localhost:8000/)" = 404
 check "/actuator is not reachable through the edge" test "$(http_code http://localhost:8000/actuator/health)" = 404
-check "a trip ID that is not a UUID gets 400 from Envoy" test "$(http_code http://localhost:8000/api/v1/trips/not-a-uuid)" = 400
+check "an /api/ call without an access token gets 401 UNAUTHENTICATED from Envoy" bash -c \
+  "curl -s http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218 | grep -q '\"code\":\"UNAUTHENTICATED\"'"
+check "a forged access token gets 401 from Envoy" test \
+  "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer forged.jwt.token' http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218)" = 401
 check "an unsafe X-Request-Id gets 400 from Envoy" bash -c \
-  "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Request-Id: bad id' http://localhost:8000/api/v1/ping)\" = 400 ]"
-check "rate limiting answers with x-ratelimit headers" bash -c \
-  "curl -s -D - -o /dev/null http://localhost:8000/api/v1/ping | grep -qi '^x-ratelimit-limit: 200'"
-check "circuit breaker is loaded (core_platform: 256 requests in flight)" bash -c \
-  "curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::default_priority::max_requests::256'"
+  "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Request-Id: bad id' http://localhost:8000/)\" = 400 ]"
+check "circuit breaker pools are loaded (HIGH 192, DEFAULT 64 requests in flight)" bash -c \
+  "curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::high_priority::max_requests::192' && \
+   curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::default_priority::max_requests::64'"
+
+echo "Global rate limit service (reached from inside the Envoy container)"
+# The ratelimit image has no shell or curl; Envoy's container has bash, whose
+# /dev/tcp can send a plain HTTP request.
+rl_get() {
+  docker exec uber-envoy bash -c "exec 3<>/dev/tcp/ratelimit/$1 && printf 'GET $2 HTTP/1.1\r\nHost: ratelimit\r\nConnection: close\r\n\r\n' >&3 && timeout 2 cat <&3" | tr -d '\r'
+}
+rl_healthy() { rl_get 8080 /healthcheck | grep -qx OK; }
+rl_rules_loaded() {
+  local rules; rules=$(rl_get 6070 /rlconfig)
+  grep -q 'route_group_auth.remote_address: unit=MINUTE requests_per_unit=30' <<<"$rules" &&
+    grep -q 'route_group_api.user_id: unit=MINUTE requests_per_unit=60' <<<"$rules"
+}
+check "answers its health check" rl_healthy
+check "loaded the rules (30 logins/min per address, 60 calls/min per user)" rl_rules_loaded
 
 echo "Ports on your Mac"
 for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901; do
