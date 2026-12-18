@@ -200,15 +200,36 @@ services:
   # (gRPC :8081); no port is published (8081 on the Mac is core-platform's).
   # Pinned to a commit tag: the project publishes no version numbers.
   # ---------------------------------------------------------------------------
+  #
+  # The counters live in their OWN small Redis, not the app's:
+  #  - the app's Redis is noeviction (it must never silently drop driver
+  #    locks), so counters filling it would make the app's writes fail;
+  #  - a problem in one does not take down the other.
+  # Counters are short-lived and can be rebuilt: no persistence, and when full
+  # the soonest-expiring are dropped (at worst a limit undercounts briefly).
+  redis-ratelimit:
+    image: redis:7.4.12-alpine
+    container_name: uber-redis-ratelimit
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl",
+              "--save", "", "--appendonly", "no"]
+    read_only: true
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - uber-net
+
   ratelimit:
     image: envoyproxy/ratelimit:a7a61514
     container_name: uber-ratelimit
     depends_on:
-      redis:
+      redis-ratelimit:
         condition: service_healthy
     environment:
       REDIS_SOCKET_TYPE: tcp
-      REDIS_URL: redis:6379
+      REDIS_URL: redis-ratelimit:6379
       RUNTIME_ROOT: /data
       RUNTIME_SUBDIRECTORY: ratelimit
       RUNTIME_WATCH_ROOT: "false"

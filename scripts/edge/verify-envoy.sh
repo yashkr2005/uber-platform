@@ -23,7 +23,7 @@ export PATH="$PATH:$HOME/.docker/bin"   # Docker Desktop's CLI location on macOS
 image() { sed -n "s/^[[:space:]]*image:[[:space:]]*\($1:[^[:space:]]*\).*/\1/p" "$ROOT/infra/docker-compose.yml" | head -1; }
 ENVOY_IMAGE=$(image 'envoyproxy\/envoy')
 RATELIMIT_IMAGE=$(image 'envoyproxy\/ratelimit')
-REDIS_IMAGE=$(image 'redis\/redis-stack-server')
+REDIS_IMAGE=$(image 'redis')   # the rate limit service's own Redis (redis-ratelimit)
 GO_IMAGE="${GO_IMAGE:-golang:1.27.5-trixie}"
 for i in "$ENVOY_IMAGE" "$RATELIMIT_IMAGE" "$REDIS_IMAGE"; do
   [[ -n "$i" ]] || { echo "An image is missing from infra/docker-compose.yml" >&2; exit 1; }

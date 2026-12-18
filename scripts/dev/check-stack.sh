@@ -32,7 +32,7 @@ psql_in_pg() { docker exec -e PGPASSWORD="$1" uber-postgres psql "$2" -v ON_ERRO
 kafka() { docker exec uber-kafka "$@"; }
 
 echo "Containers"
-for c in uber-postgres uber-pgbouncer uber-redis uber-kafka uber-envoy; do
+for c in uber-postgres uber-pgbouncer uber-redis uber-redis-ratelimit uber-kafka uber-envoy; do
   check "$c is healthy" healthy "$c"
 done
 check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
@@ -109,6 +109,10 @@ rl_rules_loaded() {
 }
 check "answers its health check" rl_healthy
 check "loaded the rules (30 logins/min per address, 60 calls/min per user)" rl_rules_loaded
+check "keeps its counters in its own Redis (redis-ratelimit), not the app's" \
+  bash -c "docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' uber-ratelimit | grep -qx 'REDIS_URL=redis-ratelimit:6379'"
+check "its Redis drops the soonest-expiring counters when full (volatile-ttl)" \
+  bash -c "docker exec uber-redis-ratelimit redis-cli CONFIG GET maxmemory-policy | grep -qx volatile-ttl"
 
 echo "Ports on your Mac"
 for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901; do
