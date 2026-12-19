@@ -1,0 +1,294 @@
+// Package auth checks core-platform's access tokens: RS256 JWTs signed with
+// a key published at /.well-known/jwks.json.
+//
+// Envoy already checks every token on /ws/*. The gateway checks again
+// because it must know who is on each socket (the user ID and role come
+// from the verified token, never from a header a client could fake), and
+// because a request that skips Envoy (a misrouted pod, a debug port) must
+// not get in.
+//
+// The rules are the same as Envoy's and core-platform's: algorithm RS256
+// only, a known key ID, issuer uber-platform, audience uber-apps, an expiry,
+// a user ID that is a UUID and a known role.
+package auth
+
+import (
+	"context"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"regexp"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// Claims is what the gateway knows about the user on a socket.
+type Claims struct {
+	UserID    string
+	Role      string // RIDER, DRIVER or ADMIN
+	CityID    string
+	ExpiresAt time.Time
+}
+
+// Config names the key source and the values tokens must carry.
+type Config struct {
+	JWKSURL  string
+	Issuer   string
+	Audience string
+	// RefreshEvery: keys are fetched again this often (Envoy: 5 minutes).
+	RefreshEvery time.Duration
+	// MinFetchGap: at most one fetch per gap, whatever triggers it: a token
+	// with an unknown key ID, a failed fetch, a retry. Without it, a flood of
+	// tokens with made-up key IDs would turn into a flood of requests to
+	// core-platform.
+	MinFetchGap time.Duration
+}
+
+const (
+	maxTokenBytes = 4096     // core-platform's tokens are ~650 bytes
+	maxJWKSBytes  = 64 << 10 // a key set is ~1 KB per key
+	minKeyBits    = 2048     // NIST: RSA keys under 2048 bits are no longer acceptable
+	maxKeyBits    = 8192     // bigger keys only cost CPU on every check
+	fetchTimeout  = 3 * time.Second
+	clockLeeway   = 30 * time.Second
+)
+
+var (
+	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	knownRoles  = map[string]bool{"RIDER": true, "DRIVER": true, "ADMIN": true}
+
+	// ErrInvalidToken is returned for every refused token. The reason is in
+	// the wrapped error, for logs; callers answer a plain 401.
+	ErrInvalidToken = errors.New("invalid access token")
+)
+
+// Verifier checks tokens. Verify never waits for the network when it knows
+// the token's key: the key set is swapped in atomically by the refresher.
+type Verifier struct {
+	cfg    Config
+	log    *slog.Logger
+	client *http.Client
+	parser *jwt.Parser
+
+	keys atomic.Pointer[map[string]*rsa.PublicKey]
+
+	fetchMu   sync.Mutex   // one fetch at a time; never held by Verify for a known key
+	lastFetch atomic.Int64 // unix nanoseconds of the last attempt, successful or not
+	fetches   atomic.Int64 // attempts, for tests and logs
+}
+
+// NewVerifier returns a Verifier with no keys yet: run Run (or Refresh) to load them.
+func NewVerifier(cfg Config, log *slog.Logger) *Verifier {
+	if cfg.RefreshEvery <= 0 {
+		cfg.RefreshEvery = 5 * time.Minute
+	}
+	if cfg.MinFetchGap <= 0 {
+		cfg.MinFetchGap = 30 * time.Second
+	}
+	return &Verifier{
+		cfg:    cfg,
+		log:    log,
+		client: &http.Client{Timeout: fetchTimeout},
+		parser: jwt.NewParser(
+			jwt.WithValidMethods([]string{"RS256"}), // no "none", no HS256 with the public key
+			jwt.WithIssuer(cfg.Issuer),
+			jwt.WithAudience(cfg.Audience),
+			jwt.WithExpirationRequired(),
+			jwt.WithIssuedAt(),
+			jwt.WithLeeway(clockLeeway),
+		),
+	}
+}
+
+// Ready reports whether keys are loaded. Until then the pod is not ready:
+// it could not let anyone in.
+func (v *Verifier) Ready() bool {
+	keys := v.keys.Load()
+	return keys != nil && len(*keys) > 0
+}
+
+// Fetches returns how many times the key set was requested.
+func (v *Verifier) Fetches() int64 { return v.fetches.Load() }
+
+// Run loads the keys, retrying every MinFetchGap until it works, then
+// refreshes them every RefreshEvery until ctx ends. A failed refresh keeps
+// the keys already loaded.
+func (v *Verifier) Run(ctx context.Context) {
+	for ctx.Err() == nil {
+		wait := v.cfg.RefreshEvery
+		if err := v.Refresh(ctx); err != nil && !v.Ready() {
+			wait = v.cfg.MinFetchGap
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+}
+
+// Refresh fetches the key set now, unless a fetch happened less than
+// MinFetchGap ago.
+func (v *Verifier) Refresh(ctx context.Context) error {
+	v.fetchMu.Lock()
+	defer v.fetchMu.Unlock()
+	return v.refreshLocked(ctx)
+}
+
+// refreshForUnknownKey is Refresh for Verify: if a fetch is already running
+// it returns at once instead of queueing, so a flood of tokens with made-up
+// key IDs cannot pile up waiting requests.
+func (v *Verifier) refreshForUnknownKey(ctx context.Context) {
+	if v.fetchMu.TryLock() {
+		defer v.fetchMu.Unlock()
+		_ = v.refreshLocked(ctx)
+	}
+}
+
+func (v *Verifier) refreshLocked(ctx context.Context) error {
+	if last := v.lastFetch.Load(); last != 0 && time.Since(time.Unix(0, last)) < v.cfg.MinFetchGap {
+		return nil // someone just fetched (or tried): use that result
+	}
+	v.lastFetch.Store(time.Now().UnixNano())
+	v.fetches.Add(1)
+
+	keys, err := v.fetch(ctx)
+	if err != nil {
+		v.log.Warn("jwks_refresh_failed", "error", err, "keys_kept", v.Ready())
+		return err
+	}
+	v.keys.Store(&keys)
+	kids := make([]string, 0, len(keys))
+	for kid := range keys {
+		kids = append(kids, kid)
+	}
+	v.log.Info("jwks_refreshed", "key_count", len(keys), "key_ids", kids)
+	return nil
+}
+
+func (v *Verifier) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+	ctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.cfg.JWKSURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := v.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("key set answered HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxJWKSBytes {
+		return nil, fmt.Errorf("key set larger than %d bytes", maxJWKSBytes)
+	}
+	return parseKeySet(body)
+}
+
+type jwk struct {
+	Kty string `json:"kty"`
+	Kid string `json:"kid"`
+	Use string `json:"use"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+}
+
+// parseKeySet keeps only RSA signing keys usable for RS256, of a safe size.
+// Anything else is skipped, so one odd key cannot block the others.
+func parseKeySet(body []byte) (map[string]*rsa.PublicKey, error) {
+	var set struct {
+		Keys []jwk `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &set); err != nil {
+		return nil, fmt.Errorf("key set is not JSON: %w", err)
+	}
+	keys := make(map[string]*rsa.PublicKey)
+	for _, k := range set.Keys {
+		if k.Kty != "RSA" || k.Kid == "" || (k.Use != "" && k.Use != "sig") || (k.Alg != "" && k.Alg != "RS256") {
+			continue
+		}
+		n, errN := base64.RawURLEncoding.DecodeString(k.N)
+		e, errE := base64.RawURLEncoding.DecodeString(k.E)
+		if errN != nil || errE != nil || len(e) == 0 || len(e) > 4 {
+			continue
+		}
+		modulus := new(big.Int).SetBytes(n)
+		exponent := int(new(big.Int).SetBytes(e).Int64())
+		if bits := modulus.BitLen(); bits < minKeyBits || bits > maxKeyBits || exponent < 3 || exponent%2 == 0 {
+			continue
+		}
+		keys[k.Kid] = &rsa.PublicKey{N: modulus, E: exponent}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("key set has no usable RS256 key")
+	}
+	return keys, nil
+}
+
+type accessClaims struct {
+	jwt.RegisteredClaims
+	Role   string `json:"role"`
+	CityID string `json:"city_id"`
+}
+
+// Verify checks a token and returns its claims. The error wraps
+// ErrInvalidToken with the reason, for logs only.
+func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
+	if len(token) > maxTokenBytes {
+		return Claims{}, fmt.Errorf("%w: longer than %d bytes", ErrInvalidToken, maxTokenBytes)
+	}
+	var claims accessClaims
+	_, err := v.parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (any, error) {
+		kid, _ := t.Header["kid"].(string)
+		if kid == "" {
+			return nil, errors.New("no key ID (kid)")
+		}
+		if key := v.key(kid); key != nil {
+			return key, nil
+		}
+		// Maybe core-platform rotated its key: fetch once (rate-limited).
+		v.refreshForUnknownKey(ctx)
+		if key := v.key(kid); key != nil {
+			return key, nil
+		}
+		return nil, fmt.Errorf("unknown key ID %q", kid)
+	})
+	if err != nil {
+		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	if !uuidPattern.MatchString(claims.Subject) {
+		return Claims{}, fmt.Errorf("%w: subject is not a user ID", ErrInvalidToken)
+	}
+	if !knownRoles[claims.Role] {
+		return Claims{}, fmt.Errorf("%w: unknown role %q", ErrInvalidToken, claims.Role)
+	}
+	return Claims{
+		UserID:    claims.Subject,
+		Role:      claims.Role,
+		CityID:    claims.CityID,
+		ExpiresAt: claims.ExpiresAt.Time,
+	}, nil
+}
+
+func (v *Verifier) key(kid string) *rsa.PublicKey {
+	if keys := v.keys.Load(); keys != nil {
+		return (*keys)[kid]
+	}
+	return nil
+}
