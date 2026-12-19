@@ -20,7 +20,8 @@ A ride-hailing backend built step by step as a learning project: riders request 
      ▼          ▼                   ▼          ▼
  PgBouncer    Kafka ◄───────────────┘        Redis
      │        (trip.events, driver.location,  (live driver
-     ▼         safety.alerts, trip.events.DLT) positions, Bloom filters)
+     ▼         safety.alerts, trip.events.DLT) positions, socket registry,
+                                               Bloom filters)
  PostgreSQL 16
  (users, drivers, trips, ledger, outbox)
 
@@ -32,7 +33,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
 - **PgBouncer** (transaction pooling, SCRAM-SHA-256) sits in front of Postgres so thousands of app connections share a small pool. Flyway and admin tools connect to Postgres directly.
 - **Kafka** carries events. Topics are created explicitly at startup; auto-create is off, so a typo in a topic name fails instead of creating a new topic.
 - **Transactional outbox**: a trip update and its event are written in the same database transaction (`outbox_events`), then a relay publishes them to Kafka, so an event is never lost or sent for a rolled-back change.
-- **Redis** holds fast-changing data (driver locations) that does not belong in Postgres.
+- **Redis** holds fast-changing data that does not belong in Postgres: driver locations, sessions, and which gateway pod holds each user's socket.
 - **gRPC** connects the two services: core-platform calls location-gateway to push ride offers and trip updates to phones connected to it. The contract is `api/proto/dispatch/v1/dispatch.proto`.
 
 ## Data model highlights
@@ -63,6 +64,7 @@ make proto-lint      # checks the .proto contracts against Buf's style rules
 make proto-breaking  # fails if a .proto change would break services still on the last commit
 make proto-gen       # lint, then regenerate the Go code in services/location-gateway/gen
 make gateway-test    # gofmt check, go vet, tests with the race detector for location-gateway
+make gateway-it      # the gateway's socket registry tests against the stack's real Redis
 make gateway-vuln    # govulncheck: known vulnerabilities in the gateway's Go version and modules
 make gateway-run     # runs location-gateway on the stack: sockets at ws://localhost:8000/ws/connect, health on :8091
 make down        # stops everything (data is kept); `make reset` wipes it
@@ -137,14 +139,14 @@ All ports are bound to `127.0.0.1` only:
 
 ## location-gateway (Go 1.27)
 
-`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position over them, and later days push ride offers and trip updates down them. Two libraries besides Go's own: `golang-jwt/jwt` v5 (token checks) and `gobwas/ws` (WebSocket frames).
+`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position over them, and later days push ride offers and trip updates down them. Three libraries besides Go's own: `golang-jwt/jwt` v5 (token checks), `gobwas/ws` (WebSocket frames) and `redis/go-redis` v9 (socket registry); tests also use `alicebob/miniredis`.
 
-- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
+- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod), `REDIS_ADDR` (`redis:6379`), `GRPC_ADVERTISE_ADDR` (where other services reach this pod, written into the socket registry; in Kubernetes `$(POD_IP):9090`), `WS_REGISTRY_TTL` (60 s, from 3 s to 10 min). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
 - **Logs** (`internal/logging`) are JSON lines in the same shape as core-platform's (Elastic Common Schema, nested: `log.level`, `service.name`, `service.node.name`, `error.message`), so one query covers both services. Secrets are kept out in two layers: the types `Secret`, `PhoneNumber` and `RidePIN` print as `[REDACTED…]` everywhere (slog, JSON, `fmt`), with `.Reveal()` as the only way to the value; and every string, error and struct written is scanned for JWTs, `Bearer` credentials, `token=` query parameters and phone numbers as a last line of defence.
 - **Requests** (`internal/httpx`): the `X-Request-Id` from Envoy is kept if it follows the shared rule, otherwise replaced by a random UUID, and returned. One `http_request_completed` line per request (method, path without the query string, status, `duration_ms`). A panic becomes a detail-free 500 `INTERNAL_ERROR` with the stack trace in the log. Errors use core-platform's `application/problem+json` format. The response wrapper keeps `Hijack`, which the WebSocket upgrade needs.
 - **Two ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services) and `/readyz` are on the admin port (8091), which Envoy never routes to. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
 - **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. At the same time every open socket gets close code 1001 ("going away"), so the apps reconnect, through Envoy, to another pod; new sockets get 503 `SHUTTING_DOWN`. The admin port closes last, so the liveness probe passes until the end. A second Ctrl+C stops at once.
-- **Token check** (`internal/auth`): the gateway checks every access token itself, although Envoy already did: it must know who is on each socket (user ID and role come from the verified token, never from a header a client could fake), and a request that skips Envoy must not get in. Same rules as Envoy and core-platform: RS256 only (`none`, HS256 signed with the public key, RS512 and PS256 are refused), a known key ID, issuer, audience, expiry, a UUID user ID and a known role; tokens over 4 KB are refused unread. Keys come from `JWKS_URL` (only RSA signing keys of 2,048 to 8,192 bits are kept, the set may be at most 64 KB) and are refreshed every 5 minutes; a token signed with a new key triggers one refresh at once, so a key rotation works on first use. All fetches, including failed ones, are at least 30 s apart, so made-up key IDs cannot turn into a flood of requests to core-platform, and a check never waits for a fetch in progress. `/readyz` stays 503 until keys are loaded.
+- **Token check** (`internal/auth`): the gateway checks every access token itself, although Envoy already did: it must know who is on each socket (user ID and role come from the verified token, never from a header a client could fake), and a request that skips Envoy must not get in. Same rules as Envoy and core-platform: RS256 only (`none`, HS256 signed with the public key, RS512 and PS256 are refused), a known key ID, issuer, audience, expiry, a UUID user ID and a known role; tokens over 4 KB are refused unread. Keys come from `JWKS_URL` (only RSA signing keys of 2,048 to 8,192 bits are kept, the set may be at most 64 KB) and are refreshed every 5 minutes; a token signed with a new key triggers one refresh at once, so a key rotation works on first use. All fetches, including failed ones, are at least 30 s apart, so made-up key IDs cannot turn into a flood of requests to core-platform, and a check never waits for a fetch in progress. `/readyz` stays 503 until keys are loaded, and until then the gateway retries every 30 s, also when other fetches got in first.
 
 ### WebSockets (`internal/socket`, `GET /ws/connect`)
 
@@ -158,7 +160,7 @@ gateway → app   {"type":"ack","seq":7}
 gateway → app   {"type":"error","seq":7,"code":"INVALID_LOCATION","message":"lat must be between -90 and 90"}
 ```
 
-Only drivers send locations (a rider gets `FORBIDDEN`). A location must be a real place: latitude and longitude in range, not 0,0 (an unready GPS), heading 0–360, speed at most 90 m/s, accuracy at most 10 km; the gateway stamps the time it received it (phone clocks are not trusted). Other errors: `BAD_JSON`, `UNKNOWN_TYPE`, `RATE_LIMITED`, `UNAVAILABLE` (not stored, send the next one). Accepted locations go to a `LocationSink`; Day 13 stores them in Redis (H3 cells, one Lua script per move), until then they are dropped. Positions and tokens never appear in the logs.
+Only drivers send locations (a rider gets `FORBIDDEN`). A location must be a real place: latitude and longitude in range, not 0,0 (an unready GPS), heading 0–360, speed at most 90 m/s, accuracy at most 10 km; the gateway stamps the time it received it (phone clocks are not trusted). Other errors: `BAD_JSON`, `UNKNOWN_TYPE`, `RATE_LIMITED`, `UNAVAILABLE` (not stored, send the next one). Accepted locations go to a `LocationSink`; Day 15 stores them in Redis (H3 cells, one Lua script per move), until then they are dropped. Positions and tokens never appear in the logs.
 
 Rules on every socket, and the close code the app gets when it breaks one:
 
@@ -169,10 +171,11 @@ Rules on every socket, and the close code the app gets when it breaks one:
 | Broken framing: unmasked frame, reserved bits, a control frame split or over 125 bytes, a continuation with no start, an invalid close code | 1002 |
 | Binary message (only JSON text is spoken) | 1003 |
 | Text that is not valid UTF-8 | 1007 |
-| More than 5 frames at once, then 1 per second, for 10 frames in a row (the first one gets a `RATE_LIMITED` reply); more than 8 fragments in one message; the app stops reading and 16 messages pile up for it | 1008 |
+| More than 5 frames at once, then 1 per second, for 10 frames in a row (the first one gets a `RATE_LIMITED` reply); more than 8 fragments in one message; the app stops reading and 16 messages pile up for it (reason `BUFFER_FULL`) | 1008 |
 | A message over 4 KB, also when sent in small fragments | 1009 |
 | A bug (panic) while handling this socket: only this socket closes | 1011 |
 | The access token expired | 4001: reconnect with a fresh token (so a banned user stays out) |
+| The same account opened a newer socket (another network, another phone) | 4002: do **not** reconnect automatically, or two phones would keep closing each other; tell the user the account is in use elsewhere |
 | 45 s without any frame from the app (the gateway pings every 15 s), or a frame that cannot be sent within 10 s | none: the connection is gone |
 
 - **Split messages:** a message may arrive in up to 8 fragments; it is put back together with the 4 KB cap on the total, and pings between fragments are answered and count against the rate limit.
@@ -230,6 +233,21 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - invalid rows are rejected (bad phone hash, rider used as driver, unbalanced ledger, …)
 - query plans use the intended indexes (partition pruning, no extra sort, index-only scans)
 
+### Socket registry (`internal/registry`, Redis)
+
+Other services must know which pod holds a user's socket: from Day 18, core-platform asks that pod, over gRPC, to push a ride offer down it. Each pod records its sockets in Redis:
+
+```
+ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     expires after WS_REGISTRY_TTL (60 s)
+```
+
+- **Written when a socket opens, deleted when it closes,** and renewed every third of the TTL (20 s), 500 entries per round trip. A pod that crashes leaves its entries for at most 60 s, so an entry is a hint: the pod it names confirms (Day 18). Readers need only the first field. The braces make the user ID the Redis Cluster hash tag, so users spread over all shards.
+- **One socket per account, newest wins.** A newer socket (the phone moved from Wi-Fi to mobile data, or a second phone) closes the older one with **4002**: at once on the same pod, at that pod's next renewal on another. "Newest" is the claim time in the entry, not whichever write reached Redis first. A first write lost in a Redis blip, a slow write arriving late, or an old entry written back after a Redis restart can never make an old socket close a live one. A claim and a renewal are the same Lua script (extend the entry if it is ours, write ours if it is missing or older, back off if it is newer), and a delete is compare-and-delete, so an old socket's cleanup never removes a newer entry. Claim times on one pod always increase; across pods this relies on NTP-synced clocks (standard on Kubernetes nodes), since a reconnect takes far longer than their drift.
+- **Redis down never costs a socket.** Every Redis call is capped at 500 ms and never retried by the client (the next renewal is the retry), so a Redis that stops answering delays a new socket's first reply by half a second at most. Sockets keep working, and their entries are written back at the first renewal after Redis answers again. Failures are logged once per 20 s with a count of the others (`ws_registry_write_failed`, `ws_registry_renew_failed`, `ws_registry_delete_failed`, and go-redis's own messages as `redis_client_message`), not once per socket. The gateway starts, and is ready, without Redis.
+- **Races are handled, not hoped away:** a socket that ends while a renewal is running does not get its entry written back, a socket replaced during a renewal is closed once, and a socket that closes right after its handshake leaves nothing behind (its entry is written before its loops start). Tests place each race exactly with hooks.
+- **On SIGTERM** every socket deletes its entry before it counts as closed, and shutdown waits for that, so dispatch stops picking a pod that is going away. Its `ws_closed` lines are all written before `ws_shutdown_complete`.
+- Tested on an in-memory Redis (miniredis) by `make gateway-test`, and on the stack's real Redis Stack by `make gateway-it`.
+
 ## Repository layout
 
 ```
@@ -240,7 +258,7 @@ scripts/edge/              Envoy tests: stub backends and checks (Go, standard l
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
-                           httpx, server, auth, socket), gen/ holds the generated gRPC code
+                           httpx, server, auth, socket, registry), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 ```
 
@@ -259,4 +277,7 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 9 | Envoy checks access tokens (jwt_authn + JWKS), global per-user/per-address rate limits (envoyproxy/ratelimit + Redis), priority load shedding | Done |
 | 10 | Go location gateway skeleton: validated config, ECS JSON logs with secret redaction, request IDs, problem+json, admin probes, graceful drain on SIGTERM | Done |
 | 11 | WebSockets: token check in Go (JWKS, rotation, flood-proof refresh), driver locations with validation, rate limit, heartbeat, token expiry, connection cap, close codes, graceful 1001 on shutdown | Done |
-| 12+ | Socket registry in Redis (12), H3 cells with a Lua script and a GPS speed check (13), Kafka (14), live tracking for riders (15), gRPC push to phones (16), staggered reconnects on deploy (17), then dispatch, pricing, payments, observability | Planned |
+| 12 | Socket registry in Redis: one socket per account (newest claim wins, close 4002), batched renewals, works through Redis outages; `BUFFER_FULL` close reason | Done |
+| 13 | Monitoring: Prometheus, Grafana and Alertmanager with exporters for Postgres, PgBouncer, Redis and Kafka, plus Envoy and both services | Planned |
+| 14 | OTP over Kafka: the code request answers 202 at once and a worker sends the SMS (sealed codes, stale requests dropped, each code sent once) | Planned |
+| 15+ | H3 cells with a Lua script and a GPS speed check (15), driver locations to Kafka (16), live tracking for riders (17), gRPC push to phones (18), staggered reconnects on deploy (19), then dispatch, pricing, payments, SLO alerting (39); 47 days in all | Planned |
