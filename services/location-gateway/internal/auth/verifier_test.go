@@ -328,6 +328,31 @@ func TestVerifyNeverWaitsForAFetchInProgress(t *testing.T) {
 	}
 }
 
+// Fetches by others (tokens with unknown key IDs) keep making Run's own
+// retries no-ops. While it has no keys, Run must still retry every
+// MinFetchGap, not sleep RefreshEvery: the pod would stay not ready long
+// after core-platform recovered.
+func TestRunKeepsRetryingWhileOtherFetchesRun(t *testing.T) {
+	k1, _ := keys(t)
+	ks := newKeyServer(t, jwkOf("k1", &k1.PublicKey))
+	ks.fail(http.StatusServiceUnavailable)
+	v := NewVerifier(Config{JWKSURL: ks.URL, Issuer: "uber-platform", Audience: "uber-apps",
+		MinFetchGap: 100 * time.Millisecond, RefreshEvery: time.Hour}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go v.Run(ctx)
+
+	for end := time.Now().Add(600 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		_ = v.Refresh(ctx) // the flood: it fetches first whenever the gap allows
+	}
+	ks.fail(http.StatusOK) // core-platform is back; nobody else fetches now
+	for deadline := time.Now().Add(time.Second); !v.Ready(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not ready a second after the key server recovered: Run stopped retrying")
+		}
+	}
+}
+
 func TestRunRetriesUntilTheKeysLoad(t *testing.T) {
 	k1, _ := keys(t)
 	ks := newKeyServer(t, jwkOf("k1", &k1.PublicKey))

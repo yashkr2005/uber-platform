@@ -82,7 +82,8 @@ type Verifier struct {
 	keys atomic.Pointer[map[string]*rsa.PublicKey]
 
 	fetchMu   sync.Mutex   // one fetch at a time; never held by Verify for a known key
-	lastFetch atomic.Int64 // unix nanoseconds of the last attempt, successful or not
+	born      time.Time    // fetch times are measured from here, on the monotonic clock
+	lastFetch atomic.Int64 // last attempt (successful or not), ns after born; 0: none yet
 	fetches   atomic.Int64 // attempts, for tests and logs
 }
 
@@ -97,6 +98,7 @@ func NewVerifier(cfg Config, log *slog.Logger) *Verifier {
 	return &Verifier{
 		cfg:    cfg,
 		log:    log,
+		born:   time.Now(),
 		client: &http.Client{Timeout: fetchTimeout},
 		parser: jwt.NewParser(
 			jwt.WithValidMethods([]string{"RS256"}), // no "none", no HS256 with the public key
@@ -122,10 +124,15 @@ func (v *Verifier) Fetches() int64 { return v.fetches.Load() }
 // Run loads the keys, retrying every MinFetchGap until it works, then
 // refreshes them every RefreshEvery until ctx ends. A failed refresh keeps
 // the keys already loaded.
+//
+// The wait depends on having keys, not on Refresh's result: Refresh returns
+// nil without fetching when another fetch (a token with an unknown key ID)
+// just ran, and a pod without keys must not then wait RefreshEvery.
 func (v *Verifier) Run(ctx context.Context) {
 	for ctx.Err() == nil {
+		_ = v.Refresh(ctx) // failures are logged by Refresh
 		wait := v.cfg.RefreshEvery
-		if err := v.Refresh(ctx); err != nil && !v.Ready() {
+		if !v.Ready() {
 			wait = v.cfg.MinFetchGap
 		}
 		select {
@@ -154,10 +161,13 @@ func (v *Verifier) refreshForUnknownKey(ctx context.Context) {
 }
 
 func (v *Verifier) refreshLocked(ctx context.Context) error {
-	if last := v.lastFetch.Load(); last != 0 && time.Since(time.Unix(0, last)) < v.cfg.MinFetchGap {
+	// Monotonic: a wall-clock step (an NTP correction) must neither allow a
+	// burst of fetches nor block them.
+	now := int64(time.Since(v.born)) + 1 // never 0
+	if last := v.lastFetch.Load(); last != 0 && time.Duration(now-last) < v.cfg.MinFetchGap {
 		return nil // someone just fetched (or tried): use that result
 	}
-	v.lastFetch.Store(time.Now().UnixNano())
+	v.lastFetch.Store(now)
 	v.fetches.Add(1)
 
 	keys, err := v.fetch(ctx)
