@@ -62,7 +62,9 @@ make sms-code PHONE=+91...  # shows the last code the local app "texted" to that
 make proto-lint      # checks the .proto contracts against Buf's style rules
 make proto-breaking  # fails if a .proto change would break services still on the last commit
 make proto-gen       # lint, then regenerate the Go code in services/location-gateway/gen
-make gateway-test    # go vet + tests for location-gateway
+make gateway-test    # gofmt check, go vet, tests with the race detector for location-gateway
+make gateway-vuln    # govulncheck: known vulnerabilities in the gateway's Go version and modules
+make gateway-run     # runs location-gateway on the stack: /ws/* through Envoy, health on :8091
 make down        # stops everything (data is kept); `make reset` wipes it
 make help        # lists all commands
 ```
@@ -100,6 +102,8 @@ All ports are bound to `127.0.0.1` only:
 | Envoy admin (stats, clusters) | 9901 |
 | core-platform API (direct, bypassing Envoy) | 8080 |
 | core-platform health / probes | 8081 |
+| location-gateway WebSockets (direct, bypassing Envoy) | 8090 |
+| location-gateway health / probes | 8091 |
 
 ## Secrets
 
@@ -130,6 +134,16 @@ All ports are bound to `127.0.0.1` only:
 - **Outages:** logins and refreshes need Redis (sessions, risk counters) and stop while it is down, with a 503 `DEPENDENCY_UNAVAILABLE` and `Retry-After: 5`. A **circuit breaker** (Resilience4j) wraps every Redis command: the first calls each wait for Redis' 500 ms command timeout, and once half of the last 10 calls (at least 5) failed it opens, so for the next 5 s every call fails in a few milliseconds without touching Redis, and request threads do not pile up waiting. Then 3 trial calls decide whether it closes again. Only connection failures and timeouts count, never a script or data error. Its state is logged (`redis_circuit_breaker_state_changed`) and exported as the metric `redis.circuit.state`. A refresh never answers 401 because of an outage, so apps keep their tokens. Requests with a valid access token keep working. The database down gives the same 503 (within Hikari's 2 s). A bug gives a plain 500 `INTERNAL_ERROR` with no detail; the full stack trace is in the log under the same `request_id`.
 - **Logs** carry user IDs only: never phone numbers, codes, names, passwords or tokens (an integration test checks the log output).
 - **Development shortcuts cannot reach production:** Cloudflare's three public test CAPTCHA secrets and the dev SMS outbox stop the app at startup unless `uber.auth.dev-integrations-allowed` is true, which only the `local` profile and the tests set.
+
+## location-gateway (Go 1.27, standard library)
+
+`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Day 10 is the skeleton every later feature plugs into; WebSockets arrive on Day 11.
+
+- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
+- **Logs** (`internal/logging`) are JSON lines in the same shape as core-platform's (Elastic Common Schema, nested: `log.level`, `service.name`, `service.node.name`, `error.message`), so one query covers both services. Secrets are kept out in two layers: the types `Secret`, `PhoneNumber` and `RidePIN` print as `[REDACTED…]` everywhere (slog, JSON, `fmt`), with `.Reveal()` as the only way to the value; and every string, error and struct written is scanned for JWTs, `Bearer` credentials, `token=` query parameters and phone numbers as a last line of defence.
+- **Requests** (`internal/httpx`): the `X-Request-Id` from Envoy is kept if it follows the shared rule, otherwise replaced by a random UUID, and returned. One `http_request_completed` line per request (method, path without the query string, status, `duration_ms`). A panic becomes a detail-free 500 `INTERNAL_ERROR` with the stack trace in the log. Errors use core-platform's `application/problem+json` format. The response wrapper keeps `Hijack`, which the WebSocket upgrade needs.
+- **Two ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services) and `/readyz` are on the admin port (8091), which Envoy never routes to. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
+- **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. The admin port closes last, so the liveness probe passes until the end. A second Ctrl+C stops at once.
 
 ## gRPC contracts (`api/proto`)
 
@@ -165,7 +179,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Load balancing:** `STRICT_DNS` makes every pod behind the name a backend; "least request, power of two choices" sends each request (or new WebSocket) to the less busy of two random pods.
 - **Circuit breaker:** at most 256 requests in flight to core-platform (HIGH 192 + DEFAULT 64, see priorities); the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
 - **Outlier detection:** a pod that cannot be reached (5 refused, reset or timed-out connections in a row) is ejected for 30 s, never more than half the pods. A pod that *answers* with errors is not: when Redis or the database is down, every pod answers 503 at once, and ejecting them would take the whole service down for 30 s after the dependency recovers. Whether a pod can serve is its readiness probe's job.
-- **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform's own DB wait is shorter (2 s), so it normally answers first. Envoy closes idle backend connections after 60 s, before Tomcat (75 s), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
+- **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform's own DB wait is shorter (2 s), so it normally answers first. Envoy closes idle backend connections after 60 s, before Tomcat and the Go gateway (75 s each), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
 - **Retries:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
 - **Untrusted clients:** every client is treated as external: its `x-envoy-*` headers (e.g. a longer timeout) are stripped and a faked `X-Forwarded-For` is ignored. Paths are cleaned before routing (`/api/../actuator` → 404), header names with underscores are refused, headers must arrive within 10 s, and open connections are capped at 60,000.
 - **Request IDs:** the app's `X-Request-Id` is kept if it is 1–64 letters, digits or `. _ : -` (the same rule as core-platform), refused with 400 otherwise, and created as a UUID when missing. It is returned on every answer, so Envoy's and core-platform's log lines always share one `request_id`.
@@ -189,7 +203,8 @@ scripts/dev/               stack health checks
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
-services/location-gateway/ Go service for driver locations; gen/ holds the generated gRPC code
+services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
+                           httpx, server), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 ```
 
@@ -206,4 +221,5 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 7 | Envoy: per-client rate limiting, 20% retry budget, UUID and request-ID checks at the edge | Done |
 | 8 | Accounts and tokens: Argon2id, RS256 JWT + rotating refresh tokens, encrypted phone numbers, step-up CAPTCHA, RedisBloom shield | Done |
 | 9 | Envoy checks access tokens (jwt_authn + JWKS), global per-user/per-address rate limits (envoyproxy/ratelimit + Redis), priority load shedding | Done |
-| 10+ | Go location gateway, dispatch, pricing, payments, observability | Planned |
+| 10 | Go location gateway skeleton: validated config, ECS JSON logs with secret redaction, request IDs, problem+json, admin probes, graceful drain on SIGTERM | Done |
+| 11+ | WebSockets with token checks, dispatch, pricing, payments, observability | Planned |
