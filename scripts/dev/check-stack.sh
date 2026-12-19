@@ -91,6 +91,14 @@ check "a forged access token gets 401 from Envoy" test \
   "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer forged.jwt.token' http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218)" = 401
 check "an unsafe X-Request-Id gets 400 from Envoy" bash -c \
   "[ \"\$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Request-Id: bad id' http://localhost:8000/)\" = 400 ]"
+check "closes idle connections to both apps after 60 s, before their servers do (75 s)" bash -c \
+  "curl -fsS 'http://localhost:9901/config_dump?resource=static_clusters' | python3 -c '
+import json, sys
+clusters = {c[\"cluster\"][\"name\"]: c[\"cluster\"] for c in json.load(sys.stdin)[\"configs\"]}
+for name in (\"core_platform\", \"location_gateway\"):
+    opts = clusters[name][\"typed_extension_protocol_options\"][\"envoy.extensions.upstreams.http.v3.HttpProtocolOptions\"]
+    assert opts[\"common_http_protocol_options\"][\"idle_timeout\"] == \"60s\", name
+'"
 check "circuit breaker pools are loaded (HIGH 192, DEFAULT 64 requests in flight)" bash -c \
   "curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::high_priority::max_requests::192' && \
    curl -fsS http://localhost:9901/clusters | grep -qx 'core_platform::default_priority::max_requests::64'"

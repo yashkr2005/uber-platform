@@ -572,6 +572,18 @@ static_resources:
       # restarted pod sits nearly empty.
       lb_policy: LEAST_REQUEST
       per_connection_buffer_limit_bytes: 32768
+      # Same rule as for core-platform: Envoy closes an idle connection to a
+      # gateway pod after 60 s, before the Go server would (IdleTimeout 75 s),
+      # so a request never goes down a connection that is just closing.
+      # Open WebSockets are never "idle" here: the route's idle_timeout
+      # (65 s of silence) covers them.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http_protocol_options: {}
+          common_http_protocol_options:
+            idle_timeout: 60s
       circuit_breakers:
         thresholds:
           - priority: DEFAULT
