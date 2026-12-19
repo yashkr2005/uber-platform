@@ -1,0 +1,401 @@
+// Package registry records, in Redis, which gateway pod holds each user's
+// socket, so other services can reach a connected driver or rider. From
+// Day 18, core-platform looks a driver up here and asks that pod, over
+// gRPC, to push a ride offer down the socket.
+//
+//	ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"
+//	                      expires 60 s after the last renewal
+//
+// Readers need only the first field. One entry per user, not per
+// connection: the question other services ask is "where is driver X?". The
+// pod renews all its entries every 20 s, a batch per round trip, so a pod
+// that crashes leaves nothing behind for more than a minute. An entry is a
+// hint for that long: the pod it names confirms whether the socket is
+// still there (Day 18).
+//
+// One socket per user, and the newest claim wins. A claim and a renewal are
+// the same Lua script: it extends the entry if it is ours, writes ours if
+// the entry is missing or older, and leaves a newer one alone (the socket
+// is then closed). Newest is decided by the claim time in the entry, not
+// by which write reaches Redis first, so a write that failed, or arrived
+// late, or an entry written back after a Redis restart, cannot make an old
+// socket win. (Pod clocks are NTP-synced within milliseconds; a reconnect
+// takes far longer.) On the same pod the older socket is closed at once; on
+// another pod at that pod's next renewal (within 20 s).
+//
+// An entry is deleted only by the connection it names (compare and delete
+// in one Lua script). When a user reconnects through another pod, the old
+// socket's cleanup must not erase the new entry.
+//
+// Redis being down never closes or refuses a socket. Sockets keep working,
+// entries are written back at the next renewal after Redis returns, and the
+// failure is logged at most once per renewal period, not once per socket.
+package registry
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
+)
+
+const (
+	// TTL is how long an entry outlives its last renewal.
+	TTL = 60 * time.Second
+	// RenewEvery fits three renewals into one TTL, so one or two failed
+	// rounds drop nobody.
+	RenewEvery = 20 * time.Second
+
+	callTimeout = 500 * time.Millisecond // one Redis call; a socket waits at most this long on a slow Redis
+	batchSize   = 500                    // renewals per round trip
+)
+
+// Key is the Redis key of a user's socket. The braces make the user ID the
+// Redis Cluster hash tag, so users spread over all shards.
+func Key(userID string) string { return "ws:conn:{" + userID + "}" }
+
+// Results of claimScript.
+const (
+	newerHoldsIt = 0 // another socket claimed later: ours is replaced
+	extended     = 1 // the entry is ours; its TTL starts again
+	written      = 2 // there was no entry (new, Redis restarted, or expired in an outage)
+	tookOver     = 3 // the entry named an older socket; it now names ours
+)
+
+var (
+	// claim: ARGV[1] our value, ARGV[2] TTL in ms, ARGV[3] our claim time.
+	// An entry not in the three-field form counts as older.
+	claimScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then
+  redis.call('PEXPIRE', KEYS[1], ARGV[2])
+  return 1
+end
+if current then
+  local stamp = string.match(current, '^%S+ %S+ (%d+)$')
+  local theirs, ours = tonumber(stamp), tonumber(ARGV[3])
+  if theirs and (theirs > ours or (theirs == ours and current > ARGV[1])) then
+    return 0
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+if current then
+  return 3
+end
+return 2`)
+
+	// release deletes our entry, never another connection's.
+	releaseScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0`)
+)
+
+// NewClient returns a Redis client tuned for the socket path: short
+// timeouts and no automatic retries (the next renewal is the retry), so a
+// slow Redis costs a socket at most callTimeout.
+func NewClient(addr string) *redis.Client {
+	return redis.NewClient(&redis.Options{
+		Addr:                  addr,
+		DialTimeout:           time.Second,
+		ReadTimeout:           callTimeout,
+		WriteTimeout:          callTimeout,
+		ContextTimeoutEnabled: true,
+		MaxRetries:            -1,
+		DialerRetries:         1, // one attempt per dial, also in the background
+		PoolSize:              32,
+		MinIdleConns:          2,
+		// A Redis Enterprise/Cloud feature; plain Redis would only answer
+		// the extra handshake command with an error.
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
+	})
+}
+
+// UseLogger sends go-redis's own messages (failed dials and the like) to
+// the gateway's JSON log instead of plain text on stderr, at most one per
+// RenewEvery: during an outage it would otherwise write one per dial.
+func UseLogger(log *slog.Logger) {
+	redis.SetLogger(&redisLog{log: log, limit: newThrottle(RenewEvery)})
+}
+
+type redisLog struct {
+	log   *slog.Logger
+	limit *throttle
+}
+
+func (l *redisLog) Printf(_ context.Context, format string, v ...any) {
+	if ok, held := l.limit.allow(); ok {
+		l.log.Warn("redis_client_message", "detail", fmt.Sprintf(format, v...), "similar_messages_not_logged", held)
+	}
+}
+
+// throttle lets one event through per period and counts the others. It
+// measures on the monotonic clock: a wall-clock step (an NTP correction)
+// neither floods nor silences the log.
+type throttle struct {
+	every      time.Duration
+	start      time.Time
+	last       atomic.Int64 // when the last event went through, in ns after start; 0: none yet
+	suppressed atomic.Int64
+}
+
+func newThrottle(every time.Duration) *throttle { return &throttle{every: every, start: time.Now()} }
+
+// allow reports whether to log now and how many events were held back since.
+func (t *throttle) allow() (bool, int64) {
+	now := int64(time.Since(t.start)) + 1 // never 0
+	last := t.last.Load()
+	if last != 0 && time.Duration(now-last) < t.every || !t.last.CompareAndSwap(last, now) {
+		t.suppressed.Add(1)
+		return false, 0
+	}
+	return true, t.suppressed.Swap(0)
+}
+
+// Options configures a Registry.
+type Options struct {
+	// Pod is the address other services use to reach this pod (host:port).
+	Pod string
+	Log *slog.Logger
+	// TTL: zero takes the default above. RenewEvery: zero is a third of TTL.
+	TTL, RenewEvery time.Duration
+}
+
+// Registry keeps this pod's entries in Redis.
+type Registry struct {
+	rdb   *redis.Client
+	pod   string
+	log   *slog.Logger
+	ttl   time.Duration
+	every time.Duration
+
+	mu        sync.Mutex
+	local     map[string]entry // user ID -> this pod's socket for that user
+	lastStamp int64            // claim times only grow on this pod, even within one millisecond
+
+	warns *throttle // Redis failures: one log line per renewal period
+
+	// Test seams: the clock for claim times, and a hook run right after a
+	// renewal took its snapshot (to place a race exactly there).
+	now           func() time.Time
+	afterSnapshot func()
+}
+
+type entry struct {
+	connID   string
+	stamp    int64 // claim time, unix ms
+	replaced func()
+}
+
+// New returns a Registry; call Run to renew its entries.
+func New(rdb *redis.Client, o Options) *Registry {
+	if o.TTL <= 0 {
+		o.TTL = TTL
+	}
+	if o.RenewEvery <= 0 {
+		o.RenewEvery = o.TTL / 3
+	}
+	return &Registry{rdb: rdb, pod: o.Pod, log: o.Log, ttl: o.TTL, every: o.RenewEvery,
+		local: make(map[string]entry), warns: newThrottle(o.RenewEvery), now: time.Now}
+}
+
+func (r *Registry) value(e entry) string { return fmt.Sprintf("%s %s %d", r.pod, e.connID, e.stamp) }
+
+func (r *Registry) claimArgs(e entry) []any { return []any{r.value(e), r.ttl.Milliseconds(), e.stamp} }
+
+// Claim records connID on this pod as the user's socket. replaced is
+// called (once, from any goroutine) when a newer socket of the same user
+// takes over: at once when it is on this pod, at the next renewal when it is
+// on another.
+func (r *Registry) Claim(userID, connID string, replaced func()) {
+	r.mu.Lock()
+	r.lastStamp = max(r.now().UnixMilli(), r.lastStamp+1)
+	mine := entry{connID: connID, stamp: r.lastStamp, replaced: replaced}
+	old, had := r.local[userID]
+	r.local[userID] = mine
+	r.mu.Unlock()
+	if had && old.connID != connID {
+		old.replaced()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	n, err := claimScript.Run(ctx, r.rdb, []string{Key(userID)}, r.claimArgs(mine)...).Int()
+	switch {
+	case err != nil:
+		r.warn("ws_registry_write_failed", err) // written at the next renewal
+	case n == newerHoldsIt: // the user connected again elsewhere while this handshake ran
+		r.drop(userID, mine)
+	}
+}
+
+// drop forgets e and closes its socket, unless it already ended or was
+// replaced on this pod (its replaced has then been called).
+func (r *Registry) drop(userID string, e entry) {
+	r.mu.Lock()
+	current, ok := r.local[userID]
+	ours := ok && current.connID == e.connID
+	if ours {
+		delete(r.local, userID)
+	}
+	r.mu.Unlock()
+	if ours {
+		e.replaced()
+	}
+}
+
+// Release forgets connID. The Redis entry is deleted only if it still names
+// connID; if Redis cannot be reached, the entry expires within TTL.
+func (r *Registry) Release(userID, connID string) {
+	r.mu.Lock()
+	e, ok := r.local[userID]
+	if !ok || e.connID != connID {
+		r.mu.Unlock()
+		return // replaced on this pod: the newer socket owns the entry
+	}
+	delete(r.local, userID)
+	r.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	if err := releaseScript.Run(ctx, r.rdb, []string{Key(userID)}, r.value(e)).Err(); err != nil {
+		r.warn("ws_registry_delete_failed", err)
+	}
+}
+
+// Count returns the sockets this pod has claimed.
+func (r *Registry) Count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.local)
+}
+
+// Run renews every entry each RenewEvery until ctx ends.
+func (r *Registry) Run(ctx context.Context) {
+	tick := time.NewTicker(r.every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			r.RenewAll(ctx)
+		}
+	}
+}
+
+type claim struct {
+	userID string
+	entry
+}
+
+// RenewAll renews every entry now and closes sockets that a newer socket
+// of the same user replaced on another pod. Run calls it; it is exported
+// for tests.
+func (r *Registry) RenewAll(ctx context.Context) {
+	r.mu.Lock()
+	all := make([]claim, 0, len(r.local))
+	for userID, e := range r.local {
+		all = append(all, claim{userID, e})
+	}
+	r.mu.Unlock()
+	if len(all) == 0 {
+		return
+	}
+	if r.afterSnapshot != nil {
+		r.afterSnapshot()
+	}
+
+	loadCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	err := claimScript.Load(loadCtx, r.rdb).Err() // EVALSHA below needs it; cheap when already loaded
+	cancel()
+	if err != nil {
+		r.warn("ws_registry_renew_failed", err)
+		return
+	}
+
+	counts := map[int]int{}
+	var failed int
+	var replaced, wrote []claim
+	for start := 0; start < len(all); start += batchSize {
+		batch := all[start:min(start+batchSize, len(all))]
+		batchCtx, cancel := context.WithTimeout(ctx, 4*callTimeout)
+		cmds, _ := r.rdb.Pipelined(batchCtx, func(p redis.Pipeliner) error {
+			for _, c := range batch {
+				claimScript.EvalSha(batchCtx, p, []string{Key(c.userID)}, r.claimArgs(c.entry)...)
+			}
+			return nil
+		})
+		cancel()
+		for i, c := range batch {
+			if i >= len(cmds) {
+				failed++
+				continue
+			}
+			n, err := cmds[i].(*redis.Cmd).Int()
+			switch {
+			case err != nil:
+				failed++
+			case n == newerHoldsIt:
+				replaced = append(replaced, c)
+			case n == written || n == tookOver:
+				wrote = append(wrote, c)
+			}
+			if err == nil {
+				counts[int(n)]++
+			}
+		}
+	}
+
+	for _, c := range replaced {
+		r.drop(c.userID, c.entry)
+	}
+	r.undoStale(ctx, wrote)
+	if failed > 0 {
+		r.warn("ws_registry_renew_failed", fmt.Errorf("%d of %d entries not renewed", failed, len(all)))
+	}
+	r.log.Debug("ws_registry_renewed", "extended", counts[extended], "written", counts[written],
+		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "failed", failed)
+}
+
+// undoStale deletes entries this renewal wrote for sockets that ended
+// while it ran: their Release came before the write, and the entry would
+// otherwise name a closed socket for a whole TTL.
+func (r *Registry) undoStale(ctx context.Context, wrote []claim) {
+	var stale []claim
+	r.mu.Lock()
+	for _, c := range wrote {
+		if e, ok := r.local[c.userID]; !ok || e.connID != c.connID {
+			stale = append(stale, c)
+		}
+	}
+	r.mu.Unlock()
+	if len(stale) == 0 {
+		return
+	}
+	undoCtx, cancel := context.WithTimeout(ctx, 4*callTimeout)
+	defer cancel()
+	_, err := r.rdb.Pipelined(undoCtx, func(p redis.Pipeliner) error {
+		for _, c := range stale {
+			releaseScript.Eval(undoCtx, p, []string{Key(c.userID)}, r.value(c.entry))
+		}
+		return nil
+	})
+	if err != nil {
+		r.warn("ws_registry_delete_failed", err)
+	}
+}
+
+// warn logs a Redis failure at most once per renewal period: during an
+// outage every socket would otherwise log its own line.
+func (r *Registry) warn(event string, err error) {
+	if ok, held := r.warns.allow(); ok {
+		r.log.Warn(event, "error", err, "similar_failures_not_logged", held, "next_retry_ms", r.every.Milliseconds())
+	}
+}
