@@ -64,7 +64,7 @@ make proto-breaking  # fails if a .proto change would break services still on th
 make proto-gen       # lint, then regenerate the Go code in services/location-gateway/gen
 make gateway-test    # gofmt check, go vet, tests with the race detector for location-gateway
 make gateway-vuln    # govulncheck: known vulnerabilities in the gateway's Go version and modules
-make gateway-run     # runs location-gateway on the stack: /ws/* through Envoy, health on :8091
+make gateway-run     # runs location-gateway on the stack: sockets at ws://localhost:8000/ws/connect, health on :8091
 make down        # stops everything (data is kept); `make reset` wipes it
 make help        # lists all commands
 ```
@@ -135,15 +135,51 @@ All ports are bound to `127.0.0.1` only:
 - **Logs** carry user IDs only: never phone numbers, codes, names, passwords or tokens (an integration test checks the log output).
 - **Development shortcuts cannot reach production:** Cloudflare's three public test CAPTCHA secrets and the dev SMS outbox stop the app at startup unless `uber.auth.dev-integrations-allowed` is true, which only the `local` profile and the tests set.
 
-## location-gateway (Go 1.27, standard library)
+## location-gateway (Go 1.27)
 
-`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Day 10 is the skeleton every later feature plugs into; WebSockets arrive on Day 11.
+`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position over them, and later days push ride offers and trip updates down them. Two libraries besides Go's own: `golang-jwt/jwt` v5 (token checks) and `gobwas/ws` (WebSocket frames).
 
-- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
+- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
 - **Logs** (`internal/logging`) are JSON lines in the same shape as core-platform's (Elastic Common Schema, nested: `log.level`, `service.name`, `service.node.name`, `error.message`), so one query covers both services. Secrets are kept out in two layers: the types `Secret`, `PhoneNumber` and `RidePIN` print as `[REDACTED…]` everywhere (slog, JSON, `fmt`), with `.Reveal()` as the only way to the value; and every string, error and struct written is scanned for JWTs, `Bearer` credentials, `token=` query parameters and phone numbers as a last line of defence.
 - **Requests** (`internal/httpx`): the `X-Request-Id` from Envoy is kept if it follows the shared rule, otherwise replaced by a random UUID, and returned. One `http_request_completed` line per request (method, path without the query string, status, `duration_ms`). A panic becomes a detail-free 500 `INTERNAL_ERROR` with the stack trace in the log. Errors use core-platform's `application/problem+json` format. The response wrapper keeps `Hijack`, which the WebSocket upgrade needs.
 - **Two ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services) and `/readyz` are on the admin port (8091), which Envoy never routes to. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
-- **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. The admin port closes last, so the liveness probe passes until the end. A second Ctrl+C stops at once.
+- **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. At the same time every open socket gets close code 1001 ("going away"), so the apps reconnect, through Envoy, to another pod; new sockets get 503 `SHUTTING_DOWN`. The admin port closes last, so the liveness probe passes until the end. A second Ctrl+C stops at once.
+- **Token check** (`internal/auth`): the gateway checks every access token itself, although Envoy already did: it must know who is on each socket (user ID and role come from the verified token, never from a header a client could fake), and a request that skips Envoy must not get in. Same rules as Envoy and core-platform: RS256 only (`none`, HS256 signed with the public key, RS512 and PS256 are refused), a known key ID, issuer, audience, expiry, a UUID user ID and a known role; tokens over 4 KB are refused unread. Keys come from `JWKS_URL` (only RSA signing keys of 2,048 to 8,192 bits are kept, the set may be at most 64 KB) and are refreshed every 5 minutes; a token signed with a new key triggers one refresh at once, so a key rotation works on first use. All fetches, including failed ones, are at least 30 s apart, so made-up key IDs cannot turn into a flood of requests to core-platform, and a check never waits for a fetch in progress. `/readyz` stays 503 until keys are loaded.
+
+### WebSockets (`internal/socket`, `GET /ws/connect`)
+
+The app opens `wss://<host>/ws/connect` with `Authorization: Bearer <access token>`. Every refusal happens before the upgrade, as problem+json the app can act on: 405 `METHOD_NOT_ALLOWED`, 400 `TOKEN_IN_URL` (a `?token=` or `?access_token=` is refused, never used: URLs end up in logs), 401 `UNAUTHENTICATED`, 426 `WEBSOCKET_REQUIRED`, 503 `GATEWAY_FULL` above `WS_MAX_CONNECTIONS` and 503 `SHUTTING_DOWN` (both with `Retry-After: 1`, and Envoy sends the retry to a less busy pod). The 101 answer carries the `X-Request-Id`.
+
+Messages are JSON text, one object per message; the gateway's answer repeats the app's `seq`:
+
+```
+app → gateway   {"type":"location","seq":7,"lat":12.9716,"lng":77.5946,"heading":90,"speed_mps":8.3,"accuracy_m":5}
+gateway → app   {"type":"ack","seq":7}
+gateway → app   {"type":"error","seq":7,"code":"INVALID_LOCATION","message":"lat must be between -90 and 90"}
+```
+
+Only drivers send locations (a rider gets `FORBIDDEN`). A location must be a real place: latitude and longitude in range, not 0,0 (an unready GPS), heading 0–360, speed at most 90 m/s, accuracy at most 10 km; the gateway stamps the time it received it (phone clocks are not trusted). Other errors: `BAD_JSON`, `UNKNOWN_TYPE`, `RATE_LIMITED`, `UNAVAILABLE` (not stored, send the next one). Accepted locations go to a `LocationSink`; Day 13 stores them in Redis (H3 cells, one Lua script per move), until then they are dropped. Positions and tokens never appear in the logs.
+
+Rules on every socket, and the close code the app gets when it breaks one:
+
+| Rule | Close code |
+|---|---|
+| The app closed the socket | its own code, echoed |
+| Server restarting (shutdown) | 1001: reconnect |
+| Broken framing: unmasked frame, reserved bits, a control frame split or over 125 bytes, a continuation with no start, an invalid close code | 1002 |
+| Binary message (only JSON text is spoken) | 1003 |
+| Text that is not valid UTF-8 | 1007 |
+| More than 5 frames at once, then 1 per second, for 10 frames in a row (the first one gets a `RATE_LIMITED` reply); more than 8 fragments in one message; the app stops reading and 16 messages pile up for it | 1008 |
+| A message over 4 KB, also when sent in small fragments | 1009 |
+| A bug (panic) while handling this socket: only this socket closes | 1011 |
+| The access token expired | 4001: reconnect with a fresh token (so a banned user stays out) |
+| 45 s without any frame from the app (the gateway pings every 15 s), or a frame that cannot be sent within 10 s | none: the connection is gone |
+
+- **Split messages:** a message may arrive in up to 8 fragments; it is put back together with the 4 KB cap on the total, and pings between fragments are answered and count against the rate limit.
+- **One writer per socket:** acks, pongs, pings and close frames are all written by one goroutine, from a queue of 16, each frame in one write, so frames never interleave and a slow phone never blocks the code that sends to it.
+- **Clean close:** when the gateway closes because of the app's own frame, the app may still be sending. Closing the TCP connection over unread bytes makes the kernel reset it, and the app would see "connection reset" instead of the close code. So the gateway sends its close frame, stops sending (FIN), and drops what still arrives until the app hangs up, 2 s pass or 64 KB arrived.
+- **Bytes sent with the handshake** (an app may send its first frame right behind the upgrade request) are kept, not lost when the connection is taken over from the HTTP server, and the HTTP server's 10 s timeouts do not apply to sockets.
+- **One goroutine pair per socket, not an event loop (deliberate):** measured by `TestMemoryPerIdleSocket` with 2,000 sockets, an idle socket costs about 13 KB and exactly 2 goroutines, so the 20,000-socket cap is about 260 MB per pod. Go already waits on all sockets with epoll (kqueue on macOS) inside its runtime; a goroutine blocked on a read is parked, not an OS thread. A hand-written epoll loop would save memory only at hundreds of thousands of sockets per pod, at the price of code that can never block and is much harder to get right. The gateway caps each pod instead and adds pods; Envoy sends each new socket to the less busy of two pods.
 
 ## gRPC contracts (`api/proto`)
 
@@ -204,7 +240,7 @@ scripts/edge/              Envoy tests: stub backends and checks (Go, standard l
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
-                           httpx, server), gen/ holds the generated gRPC code
+                           httpx, server, auth, socket), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 ```
 
@@ -222,4 +258,5 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 8 | Accounts and tokens: Argon2id, RS256 JWT + rotating refresh tokens, encrypted phone numbers, step-up CAPTCHA, RedisBloom shield | Done |
 | 9 | Envoy checks access tokens (jwt_authn + JWKS), global per-user/per-address rate limits (envoyproxy/ratelimit + Redis), priority load shedding | Done |
 | 10 | Go location gateway skeleton: validated config, ECS JSON logs with secret redaction, request IDs, problem+json, admin probes, graceful drain on SIGTERM | Done |
-| 11+ | WebSockets with token checks, dispatch, pricing, payments, observability | Planned |
+| 11 | WebSockets: token check in Go (JWKS, rotation, flood-proof refresh), driver locations with validation, rate limit, heartbeat, token expiry, connection cap, close codes, graceful 1001 on shutdown | Done |
+| 12+ | Socket registry in Redis (12), H3 cells with a Lua script and a GPS speed check (13), Kafka (14), live tracking for riders (15), gRPC push to phones (16), staggered reconnects on deploy (17), then dispatch, pricing, payments, observability | Planned |
