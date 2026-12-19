@@ -18,13 +18,17 @@
 //   - the gateway pings every 15 s; 45 s without any frame from the app
 //     means it is gone;
 //   - the socket closes when the access token expires (4001): the app
-//     reconnects with a fresh token, so a revoked user stays out.
+//     reconnects with a fresh token, so a revoked user stays out;
+//   - one socket per user: a newer one replaces the older (4002), and the
+//     Registry records which pod holds it (Redis key ws:conn:{user id}).
 package socket
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"net/http"
@@ -51,6 +55,10 @@ const (
 
 	// CodeTokenExpired closes a socket whose access token ran out.
 	CodeTokenExpired ws.StatusCode = 4001
+	// CodeReplaced closes a socket because the same account opened a newer
+	// one. The app must not reconnect on it: two phones signed in to one
+	// account would otherwise keep replacing each other.
+	CodeReplaced ws.StatusCode = 4002
 )
 
 // Verifier checks access tokens (auth.Verifier in production).
@@ -58,11 +66,22 @@ type Verifier interface {
 	Verify(ctx context.Context, token string) (auth.Claims, error)
 }
 
+// Registry records which pod holds each user's socket (registry.Registry
+// in production; nil records nothing).
+type Registry interface {
+	// Claim makes connID the user's socket; replaced closes it when a
+	// newer socket of the same user takes over.
+	Claim(userID, connID string, replaced func())
+	// Release forgets connID, leaving a newer socket's entry alone.
+	Release(userID, connID string)
+}
+
 // Options configures a Hub. Zero durations and rates take the defaults.
 type Options struct {
 	Verifier       Verifier
 	Log            *slog.Logger
 	Sink           LocationSink
+	Registry       Registry
 	MaxConnections int
 
 	PingInterval time.Duration // 15 s: keeps Envoy's 65 s idle timeout and mobile NATs open
@@ -81,7 +100,6 @@ type Hub struct {
 	cancel context.CancelFunc
 
 	active atomic.Int64 // sockets open or being opened (the cap counts both)
-	nextID atomic.Uint64
 
 	mu      sync.Mutex
 	conns   map[*conn]struct{}
@@ -184,17 +202,33 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		src = io.MultiReader(bytes.NewReader(early), raw)
 	}
 
+	id := newConnID()
 	c := newConn(h, raw, bufio.NewReaderSize(src, 512), claims,
-		log.With("conn_id", h.nextID.Add(1), "user_id", claims.UserID, "role", claims.Role))
+		log.With("conn_id", id, "user_id", claims.UserID, "role", claims.Role))
+	c.id = id
 	h.mu.Lock()
 	h.conns[c] = struct{}{}
 	closing := h.closing
 	h.mu.Unlock()
+	// Before the loops start, so Release (when the socket ends) always comes
+	// after Claim. A slow Redis delays the first frame by at most 500 ms.
+	if h.opt.Registry != nil {
+		h.opt.Registry.Claim(claims.UserID, c.id, func() {
+			c.close(CodeReplaced, "replaced by a newer connection for this account")
+		})
+	}
 	go c.writeLoop()
 	go c.readLoop()
 	if closing { // shutdown started while this handshake ran
 		c.close(ws.StatusGoingAway, "server restarting; reconnect")
 	}
+}
+
+// newConnID returns a random ID, unique across pods and restarts.
+func newConnID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b) // never fails (crypto/rand)
+	return hex.EncodeToString(b)
 }
 
 func (h *Hub) isClosing() bool {

@@ -21,6 +21,7 @@ import (
 
 // conn is one open socket.
 type conn struct {
+	id     string // random, also in the Registry entry and every log line
 	hub    *Hub
 	raw    net.Conn
 	src    io.Reader
@@ -80,13 +81,15 @@ func (c *conn) close(code ws.StatusCode, reason string) {
 }
 
 // send queues a message for the app. A full queue means the app stopped
-// reading: it is disconnected rather than letting messages pile up.
+// reading (a dead radio, a 2G link, a deliberately slow client): it is
+// disconnected with BUFFER_FULL rather than letting messages pile up in the
+// pod's memory. The close frame bypasses the full queue.
 func (c *conn) send(msg []byte) bool {
 	select {
 	case c.out <- msg:
 		return true
 	default:
-		c.close(ws.StatusPolicyViolation, "too slow: messages are not being read")
+		c.close(ws.StatusPolicyViolation, "BUFFER_FULL: the app is not reading its messages")
 		return false
 	}
 }
@@ -179,11 +182,17 @@ func (c *conn) write(op ws.OpCode, payload []byte) error {
 
 func (c *conn) finish() {
 	_ = c.raw.Close()
-	c.hub.remove(c)
+	// Both before remove, which Hub.Shutdown waits for: a pod that stops has
+	// deleted its entries (other services stop pushing to it) and logged
+	// every ws_closed before ws_shutdown_complete.
+	if reg := c.hub.opt.Registry; reg != nil {
+		reg.Release(c.claims.UserID, c.id)
+	}
 	c.log.Info("ws_closed",
 		"ws_close_code", int(c.closeCode), "ws_close_reason", c.closeReason,
 		"duration_ms", time.Since(c.opened).Milliseconds(),
 		"messages_in", c.received.Load(), "messages_out", c.sent.Load())
+	c.hub.remove(c)
 }
 
 // A panic in one socket must not take down the other 20,000 on the pod.

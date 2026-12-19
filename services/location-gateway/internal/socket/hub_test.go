@@ -18,11 +18,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gobwas/ws"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
 
 const (
@@ -629,12 +632,18 @@ func TestAFrameSentWithTheHandshakeIsNotLost(t *testing.T) {
 
 // Acks, pongs and pings come from different goroutines; one writer keeps
 // every frame whole (run with -race).
+//
+// The app keeps at most 8 messages unanswered: with the test's rate limit
+// of 1000 it could otherwise outrun the writer and fill the 16-reply queue
+// (BUFFER_FULL), which production's burst of 5 cannot do.
 func TestFramesFromManySourcesNeverInterleave(t *testing.T) {
 	e := setup(t, func(o *Options) { o.PingInterval = time.Millisecond })
 	c := e.dial(t, "driver-token")
 	const n = 200
+	window := make(chan struct{}, 8)
 	go func() {
 		for i := 1; i <= n; i++ {
+			window <- struct{}{}
 			c.frame(ws.NewTextFrame([]byte(location(i, 12.97, 77.59))))
 			c.frame(ws.NewPingFrame([]byte(fmt.Sprintf("p%d", i))))
 		}
@@ -652,9 +661,10 @@ func TestFramesFromManySourcesNeverInterleave(t *testing.T) {
 				t.Fatalf("damaged frame: %q", f.Payload)
 			}
 			acks++
+			<-window
 		case ws.OpPing, ws.OpPong:
 		default:
-			t.Fatalf("unexpected %v", f.Header.OpCode)
+			t.Fatalf("unexpected %v %q", f.Header.OpCode, f.Payload)
 		}
 	}
 }
@@ -700,8 +710,8 @@ func TestASlowReaderIsDisconnectedNotWaitedFor(t *testing.T) {
 	}
 	select {
 	case <-c.stop:
-		if c.closeCode != ws.StatusPolicyViolation {
-			t.Fatalf("close code %d", c.closeCode)
+		if c.closeCode != ws.StatusPolicyViolation || !strings.HasPrefix(c.closeReason, "BUFFER_FULL") {
+			t.Fatalf("close %d %q, want 1008 BUFFER_FULL", c.closeCode, c.closeReason)
 		}
 	default:
 		t.Fatal("a full queue must close the socket")
@@ -711,10 +721,14 @@ func TestASlowReaderIsDisconnectedNotWaitedFor(t *testing.T) {
 // A phone that stops reading (lost signal, frozen app) fills the TCP buffers
 // and blocks the writer mid-frame. The write deadline frees the socket;
 // without it the writer, and the socket, would hang forever.
+//
+// ws_closed is written before the socket leaves the count (the log writer
+// here is slow on purpose): Shutdown, which waits for the count, returns
+// only after every socket's line.
 func TestAPhoneThatStopsReadingIsDroppedAfterTheWriteTimeout(t *testing.T) {
 	logs := &syncBuffer{}
 	h := NewHub(Options{Verifier: fakeVerifier{}, WriteTimeout: 100 * time.Millisecond,
-		Log: logging.New(logs, "gw", "pod", slog.LevelInfo)})
+		Log: logging.New(slowWriter{logs}, "gw", "pod", slog.LevelInfo)})
 	server, peer := net.Pipe() // a write blocks until the peer reads, and the peer never does
 	defer peer.Close()
 	c := newConn(h, server, server, auth.Claims{ExpiresAt: time.Now().Add(time.Hour)}, h.log)
@@ -798,5 +812,200 @@ func TestMemoryPerIdleSocket(t *testing.T) {
 	}
 	if perGoroutines > 2.05 {
 		t.Fatalf("%.2f goroutines per socket, want 2 (reader + writer)", perGoroutines)
+	}
+}
+
+// --- the socket registry (Day 12) ---------------------------------------------
+
+// withRegistry gives the hub a real Registry on an in-memory Redis.
+func withRegistry(t *testing.T, o *Options) *redis.Client {
+	t.Helper()
+	mini := miniredis.RunT(t)
+	rdb := registry.NewClient(mini.Addr())
+	t.Cleanup(func() { rdb.Close() })
+	o.Registry = registry.New(rdb, registry.Options{Pod: "10.0.4.18:9090", Log: o.Log})
+	return rdb
+}
+
+func entry(rdb *redis.Client, userID string) string {
+	v, _ := rdb.Get(context.Background(), registry.Key(userID)).Result()
+	return v
+}
+
+// acked waits for an ack: the socket's loops start only after Claim, so
+// its entry is in Redis by then (the 101 alone does not promise that).
+func acked(t *testing.T, c *client) {
+	t.Helper()
+	c.text(location(1, 12.97, 77.59))
+	if r := c.reply(); r["type"] != "ack" {
+		t.Fatalf("reply %v", r)
+	}
+}
+
+func TestTheRegistryNamesTheSocketUntilItCloses(t *testing.T) {
+	var rdb *redis.Client
+	e := setup(t, func(o *Options) { rdb = withRegistry(t, o) })
+	c := e.dial(t, "driver-token")
+	acked(t, c)
+	got := strings.Fields(entry(rdb, driverID))
+	if len(got) != 3 || got[0] != "10.0.4.18:9090" || len(got[1]) != 16 {
+		t.Fatalf("entry %q, want the pod address, a 16-hex-digit connection ID and the claim time", got)
+	}
+	c.frame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))
+	c.closed()
+	waitFor(t, "the entry to be deleted", func() bool { return entry(rdb, driverID) == "" })
+	// ws_closed is written as the socket ends; its conn_id is the one Redis held.
+	waitFor(t, "ws_closed", func() bool { return strings.Contains(e.logs.String(), `"message":"ws_closed"`) })
+	if !strings.Contains(e.logs.String(), `"conn_id":"`+got[1]+`"`) {
+		t.Fatal("the connection ID in Redis must match the one in the logs")
+	}
+}
+
+// One socket per account: a newer one (the phone switched from Wi-Fi to
+// mobile data, or a second phone) closes the older one with 4002.
+func TestANewerSocketForTheSameAccountReplacesTheOlder(t *testing.T) {
+	var rdb *redis.Client
+	e := setup(t, func(o *Options) { rdb = withRegistry(t, o) })
+	older := e.dial(t, "driver-token")
+	acked(t, older)
+	first := entry(rdb, driverID)
+	newer := e.dial(t, "driver-token")
+
+	if got := older.closed(); got != CodeReplaced {
+		t.Fatalf("older socket: close code %d, want 4002", got)
+	}
+	acked(t, newer)
+	waitFor(t, "the older socket to end", func() bool { return e.hub.Count() == 1 })
+	if got := entry(rdb, driverID); got == first || got == "" {
+		t.Fatalf("entry %q must name the newer socket (older was %q)", got, first)
+	}
+}
+
+// slowRelease makes each Release take a while, so the test can tell
+// whether Shutdown waits for them.
+type slowRelease struct{ Registry }
+
+func (s slowRelease) Release(userID, connID string) {
+	time.Sleep(100 * time.Millisecond)
+	s.Registry.Release(userID, connID)
+}
+
+// A stopping pod must have deleted its entries when Shutdown returns, or
+// dispatch would keep pushing offers to a pod that is gone.
+func TestShutdownDeletesEveryEntryBeforeReturning(t *testing.T) {
+	var rdb *redis.Client
+	const otherDriver = "0193f4b2-7c1e-7d3a-9f00-000000000002"
+	e := setup(t, func(o *Options) {
+		rdb = withRegistry(t, o)
+		o.Registry = slowRelease{o.Registry}
+		expires := time.Now().Add(time.Hour)
+		o.Verifier = fakeVerifier{
+			"driver-token": {UserID: driverID, Role: "DRIVER", ExpiresAt: expires},
+			"rider-token":  {UserID: riderID, Role: "RIDER", ExpiresAt: expires},
+			"other-driver": {UserID: otherDriver, Role: "DRIVER", ExpiresAt: expires},
+		}
+	})
+	for _, token := range []string{"driver-token", "rider-token", "other-driver"} {
+		c := e.dial(t, token)
+		c.text(location(1, 12.97, 77.59)) // any reply (the rider's is FORBIDDEN) means Claim ran
+		c.reply()
+	}
+	for _, id := range []string{driverID, riderID, otherDriver} {
+		if entry(rdb, id) == "" {
+			t.Fatalf("no entry for %s before Shutdown", id)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := e.hub.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{driverID, riderID, otherDriver} {
+		if got := entry(rdb, id); got != "" {
+			t.Fatalf("entry of %s still there after Shutdown: %q", id, got)
+		}
+	}
+}
+
+// A Redis that accepts connections and never answers (overloaded, or a
+// half-dead network path) must not keep drivers offline: the socket works,
+// its first answer is late by at most the 500 ms call limit.
+func TestASilentRedisDelaysTheFirstAckByAtMostHalfASecond(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held sync.WaitGroup
+	conns := make(chan net.Conn, 16)
+	held.Add(1)
+	go func() {
+		defer held.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns <- c // read nothing, answer nothing
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		held.Wait()
+		close(conns)
+		for c := range conns {
+			c.Close()
+		}
+	})
+	e := setup(t, func(o *Options) {
+		rdb := registry.NewClient(ln.Addr().String())
+		t.Cleanup(func() { rdb.Close() })
+		o.Registry = registry.New(rdb, registry.Options{Pod: "10.0.4.18:9090", Log: o.Log})
+	})
+
+	start := time.Now()
+	c := e.dial(t, "driver-token")
+	acked(t, c)
+	if took := time.Since(start); took > 900*time.Millisecond {
+		t.Fatalf("first ack after %v with a silent Redis, want about 500 ms at most", took)
+	}
+	if !strings.Contains(e.logs.String(), `"message":"ws_registry_write_failed"`) {
+		t.Fatalf("the failed write was not logged: %s", e.logs.String())
+	}
+}
+
+// slowWriter takes 100 ms to write a ws_closed line.
+type slowWriter struct{ w io.Writer }
+
+func (s slowWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(`"ws_closed"`)) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return s.w.Write(p)
+}
+
+// slowClaim makes Claim take a while, as on a slow Redis.
+type slowClaim struct{ Registry }
+
+func (s slowClaim) Claim(userID, connID string, replaced func()) {
+	time.Sleep(100 * time.Millisecond)
+	s.Registry.Claim(userID, connID, replaced)
+}
+
+// A socket that ends at once (the app closes right after the handshake)
+// must leave no entry: Claim runs before the socket's loops start, so its
+// Release can only come after it.
+func TestAnInstantlyClosedSocketLeavesNoEntry(t *testing.T) {
+	var rdb *redis.Client
+	e := setup(t, func(o *Options) {
+		rdb = withRegistry(t, o)
+		o.Registry = slowClaim{o.Registry}
+	})
+	c := e.dial(t, "driver-token")
+	c.frame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))
+	c.closed()
+	waitFor(t, "the socket to end", func() bool { return e.hub.Count() == 0 })
+	time.Sleep(200 * time.Millisecond) // a Claim running late would have written by now
+	if got := entry(rdb, driverID); got != "" {
+		t.Fatalf("a closed socket left an entry: %q", got)
 	}
 }

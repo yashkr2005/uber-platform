@@ -54,7 +54,7 @@ type Location struct {
 	ReceivedAt time.Time
 }
 
-// LocationSink receives every accepted location. Until Day 13 stores them in
+// LocationSink receives every accepted location. Until Day 15 stores them in
 // Redis (H3 cells, one Lua script per move) for nearby-driver search,
 // DiscardSink is used.
 type LocationSink interface {
