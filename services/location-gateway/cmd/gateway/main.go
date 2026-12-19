@@ -18,6 +18,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/server"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
 )
@@ -46,16 +47,26 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	log := logging.New(out, cfg.ServiceName, cfg.PodName, cfg.LogLevel)
 	slog.SetDefault(log) // libraries that log through slog get the same format and masking
 
-	// Signing keys keep refreshing during the drain, until run returns.
+	// Redis is not needed to start or to be ready: sockets work without it,
+	// and the registry writes its entries back once Redis answers again.
+	registry.UseLogger(log)
+	rdb := registry.NewClient(cfg.RedisAddr)
+	defer rdb.Close() // deferred first, so it runs last: after the background work below stops
+
+	// Signing keys and registry entries keep being renewed during the
+	// drain, until run returns.
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
 	verifier := auth.NewVerifier(auth.Config{JWKSURL: cfg.JWKSURL, Issuer: cfg.JWTIssuer, Audience: cfg.JWTAudience}, log)
 	go verifier.Run(background)
+	sockets := registry.New(rdb, registry.Options{Pod: cfg.AdvertiseAddr, Log: log, TTL: cfg.RegistryTTL})
+	go sockets.Run(background)
 
 	hub := socket.NewHub(socket.Options{
 		Verifier:       verifier,
 		Log:            log,
-		Sink:           socket.DiscardSink{}, // Day 13: Redis H3 cells (one Lua script per move)
+		Sink:           socket.DiscardSink{}, // Day 15: Redis H3 cells (one Lua script per move)
+		Registry:       sockets,
 		MaxConnections: cfg.MaxConnections,
 	})
 	srv := server.New(cfg, log, server.Options{

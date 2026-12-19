@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -47,6 +48,18 @@ type Config struct {
 	// handshake gets 503 and Envoy's next attempt picks another pod. Size it
 	// from the measured memory per socket (see the README).
 	MaxConnections int
+
+	// RedisAddr is the Redis holding the socket registry (host:port).
+	RedisAddr string
+	// AdvertiseAddr is where other services reach this pod (host:port),
+	// written into the socket registry; core-platform calls it over gRPC
+	// from Day 18. In Kubernetes: GRPC_ADVERTISE_ADDR=$(POD_IP):9090.
+	AdvertiseAddr string
+	// RegistryTTL is how long a socket's registry entry outlives its pod's
+	// last renewal (renewed every third of it): how long a crashed pod's
+	// drivers still look online, against one Redis write per socket per
+	// renewal.
+	RegistryTTL time.Duration
 }
 
 // Load reads the settings through getenv (os.Getenv in main, a map in tests).
@@ -64,6 +77,9 @@ func Load(getenv func(string) string) (Config, error) {
 		JWTIssuer:       r.str("JWT_ISSUER", "uber-platform"),
 		JWTAudience:     r.str("JWT_AUDIENCE", "uber-apps"),
 		MaxConnections:  r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
+		RedisAddr:       r.hostPort("REDIS_ADDR", "redis:6379"),
+		AdvertiseAddr:   r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
+		RegistryTTL:     r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
 	}
 	if cfg.WSPort != 0 && cfg.WSPort == cfg.AdminPort {
 		r.fail("WS_PORT and ADMIN_PORT must differ (both %d)", cfg.WSPort)
@@ -131,6 +147,21 @@ func (r *reader) url(key, fallback string) string {
 	u, err := url.Parse(v)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		r.fail("%s=%q must be an http:// or https:// URL", key, v)
+		return fallback
+	}
+	return v
+}
+
+// hostPort accepts "host:port" with a port from 1 to 65535.
+func (r *reader) hostPort(key, fallback string) string {
+	v := strings.TrimSpace(r.getenv(key))
+	if v == "" {
+		return fallback
+	}
+	host, port, err := net.SplitHostPort(v)
+	n, perr := strconv.Atoi(port)
+	if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+		r.fail("%s=%q must be host:port (e.g. redis:6379)", key, v)
 		return fallback
 	}
 	return v

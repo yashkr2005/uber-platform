@@ -2,6 +2,7 @@ package config
 
 import (
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ func TestDefaults(t *testing.T) {
 		LogLevel: slog.LevelInfo, DrainDelay: 5 * time.Second, ShutdownTimeout: 30 * time.Second,
 		JWKSURL: "http://core-platform:8080/.well-known/jwks.json", JWTIssuer: "uber-platform",
 		JWTAudience: "uber-apps", MaxConnections: 20000,
+		RedisAddr: "redis:6379", AdvertiseAddr: net.JoinHostPort(hostname(), "9090"), RegistryTTL: time.Minute,
 	}
 	if cfg != want {
 		t.Fatalf("got %+v, want %+v", cfg, want)
@@ -42,13 +44,15 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		"SERVICE_NAME": "gw", "POD_NAME": "p", "WS_PORT": "9000", "ADMIN_PORT": "0",
 		"LOG_LEVEL": "debug", "DRAIN_DELAY": "0s", "SHUTDOWN_TIMEOUT": "2m",
 		"JWKS_URL": "https://auth.example/jwks", "JWT_ISSUER": "iss", "JWT_AUDIENCE": "aud", "WS_MAX_CONNECTIONS": "500",
+		"REDIS_ADDR": "10.0.0.5:6380", "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "30s",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.ServiceName != "gw" || cfg.WSPort != 9000 || cfg.AdminPort != 0 || cfg.LogLevel != slog.LevelDebug ||
 		cfg.DrainDelay != 0 || cfg.ShutdownTimeout != 2*time.Minute || cfg.JWKSURL != "https://auth.example/jwks" ||
-		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 {
+		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 ||
+		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second {
 		t.Fatalf("got %+v", cfg)
 	}
 }
@@ -80,6 +84,12 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 		"JWKS over ftp":           {"JWKS_URL": "ftp://core-platform/jwks"},
 		"no socket allowed":       {"WS_MAX_CONNECTIONS": "0"},
 		"socket cap not a number": {"WS_MAX_CONNECTIONS": "lots"},
+		"Redis without a port":    {"REDIS_ADDR": "redis"},
+		"Redis port out of range": {"REDIS_ADDR": "redis:70000"},
+		"Redis as a URL":          {"REDIS_ADDR": "redis://redis:6379"},
+		"advertise without host":  {"GRPC_ADVERTISE_ADDR": ":9090"},
+		"registry TTL under 3 s":  {"WS_REGISTRY_TTL": "1s"},
+		"registry TTL over 10 m":  {"WS_REGISTRY_TTL": "1h"},
 	} {
 		if _, err := Load(env(values)); err == nil {
 			t.Errorf("%s: accepted %v", name, values)

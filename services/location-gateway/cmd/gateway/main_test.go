@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/golang-jwt/jwt/v5"
@@ -99,7 +100,9 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	go func() {
 		exit <- run(ctx, func(key string) string {
 			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test",
-				"JWKS_URL": "http://127.0.0.1:1/jwks"}[key] // nothing listens there: no keys, not ready
+				"JWKS_URL":   "http://127.0.0.1:1/jwks", // nothing listens there: no keys, not ready
+				"REDIS_ADDR": "127.0.0.1:1",             // nor here: Redis being down must not stop the gateway
+			}[key]
 		}, &out)
 	}()
 
@@ -126,7 +129,8 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 }
 
 // The whole gateway, wired as in production: real RS256 token, real key
-// set over HTTP, a socket through /ws/connect, then SIGTERM.
+// set over HTTP, a socket through /ws/connect, its entry in Redis, then
+// SIGTERM (which deletes the entry).
 func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -143,12 +147,16 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	token.Header["kid"] = "k1"
 	signed, _ := token.SignedString(key)
 
+	redis := miniredis.RunT(t)
+	const entryKey = "ws:conn:{0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e}"
+
 	var out syncBuffer
 	ctx, sigterm := context.WithCancel(context.Background())
 	exit := make(chan int, 1)
 	go func() {
 		exit <- run(ctx, func(k string) string {
-			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwks.URL}[k]
+			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwks.URL,
+				"REDIS_ADDR": redis.Addr(), "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "3s"}[k]
 		}, &out)
 	}()
 	started := waitForStart(t, &out)
@@ -173,6 +181,19 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	if f, err := ws.ReadFrame(r); err != nil || !strings.Contains(string(f.Payload), `"ack"`) {
 		t.Fatalf("ack: %q %v", f.Payload, err)
 	}
+	if got, _ := redis.Get(entryKey); !strings.HasPrefix(got, "10.0.4.18:9090 ") {
+		t.Fatalf("Redis entry %q, want this pod's advertised address", got)
+	}
+	if ttl := redis.TTL(entryKey); ttl <= 0 || ttl > 3*time.Second {
+		t.Fatalf("entry TTL %v, want WS_REGISTRY_TTL (3s) at most", ttl)
+	}
+	// The renewal loop runs (every second here): the entry's TTL starts again.
+	redis.FastForward(2500 * time.Millisecond)
+	for deadline := time.Now().Add(3 * time.Second); redis.TTL(entryKey) <= 2*time.Second; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("entry not renewed (TTL %v): the renewal loop is not running", redis.TTL(entryKey))
+		}
+	}
 
 	sigterm()
 	f, err := ws.ReadFrame(r)
@@ -187,6 +208,9 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not stop")
+	}
+	if redis.Exists(entryKey) {
+		t.Fatal("the entry outlived the gateway: dispatch would send offers to a stopped pod")
 	}
 	if strings.Contains(out.String(), signed) {
 		t.Fatal("the token reached the logs")
