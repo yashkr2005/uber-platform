@@ -3,11 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 type syncBuffer struct {
@@ -25,6 +36,41 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+type startedLine struct {
+	WS    string `json:"ws_addr"`
+	Admin string `json:"admin_addr"`
+}
+
+// waitForStart reads the addresses from the gateway_started log line.
+func waitForStart(t *testing.T, out *syncBuffer) startedLine {
+	t.Helper()
+	var started startedLine
+	for deadline := time.Now().Add(5 * time.Second); started.Admin == ""; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("never started: %s", out.String())
+		}
+		for _, line := range strings.Split(out.String(), "\n") {
+			if strings.Contains(line, `"gateway_started"`) {
+				_ = json.Unmarshal([]byte(line), &started)
+			}
+		}
+	}
+	return started
+}
+
+// local turns a listen address (":41234", "[::]:41234") into one to dial.
+func local(addr string) string { return "127.0.0.1" + addr[strings.LastIndex(addr, ":"):] }
+
+func statusOf(t *testing.T, addr, path string) int {
+	t.Helper()
+	resp, err := http.Get("http://" + local(addr) + path)
+	if err != nil {
+		return 0
+	}
+	resp.Body.Close()
+	return resp.StatusCode
 }
 
 func TestABadConfigExitsWith2AndSaysWhyInJSON(t *testing.T) {
@@ -52,15 +98,18 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	exit := make(chan int, 1)
 	go func() {
 		exit <- run(ctx, func(key string) string {
-			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test"}[key]
+			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test",
+				"JWKS_URL": "http://127.0.0.1:1/jwks"}[key] // nothing listens there: no keys, not ready
 		}, &out)
 	}()
 
-	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(out.String(), "gateway_started"); {
-		if time.Now().After(deadline) {
-			t.Fatalf("never started: %s", out.String())
-		}
-		time.Sleep(10 * time.Millisecond)
+	admin := waitForStart(t, &out).Admin
+	// Alive, but out of the load balancer: without signing keys nobody could log in.
+	if got := statusOf(t, admin, "/healthz"); got != 200 {
+		t.Fatalf("healthz %d", got)
+	}
+	if got := statusOf(t, admin, "/readyz"); got != 503 {
+		t.Fatalf("readyz %d without signing keys, want 503", got)
 	}
 	sigterm()
 	select {
@@ -73,5 +122,73 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"node":{"name":"gw-test"}`) {
 		t.Fatalf("POD_NAME not in the logs: %s", out.String())
+	}
+}
+
+// The whole gateway, wired as in production: real RS256 token, real key
+// set over HTTP, a socket through /ws/connect, then SIGTERM.
+func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+			"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+			"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+		}}})
+	}))
+	defer jwks.Close()
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": "uber-platform", "aud": []string{"uber-apps"},
+		"sub": "0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e", "role": "DRIVER", "city_id": "BLR",
+		"iat": time.Now().Unix(), "exp": time.Now().Add(15 * time.Minute).Unix()})
+	token.Header["kid"] = "k1"
+	signed, _ := token.SignedString(key)
+
+	var out syncBuffer
+	ctx, sigterm := context.WithCancel(context.Background())
+	exit := make(chan int, 1)
+	go func() {
+		exit <- run(ctx, func(k string) string {
+			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwks.URL}[k]
+		}, &out)
+	}()
+	started := waitForStart(t, &out)
+	for deadline := time.Now().Add(5 * time.Second); statusOf(t, started.Admin, "/readyz") != 200; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("never ready although the key set is served")
+		}
+	}
+
+	d := ws.Dialer{Header: ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + signed}})}
+	conn, br, _, err := d.Dial(context.Background(), "ws://"+local(started.WS)+"/ws/connect")
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	defer conn.Close()
+	r := io.Reader(conn)
+	if br != nil {
+		r = io.MultiReader(br, conn)
+	}
+	_ = wsutil.WriteClientText(conn, []byte(`{"type":"location","seq":1,"lat":12.97,"lng":77.59}`))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if f, err := ws.ReadFrame(r); err != nil || !strings.Contains(string(f.Payload), `"ack"`) {
+		t.Fatalf("ack: %q %v", f.Payload, err)
+	}
+
+	sigterm()
+	f, err := ws.ReadFrame(r)
+	if code, _ := ws.ParseCloseFrameData(f.Payload); err != nil || f.Header.OpCode != ws.OpClose || code != ws.StatusGoingAway {
+		t.Fatalf("expected close 1001 on SIGTERM, got %v %d %v", f.Header.OpCode, code, err)
+	}
+	_ = ws.WriteFrame(conn, ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusGoingAway, ""))))
+	select {
+	case code := <-exit:
+		if code != 0 {
+			t.Fatalf("exit code %d: %s", code, out.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop")
+	}
+	if strings.Contains(out.String(), signed) {
+		t.Fatal("the token reached the logs")
 	}
 }

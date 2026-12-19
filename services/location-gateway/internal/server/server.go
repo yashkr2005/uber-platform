@@ -11,6 +11,8 @@
 //  1. /readyz turns 503: load balancers stop picking this pod.
 //  2. Wait DRAIN_DELAY (5 s) while still serving, until they have noticed.
 //  3. Stop accepting, let in-flight requests finish within SHUTDOWN_TIMEOUT.
+//     At the same time OnShutdown runs: WebSockets are not requests (they
+//     were taken over from net/http), so the socket hub closes them itself.
 //  4. Exit. Anything still running after the timeout is cut off.
 package server
 
@@ -23,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,9 +36,22 @@ import (
 // ErrShutdownTimeout: in-flight work outlived SHUTDOWN_TIMEOUT and was cut off.
 var ErrShutdownTimeout = errors.New("shutdown timed out; open connections were closed")
 
+// Options plugs the gateway's features into the servers.
+type Options struct {
+	// Routes adds endpoints to the public port (Day 11: /ws/connect).
+	Routes func(mux *http.ServeMux)
+	// Ready is an extra condition for /readyz (Day 11: signing keys loaded,
+	// or no one could log in).
+	Ready func() bool
+	// OnShutdown runs alongside the HTTP shutdown, with its deadline
+	// (Day 11: close every socket with 1001 "going away").
+	OnShutdown func(ctx context.Context) error
+}
+
 // Server holds both HTTP servers. Create it with New, bind with Listen, then Run.
 type Server struct {
 	cfg      config.Config
+	opts     Options
 	log      *slog.Logger
 	public   *http.Server
 	admin    *http.Server
@@ -44,16 +60,16 @@ type Server struct {
 	ready    atomic.Bool
 }
 
-// New builds both servers. routes adds the app's endpoints to the public
-// side (Day 11: /ws/connect); every other path answers 404 problem+json.
-func New(cfg config.Config, log *slog.Logger, routes func(mux *http.ServeMux)) *Server {
-	s := &Server{cfg: cfg, log: log}
+// New builds both servers. Paths not added by opts.Routes answer 404
+// problem+json.
+func New(cfg config.Config, log *slog.Logger, opts Options) *Server {
+	s := &Server{cfg: cfg, opts: opts, log: log}
 	errorLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn) // net/http's own errors, as JSON
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", httpx.NotFound)
-	if routes != nil {
-		routes(mux)
+	if opts.Routes != nil {
+		opts.Routes(mux)
 	}
 	s.public = &http.Server{
 		Handler: httpx.Middleware(log, mux),
@@ -79,7 +95,7 @@ func New(cfg config.Config, log *slog.Logger, routes func(mux *http.ServeMux)) *
 		probe(w, http.StatusOK, "UP")
 	})
 	admin.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if s.ready.Load() {
+		if s.ready.Load() && (s.opts.Ready == nil || s.opts.Ready()) {
 			probe(w, http.StatusOK, "READY")
 		} else {
 			probe(w, http.StatusServiceUnavailable, "NOT_READY")
@@ -149,9 +165,17 @@ func (s *Server) Run(ctx context.Context) error {
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
 	defer cancel()
+	var hookErr error
+	var hook sync.WaitGroup
+	if s.opts.OnShutdown != nil {
+		hook.Go(func() { hookErr = s.opts.OnShutdown(stopCtx) })
+	}
 	err := s.public.Shutdown(stopCtx)
 	if err != nil {
 		_ = s.public.Close()
+	}
+	hook.Wait()
+	if err != nil || hookErr != nil {
 		err = ErrShutdownTimeout
 		s.log.Warn("shutdown_timed_out", "shutdown_timeout_ms", s.cfg.ShutdownTimeout.Milliseconds())
 	}

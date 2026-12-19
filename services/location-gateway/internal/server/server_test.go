@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,10 +44,10 @@ func testConfig(drain, shutdown time.Duration) config.Config {
 
 // start runs a server in the background and returns it, its logs and a
 // function that sends "SIGTERM" and waits for Run's result.
-func start(t *testing.T, cfg config.Config, routes func(*http.ServeMux)) (*Server, *syncBuffer, func() error) {
+func start(t *testing.T, cfg config.Config, opts Options) (*Server, *syncBuffer, func() error) {
 	t.Helper()
 	logs := &syncBuffer{}
-	s := New(cfg, logging.New(logs, cfg.ServiceName, cfg.PodName, slog.LevelInfo), routes)
+	s := New(cfg, logging.New(logs, cfg.ServiceName, cfg.PodName, slog.LevelInfo), opts)
 	if err := s.Listen(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +97,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 }
 
 func TestPublicPortAnswersProblemJSONForUnknownPaths(t *testing.T) {
-	s, _, _ := start(t, testConfig(0, time.Second), nil)
+	s, _, _ := start(t, testConfig(0, time.Second), Options{})
 
 	resp, err := http.Get("http://" + s.PublicAddr() + "/ws/nothing-here?token=x")
 	if err != nil {
@@ -119,9 +120,9 @@ func TestPublicPortAnswersProblemJSONForUnknownPaths(t *testing.T) {
 }
 
 func TestRoutesAreAddedToThePublicPort(t *testing.T) {
-	s, _, _ := start(t, testConfig(0, time.Second), func(mux *http.ServeMux) {
+	s, _, _ := start(t, testConfig(0, time.Second), Options{Routes: func(mux *http.ServeMux) {
 		mux.HandleFunc("GET /ws/ping", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
-	})
+	}})
 	if got := status(s.PublicAddr(), "/ws/ping"); got != 204 {
 		t.Fatalf("route answered %d", got)
 	}
@@ -131,13 +132,13 @@ func TestRoutesAreAddedToThePublicPort(t *testing.T) {
 // finish in-flight requests -> exit.
 func TestSigtermDrainsBeforeStopping(t *testing.T) {
 	arrived, release := make(chan struct{}), make(chan struct{})
-	s, logs, stop := start(t, testConfig(400*time.Millisecond, 5*time.Second), func(mux *http.ServeMux) {
+	s, logs, stop := start(t, testConfig(400*time.Millisecond, 5*time.Second), Options{Routes: func(mux *http.ServeMux) {
 		mux.HandleFunc("GET /slow", func(w http.ResponseWriter, _ *http.Request) {
 			close(arrived)
 			<-release
 			_, _ = io.WriteString(w, "finished")
 		})
-	})
+	}})
 	public, admin := s.PublicAddr(), s.AdminAddr()
 
 	inFlight := make(chan string, 1)
@@ -205,7 +206,7 @@ func TestSigtermDrainsBeforeStopping(t *testing.T) {
 func TestStuckRequestsAreCutOffAtTheShutdownTimeout(t *testing.T) {
 	arrived, stuck := make(chan struct{}), make(chan struct{})
 	t.Cleanup(func() { close(stuck) })
-	s, logs, stop := start(t, testConfig(0, 300*time.Millisecond), func(mux *http.ServeMux) {
+	s, logs, stop := start(t, testConfig(0, 300*time.Millisecond), Options{Routes: func(mux *http.ServeMux) {
 		mux.HandleFunc("GET /stuck", func(w http.ResponseWriter, r *http.Request) {
 			close(arrived)
 			select {
@@ -213,7 +214,7 @@ func TestStuckRequestsAreCutOffAtTheShutdownTimeout(t *testing.T) {
 			case <-r.Context().Done(): // the connection was closed
 			}
 		})
-	})
+	}})
 	clientErr := make(chan error, 1)
 	go func() {
 		_, err := http.Get("http://" + s.PublicAddr() + "/stuck")
@@ -250,7 +251,7 @@ func TestABusyPortFailsTheStart(t *testing.T) {
 	cfg := testConfig(0, time.Second)
 	cfg.AdminPort = taken.Addr().(*net.TCPAddr).Port
 
-	s := New(cfg, logging.New(io.Discard, "gw", "pod", slog.LevelInfo), nil)
+	s := New(cfg, logging.New(io.Discard, "gw", "pod", slog.LevelInfo), Options{})
 	err = s.Listen()
 	if err == nil || !strings.Contains(err.Error(), "admin port") {
 		t.Fatalf("got %v", err)
@@ -264,7 +265,7 @@ func TestABusyPortFailsTheStart(t *testing.T) {
 }
 
 func TestServerLimits(t *testing.T) {
-	s := New(testConfig(0, time.Second), logging.New(io.Discard, "gw", "pod", slog.LevelInfo), nil)
+	s := New(testConfig(0, time.Second), logging.New(io.Discard, "gw", "pod", slog.LevelInfo), Options{})
 	if s.public.ReadHeaderTimeout == 0 || s.public.ReadTimeout == 0 || s.public.WriteTimeout == 0 {
 		t.Fatal("slow-client timeouts must be set")
 	}
@@ -273,5 +274,60 @@ func TestServerLimits(t *testing.T) {
 	}
 	if s.public.MaxHeaderBytes != 32<<10 || s.public.ErrorLog == nil {
 		t.Fatal("header cap and JSON error log must be set")
+	}
+}
+
+func TestReadinessAlsoWaitsForTheAppsCondition(t *testing.T) {
+	var keysLoaded atomic.Bool
+	logs := &syncBuffer{}
+	s := New(testConfig(0, time.Second), logging.New(logs, "gw", "pod", slog.LevelInfo), Options{Ready: keysLoaded.Load})
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	waitFor(t, "the admin port", func() bool { return status(s.AdminAddr(), "/healthz") == 200 })
+	if got := status(s.AdminAddr(), "/readyz"); got != 503 {
+		t.Fatalf("ready without signing keys: %d", got)
+	}
+	keysLoaded.Store(true)
+	if got := status(s.AdminAddr(), "/readyz"); got != 200 {
+		t.Fatalf("not ready with signing keys: %d", got)
+	}
+}
+
+// Hijacked connections (WebSockets) are invisible to http.Server.Shutdown:
+// the hook closes them, within the same deadline.
+func TestOnShutdownRunsAfterTheDrainWithinTheTimeout(t *testing.T) {
+	var calledAt atomic.Int64
+	var hadDeadline atomic.Bool
+	began := time.Now()
+	_, _, stop := start(t, testConfig(200*time.Millisecond, time.Second), Options{
+		OnShutdown: func(ctx context.Context) error {
+			calledAt.Store(int64(time.Since(began)))
+			_, ok := ctx.Deadline()
+			hadDeadline.Store(ok)
+			return nil
+		},
+	})
+	began = time.Now()
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if at := time.Duration(calledAt.Load()); at < 200*time.Millisecond {
+		t.Fatalf("hook ran %s after SIGTERM, before the 200 ms drain", at)
+	}
+	if !hadDeadline.Load() {
+		t.Fatal("the hook must get the shutdown deadline")
+	}
+
+	_, _, stop = start(t, testConfig(0, 200*time.Millisecond), Options{
+		OnShutdown: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	})
+	if err := stop(); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("a hook that runs out of time: %v", err)
 	}
 }

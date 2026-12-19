@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -36,6 +37,16 @@ type Config struct {
 	// ShutdownTimeout: after the drain, how long in-flight work may take.
 	// Kubernetes' terminationGracePeriodSeconds must cover both.
 	ShutdownTimeout time.Duration
+
+	// JWKSURL is core-platform's public signing keys. Access tokens are
+	// checked against them, with this issuer and audience (as Envoy does).
+	JWKSURL     string
+	JWTIssuer   string
+	JWTAudience string
+	// MaxConnections caps the WebSockets one pod holds; above it the
+	// handshake gets 503 and Envoy's next attempt picks another pod. Size it
+	// from the measured memory per socket (see the README).
+	MaxConnections int
 }
 
 // Load reads the settings through getenv (os.Getenv in main, a map in tests).
@@ -49,6 +60,10 @@ func Load(getenv func(string) string) (Config, error) {
 		LogLevel:        r.level("LOG_LEVEL", slog.LevelInfo),
 		DrainDelay:      r.duration("DRAIN_DELAY", 5*time.Second, 0, time.Minute),
 		ShutdownTimeout: r.duration("SHUTDOWN_TIMEOUT", 30*time.Second, time.Second, 10*time.Minute),
+		JWKSURL:         r.url("JWKS_URL", "http://core-platform:8080/.well-known/jwks.json"),
+		JWTIssuer:       r.str("JWT_ISSUER", "uber-platform"),
+		JWTAudience:     r.str("JWT_AUDIENCE", "uber-apps"),
+		MaxConnections:  r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
 	}
 	if cfg.WSPort != 0 && cfg.WSPort == cfg.AdminPort {
 		r.fail("WS_PORT and ADMIN_PORT must differ (both %d)", cfg.WSPort)
@@ -92,6 +107,33 @@ func (r *reader) port(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+func (r *reader) number(key string, fallback, minimum, maximum int) int {
+	v := strings.TrimSpace(r.getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minimum || n > maximum {
+		r.fail("%s=%q must be a whole number between %d and %d", key, v, minimum, maximum)
+		return fallback
+	}
+	return n
+}
+
+// url accepts only absolute http(s) URLs.
+func (r *reader) url(key, fallback string) string {
+	v := strings.TrimSpace(r.getenv(key))
+	if v == "" {
+		return fallback
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		r.fail("%s=%q must be an http:// or https:// URL", key, v)
+		return fallback
+	}
+	return v
 }
 
 func (r *reader) level(key string, fallback slog.Level) slog.Level {
