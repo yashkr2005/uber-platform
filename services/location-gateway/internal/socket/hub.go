@@ -1,0 +1,263 @@
+// Package socket serves the apps' WebSockets at /ws/connect.
+//
+// One socket = two goroutines: a reader (frames from the app) and a writer,
+// the only code that ever writes to the connection (acks, pings, pongs,
+// close frames, and later ride offers). Everything that wants to send puts
+// the message on the socket's bounded queue, so writes never interleave and
+// a slow phone can never block the code that sends to it.
+//
+// Rules on every socket:
+//   - the access token comes from the Authorization header only (a token
+//     in the URL is refused: URLs end up in logs);
+//   - text (JSON) messages of at most 4 KB, also when split into fragments,
+//     at most 8 fragments; anything else closes the socket with the
+//     standard code (1002 protocol error, 1003 binary, 1007 bad UTF-8,
+//     1009 too big);
+//   - at most 5 frames at once, then 1 per second; a client that keeps
+//     going over is disconnected (1008);
+//   - the gateway pings every 15 s; 45 s without any frame from the app
+//     means it is gone;
+//   - the socket closes when the access token expires (4001): the app
+//     reconnects with a fresh token, so a revoked user stays out.
+package socket
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gobwas/ws"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+)
+
+const (
+	// MaxMessageBytes is the largest message the gateway reads (a location
+	// ping is ~120 bytes).
+	MaxMessageBytes = 4096
+	maxFragments    = 8
+	sendQueueSize   = 16
+	maxStrikes      = 10 // frames over the rate limit in a row before disconnecting
+	maxLingerBytes  = 64 << 10
+
+	// CodeTokenExpired closes a socket whose access token ran out.
+	CodeTokenExpired ws.StatusCode = 4001
+)
+
+// Verifier checks access tokens (auth.Verifier in production).
+type Verifier interface {
+	Verify(ctx context.Context, token string) (auth.Claims, error)
+}
+
+// Options configures a Hub. Zero durations and rates take the defaults.
+type Options struct {
+	Verifier       Verifier
+	Log            *slog.Logger
+	Sink           LocationSink
+	MaxConnections int
+
+	PingInterval time.Duration // 15 s: keeps Envoy's 65 s idle timeout and mobile NATs open
+	PongWait     time.Duration // 45 s without any frame: the app is gone
+	WriteTimeout time.Duration // 10 s for one frame to leave
+	CloseGrace   time.Duration // 2 s for the app to answer our close frame
+	RateBurst    int           // 5 frames at once ...
+	RatePerSec   float64       // ... then 1 per second
+}
+
+// Hub accepts sockets and keeps track of them.
+type Hub struct {
+	opt    Options
+	log    *slog.Logger
+	ctx    context.Context // for work done on behalf of sockets; ends after shutdown
+	cancel context.CancelFunc
+
+	active atomic.Int64 // sockets open or being opened (the cap counts both)
+	nextID atomic.Uint64
+
+	mu      sync.Mutex
+	conns   map[*conn]struct{}
+	closing bool
+}
+
+// NewHub returns a Hub ready to serve.
+func NewHub(o Options) *Hub {
+	def := func(d *time.Duration, v time.Duration) {
+		if *d <= 0 {
+			*d = v
+		}
+	}
+	def(&o.PingInterval, 15*time.Second)
+	def(&o.PongWait, 45*time.Second)
+	def(&o.WriteTimeout, 10*time.Second)
+	def(&o.CloseGrace, 2*time.Second)
+	if o.RateBurst <= 0 {
+		o.RateBurst = 5
+	}
+	if o.RatePerSec <= 0 {
+		o.RatePerSec = 1
+	}
+	if o.Sink == nil {
+		o.Sink = DiscardSink{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[*conn]struct{})}
+}
+
+// Count returns the sockets open or being opened on this pod.
+func (h *Hub) Count() int64 { return h.active.Load() }
+
+// ServeHTTP checks the handshake, then turns the request into a socket.
+// Every refusal happens before the upgrade, as problem+json, so the app
+// gets a reason it can act on.
+func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	log := logging.With(r.Context(), h.log)
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		httpx.WriteProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Open the socket with GET.")
+		return
+	}
+	if q := r.URL.Query(); q.Has("token") || q.Has("access_token") {
+		httpx.WriteProblem(w, r, http.StatusBadRequest, "TOKEN_IN_URL",
+			"Send the access token in the Authorization header, never in the URL.")
+		return
+	}
+	if h.isClosing() {
+		w.Header().Set("Retry-After", "1")
+		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "SHUTTING_DOWN", "This server is restarting; reconnect.")
+		return
+	}
+	token, ok := bearer(r.Header.Get("Authorization"))
+	if !ok {
+		unauthenticated(w, r)
+		return
+	}
+	claims, err := h.opt.Verifier.Verify(r.Context(), token)
+	if err != nil {
+		log.Info("ws_token_rejected", "error", err)
+		unauthenticated(w, r)
+		return
+	}
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		w.Header().Set("Upgrade", "websocket")
+		httpx.WriteProblem(w, r, http.StatusUpgradeRequired, "WEBSOCKET_REQUIRED", "This endpoint only speaks WebSocket.")
+		return
+	}
+	if h.active.Add(1) > int64(h.opt.MaxConnections) {
+		h.active.Add(-1)
+		log.Warn("ws_rejected_full", "max_connections", h.opt.MaxConnections)
+		w.Header().Set("Retry-After", "1")
+		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "GATEWAY_FULL",
+			"This server is full; retry and you will reach another one.")
+		return
+	}
+
+	upgrader := ws.HTTPUpgrader{
+		Timeout: h.opt.WriteTimeout,
+		Header:  http.Header{httpx.RequestIDHeader: {logging.RequestID(r.Context())}},
+	}
+	raw, rw, _, err := upgrader.Upgrade(r, w) // also clears the HTTP server's read/write deadlines
+	if err != nil {
+		h.active.Add(-1)
+		if raw != nil {
+			_ = raw.Close() // gobwas wrote the error answer; the connection is ours to close
+		}
+		log.Info("ws_handshake_failed", "error", err)
+		return
+	}
+
+	// net/http may already have read bytes the app sent right behind the
+	// handshake (its first frame) into rw's buffer: keep them, then read the
+	// connection itself. rw (8 KB of buffers) is dropped.
+	src := io.Reader(raw)
+	if n := rw.Reader.Buffered(); n > 0 {
+		early := make([]byte, n)
+		_, _ = io.ReadFull(rw.Reader, early)
+		src = io.MultiReader(bytes.NewReader(early), raw)
+	}
+
+	c := newConn(h, raw, bufio.NewReaderSize(src, 512), claims,
+		log.With("conn_id", h.nextID.Add(1), "user_id", claims.UserID, "role", claims.Role))
+	h.mu.Lock()
+	h.conns[c] = struct{}{}
+	closing := h.closing
+	h.mu.Unlock()
+	go c.writeLoop()
+	go c.readLoop()
+	if closing { // shutdown started while this handshake ran
+		c.close(ws.StatusGoingAway, "server restarting; reconnect")
+	}
+}
+
+func (h *Hub) isClosing() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.closing
+}
+
+func (h *Hub) remove(c *conn) {
+	h.mu.Lock()
+	delete(h.conns, c)
+	h.mu.Unlock()
+	h.active.Add(-1)
+}
+
+// Shutdown refuses new sockets, sends every open one a close frame (1001
+// going away: the app reconnects, to another pod), and waits for them to
+// end. Sockets still open when ctx ends are cut off.
+func (h *Hub) Shutdown(ctx context.Context) error {
+	h.mu.Lock()
+	h.closing = true
+	open := make([]*conn, 0, len(h.conns))
+	for c := range h.conns {
+		open = append(open, c)
+	}
+	h.mu.Unlock()
+	defer h.cancel()
+
+	h.log.Info("ws_shutdown_started", "open_sockets", len(open))
+	for _, c := range open {
+		c.close(ws.StatusGoingAway, "server restarting; reconnect")
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for h.active.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			h.mu.Lock()
+			left := len(h.conns)
+			for c := range h.conns {
+				_ = c.raw.Close()
+			}
+			h.mu.Unlock()
+			h.log.Warn("ws_shutdown_cut_off", "open_sockets", left)
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+	h.log.Info("ws_shutdown_complete")
+	return nil
+}
+
+func bearer(header string) (string, bool) {
+	const prefix = "Bearer "
+	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return "", false
+	}
+	token := strings.TrimSpace(header[len(prefix):])
+	return token, token != ""
+}
+
+func unauthenticated(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	httpx.WriteProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED",
+		"A valid access token is required in the Authorization header.")
+}
