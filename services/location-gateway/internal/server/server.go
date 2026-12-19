@@ -1,0 +1,172 @@
+// Package server runs the gateway's two HTTP servers and stops them cleanly.
+//
+//   - public (WS_PORT, 8090): the apps' WebSockets, reached through Envoy only.
+//   - admin (ADMIN_PORT, 8091): /healthz and /readyz for Kubernetes. Envoy
+//     never routes to it, so nobody outside the cluster sees pod state.
+//
+// On SIGTERM (a deploy, a scale-down) the pod does not just die: Kubernetes
+// keeps sending new connections for a few seconds after it decides to stop a
+// pod, because the endpoint list takes time to update everywhere. So:
+//
+//  1. /readyz turns 503: load balancers stop picking this pod.
+//  2. Wait DRAIN_DELAY (5 s) while still serving, until they have noticed.
+//  3. Stop accepting, let in-flight requests finish within SHUTDOWN_TIMEOUT.
+//  4. Exit. Anything still running after the timeout is cut off.
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
+)
+
+// ErrShutdownTimeout: in-flight work outlived SHUTDOWN_TIMEOUT and was cut off.
+var ErrShutdownTimeout = errors.New("shutdown timed out; open connections were closed")
+
+// Server holds both HTTP servers. Create it with New, bind with Listen, then Run.
+type Server struct {
+	cfg      config.Config
+	log      *slog.Logger
+	public   *http.Server
+	admin    *http.Server
+	publicLn net.Listener
+	adminLn  net.Listener
+	ready    atomic.Bool
+}
+
+// New builds both servers. routes adds the app's endpoints to the public
+// side (Day 11: /ws/connect); every other path answers 404 problem+json.
+func New(cfg config.Config, log *slog.Logger, routes func(mux *http.ServeMux)) *Server {
+	s := &Server{cfg: cfg, log: log}
+	errorLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn) // net/http's own errors, as JSON
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", httpx.NotFound)
+	if routes != nil {
+		routes(mux)
+	}
+	s.public = &http.Server{
+		Handler: httpx.Middleware(log, mux),
+		// Slow-client limits: a client that sends its headers or body a
+		// byte at a time is cut off instead of holding a goroutine forever.
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		// Longer than Envoy's 60 s idle timeout for its connections to this
+		// pod, so Envoy always closes an idle connection first. If the
+		// gateway closed first, Envoy could send a request down a connection
+		// at the moment it closes, and the app would get a random 503.
+		IdleTimeout: 75 * time.Second,
+		// An access token is ~1 KB; 32 KB of headers is plenty.
+		MaxHeaderBytes: 32 << 10,
+		ErrorLog:       errorLog,
+	}
+
+	admin := http.NewServeMux()
+	admin.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		// Liveness: the process answers. Never depends on Redis or Kafka,
+		// or one outage would make Kubernetes restart every pod at once.
+		probe(w, http.StatusOK, "UP")
+	})
+	admin.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if s.ready.Load() {
+			probe(w, http.StatusOK, "READY")
+		} else {
+			probe(w, http.StatusServiceUnavailable, "NOT_READY")
+		}
+	})
+	s.admin = &http.Server{
+		Handler:           admin,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		ErrorLog:          errorLog,
+	}
+	return s
+}
+
+func probe(w http.ResponseWriter, status int, state string) {
+	body, _ := json.Marshal(map[string]string{"status": state})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// Listen binds both ports (0 = any free port, for tests). It is separate
+// from Run so a port already in use fails the start right away.
+func (s *Server) Listen() error {
+	var err error
+	if s.publicLn, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.WSPort)); err != nil {
+		return fmt.Errorf("public port %d: %w", s.cfg.WSPort, err)
+	}
+	if s.adminLn, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.AdminPort)); err != nil {
+		_ = s.publicLn.Close()
+		return fmt.Errorf("admin port %d: %w", s.cfg.AdminPort, err)
+	}
+	return nil
+}
+
+// PublicAddr and AdminAddr are the bound addresses (after Listen).
+func (s *Server) PublicAddr() string { return s.publicLn.Addr().String() }
+func (s *Server) AdminAddr() string  { return s.adminLn.Addr().String() }
+
+// Run serves until ctx is cancelled (SIGTERM), then drains and stops. It
+// returns early with an error if a server fails on its own.
+func (s *Server) Run(ctx context.Context) error {
+	errc := make(chan error, 2)
+	go func() { errc <- serve(s.public, s.publicLn) }()
+	go func() { errc <- serve(s.admin, s.adminLn) }()
+	s.ready.Store(true)
+	s.log.Info("gateway_started", "ws_addr", s.PublicAddr(), "admin_addr", s.AdminAddr())
+
+	select {
+	case err := <-errc:
+		// A listener died (very rare). Stop and let Kubernetes restart the pod.
+		s.ready.Store(false)
+		_ = s.public.Close()
+		_ = s.admin.Close()
+		return fmt.Errorf("server stopped unexpectedly: %w", err)
+	case <-ctx.Done():
+	}
+
+	started := time.Now()
+	s.ready.Store(false)
+	s.log.Info("shutdown_started", "drain_delay_ms", s.cfg.DrainDelay.Milliseconds())
+	time.Sleep(s.cfg.DrainDelay) // still serving: see the package comment
+
+	stopCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ShutdownTimeout)
+	defer cancel()
+	err := s.public.Shutdown(stopCtx)
+	if err != nil {
+		_ = s.public.Close()
+		err = ErrShutdownTimeout
+		s.log.Warn("shutdown_timed_out", "shutdown_timeout_ms", s.cfg.ShutdownTimeout.Milliseconds())
+	}
+	// The admin port goes last: the liveness probe must keep passing while
+	// the pod drains, or Kubernetes would kill it mid-drain.
+	if s.admin.Shutdown(stopCtx) != nil {
+		_ = s.admin.Close()
+	}
+	s.log.Info("shutdown_complete", "duration_ms", time.Since(started).Milliseconds())
+	return err
+}
+
+func serve(srv *http.Server, ln net.Listener) error {
+	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
