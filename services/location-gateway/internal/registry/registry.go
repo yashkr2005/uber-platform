@@ -37,11 +37,12 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
 const (
@@ -121,41 +122,18 @@ func NewClient(addr string) *redis.Client {
 // the gateway's JSON log instead of plain text on stderr, at most one per
 // RenewEvery: during an outage it would otherwise write one per dial.
 func UseLogger(log *slog.Logger) {
-	redis.SetLogger(&redisLog{log: log, limit: newThrottle(RenewEvery)})
+	redis.SetLogger(&redisLog{log: log, limit: logging.NewThrottle(RenewEvery)})
 }
 
 type redisLog struct {
 	log   *slog.Logger
-	limit *throttle
+	limit *logging.Throttle
 }
 
 func (l *redisLog) Printf(_ context.Context, format string, v ...any) {
-	if ok, held := l.limit.allow(); ok {
+	if ok, held := l.limit.Allow(); ok {
 		l.log.Warn("redis_client_message", "detail", fmt.Sprintf(format, v...), "similar_messages_not_logged", held)
 	}
-}
-
-// throttle lets one event through per period and counts the others. It
-// measures on the monotonic clock: a wall-clock step (an NTP correction)
-// neither floods nor silences the log.
-type throttle struct {
-	every      time.Duration
-	start      time.Time
-	last       atomic.Int64 // when the last event went through, in ns after start; 0: none yet
-	suppressed atomic.Int64
-}
-
-func newThrottle(every time.Duration) *throttle { return &throttle{every: every, start: time.Now()} }
-
-// allow reports whether to log now and how many events were held back since.
-func (t *throttle) allow() (bool, int64) {
-	now := int64(time.Since(t.start)) + 1 // never 0
-	last := t.last.Load()
-	if last != 0 && time.Duration(now-last) < t.every || !t.last.CompareAndSwap(last, now) {
-		t.suppressed.Add(1)
-		return false, 0
-	}
-	return true, t.suppressed.Swap(0)
 }
 
 // Options configures a Registry.
@@ -177,13 +155,14 @@ type Registry struct {
 	log   *slog.Logger
 	ttl   time.Duration
 	every time.Duration
+	batch int // batchSize; smaller in tests
 
 	mu        sync.Mutex
 	local     map[string]entry // user ID -> this pod's socket for that user
 	lastStamp int64            // claim times only grow on this pod, even within one millisecond
 
 	onError func(operation string)
-	warns   *throttle // Redis failures: one log line per renewal period
+	warns   *logging.Throttle // Redis failures: one log line per renewal period
 
 	// Test seams: the clock for claim times, and a hook run right after a
 	// renewal took its snapshot (to place a race exactly there).
@@ -208,8 +187,8 @@ func New(rdb *redis.Client, o Options) *Registry {
 	if o.OnError == nil {
 		o.OnError = func(string) {}
 	}
-	return &Registry{rdb: rdb, onError: o.OnError, pod: o.Pod, log: o.Log, ttl: o.TTL, every: o.RenewEvery,
-		local: make(map[string]entry), warns: newThrottle(o.RenewEvery), now: time.Now}
+	return &Registry{rdb: rdb, onError: o.OnError, pod: o.Pod, log: o.Log, ttl: o.TTL, every: o.RenewEvery, batch: batchSize,
+		local: make(map[string]entry), warns: logging.NewThrottle(o.RenewEvery), now: time.Now}
 }
 
 func (r *Registry) value(e entry) string { return fmt.Sprintf("%s %s %d", r.pod, e.connID, e.stamp) }
@@ -330,8 +309,8 @@ func (r *Registry) RenewAll(ctx context.Context) {
 	counts := map[int]int{}
 	var failed int
 	var replaced, wrote []claim
-	for start := 0; start < len(all); start += batchSize {
-		batch := all[start:min(start+batchSize, len(all))]
+	for start := 0; start < len(all); start += r.batch {
+		batch := all[start:min(start+r.batch, len(all))]
 		batchCtx, cancel := context.WithTimeout(ctx, 4*callTimeout)
 		cmds, _ := r.rdb.Pipelined(batchCtx, func(p redis.Pipeliner) error {
 			for _, c := range batch {
@@ -403,7 +382,7 @@ func (r *Registry) undoStale(ctx context.Context, wrote []claim) {
 // outage every socket would otherwise log its own line.
 func (r *Registry) warn(operation string, err error) {
 	r.onError(operation)
-	if ok, held := r.warns.allow(); ok {
+	if ok, held := r.warns.Allow(); ok {
 		r.log.Warn("ws_registry_"+operation+"_failed", "error", err, "similar_failures_not_logged", held, "next_retry_ms", r.every.Milliseconds())
 	}
 }

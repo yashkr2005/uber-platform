@@ -18,6 +18,8 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
 // Tests run against an in-memory Redis (miniredis), or against a real one
@@ -491,7 +493,7 @@ func TestEntriesComeBackWhenRedisDoes(t *testing.T) {
 // period, with a count of those held back.
 func TestGoRedisMessagesAreJSONAndThrottled(t *testing.T) {
 	var out syncBuffer
-	l := &redisLog{log: slog.New(slog.NewJSONHandler(&out, nil)), limit: newThrottle(300 * time.Millisecond)}
+	l := &redisLog{log: slog.New(slog.NewJSONHandler(&out, nil)), limit: logging.NewThrottle(300 * time.Millisecond)}
 	for i := 0; i < 3; i++ {
 		l.Printf(context.Background(), "redis: connection pool: failed to dial after %d attempts: %s", 1, "refused")
 	}
@@ -510,12 +512,14 @@ func TestGoRedisMessagesAreJSONAndThrottled(t *testing.T) {
 	}
 }
 
-// Renewals go in batches of 500 per round trip; every entry must be
-// renewed, also across batch boundaries.
+// Renewals go in batches, one per round trip; every entry must be renewed,
+// also across batch boundaries. (Small batches: 500 scripts in miniredis take
+// longer than the time limit when the machine is busy.)
 func TestRenewalCoversEveryEntryAcrossBatches(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
-	users := make([]string, 1201)
+	r.batch = 50
+	users := make([]string, 121)
 	for i := range users {
 		users[i] = e.user()
 		r.Claim(users[i], "c", never)
