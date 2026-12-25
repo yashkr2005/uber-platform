@@ -83,7 +83,7 @@ INSERT INTO trips (trip_id, created_at, rider_id, city_id, vehicle_tier,
                    currency, estimated_fare, quote_token_hash)
 VALUES (current_setting('test.trip')::uuid, uuid_v7_to_timestamptz(current_setting('test.trip')::uuid),
         '01940000-0000-7000-8000-000000000201', 'BLR', 'MINI',
-        12.9716, 77.5946, 12.9352, 77.6245, '88618925a1fffff',
+        12.9716, 77.5946, 12.9352, 77.6245, '8860145b49fffff',
         'INR', 24500, repeat('c', 64));
 
 SELECT pg_temp.expect_true('trips: row is routed into this month''s partition automatically',
@@ -113,7 +113,7 @@ INSERT INTO trips (trip_id, created_at, rider_id, city_id, vehicle_tier,
                    currency, estimated_fare, quote_token_hash)
 VALUES (current_setting('test.trip2')::uuid, uuid_v7_to_timestamptz(current_setting('test.trip2')::uuid),
         '01940000-0000-7000-8000-000000000201', 'BLR', 'MINI',
-        12.9716, 77.5946, 12.9352, 77.6245, '88618925a1fffff',
+        12.9716, 77.5946, 12.9352, 77.6245, '8860145b49fffff',
         'INR', 18000, repeat('d', 64));
 
 SELECT pg_temp.expect_error('trips: DRIVER_ASSIGNED with no driver',
@@ -154,7 +154,7 @@ SELECT pg_temp.expect_error('trips: a month with no partition fails loudly (no s
     $q$INSERT INTO trips (rider_id, city_id, vehicle_tier, pickup_lat, pickup_lng, drop_lat, drop_lng,
                           pickup_h3_index, currency, estimated_fare, quote_token_hash, created_at)
        VALUES ('01940000-0000-7000-8000-000000000201', 'BLR', 'MINI', 12.9, 77.5, 12.9, 77.6,
-               '88618925a1fffff', 'INR', 100, repeat('e', 64), '2035-01-01 00:00:00+00')$q$,
+               '8860145b49fffff', 'INR', 100, repeat('e', 64), '2035-01-01 00:00:00+00')$q$,
     'no partition of relation');
 
 \warn ''
