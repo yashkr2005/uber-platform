@@ -95,7 +95,8 @@ uber:
     phone-pepper: ${AUTH_PHONE_PEPPER}
     pii-key: ${AUTH_PII_KEY_V1}
     password-hashing:
-      max-concurrent: 0         # Argon2id hashes at once; 0 = one per CPU
+      max-concurrent: 0         # Argon2id hashes at once; 0 = half the CPUs, so a login rush
+                                # leaves the other half to users already logged in
       max-wait: 1s              # then 503 AUTH_BUSY, well inside Envoy's 2.5 s
     captcha:
       secret-key: ${TURNSTILE_SECRET}

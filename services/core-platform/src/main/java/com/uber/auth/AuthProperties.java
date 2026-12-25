@@ -45,7 +45,7 @@ public record AuthProperties(
         /* Allows test integrations (Cloudflare test secrets, dev SMS outbox). Local runs and tests only. */
         boolean devIntegrationsAllowed) {
 
-    /** At most {@code maxConcurrent} Argon2id hashes at once (0 = one per CPU). */
+    /** At most {@code maxConcurrent} Argon2id hashes at once (0 = half the CPUs). */
     public record PasswordHashing(@PositiveOrZero int maxConcurrent, @NotNull Duration maxWait) {
     }
 
