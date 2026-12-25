@@ -260,7 +260,7 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
 
 ## Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)
 
-`make up` starts it with the rest. Everything is free, runs on this machine and stays under fixed memory limits (about 0.5 GB in use).
+`make up` starts it with the rest. Everything is free, runs on this machine and stays under fixed memory limits (about 0.6 GB in use, over half of it Grafana).
 
 ```
  core-platform :8081   location-gateway :8091   Envoy :9901
