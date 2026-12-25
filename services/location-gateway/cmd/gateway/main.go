@@ -18,6 +18,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/server"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
@@ -47,6 +48,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	log := logging.New(out, cfg.ServiceName, cfg.PodName, cfg.LogLevel)
 	slog.SetDefault(log) // libraries that log through slog get the same format and masking
 
+	stats := metrics.New()
+
 	// Redis is not needed to start or to be ready: sockets work without it,
 	// and the registry writes its entries back once Redis answers again.
 	registry.UseLogger(log)
@@ -59,7 +62,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	defer stopBackground()
 	verifier := auth.NewVerifier(auth.Config{JWKSURL: cfg.JWKSURL, Issuer: cfg.JWTIssuer, Audience: cfg.JWTAudience}, log)
 	go verifier.Run(background)
-	sockets := registry.New(rdb, registry.Options{Pod: cfg.AdvertiseAddr, Log: log, TTL: cfg.RegistryTTL})
+	sockets := registry.New(rdb, registry.Options{Pod: cfg.AdvertiseAddr, Log: log, TTL: cfg.RegistryTTL,
+		OnError: stats.RegistryError})
 	go sockets.Run(background)
 
 	hub := socket.NewHub(socket.Options{
@@ -67,12 +71,25 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		Log:            log,
 		Sink:           socket.DiscardSink{}, // Day 15: Redis H3 cells (one Lua script per move)
 		Registry:       sockets,
+		Metrics:        stats,
 		MaxConnections: cfg.MaxConnections,
 	})
+	stats.Gauge("gateway_ws_connections", "WebSockets open or being opened on this pod.",
+		func() float64 { return float64(hub.Count()) })
+	stats.Gauge("gateway_ws_connections_max", "WebSockets this pod accepts at most (WS_MAX_CONNECTIONS).",
+		func() float64 { return float64(cfg.MaxConnections) })
+	stats.Gauge("gateway_signing_keys_loaded", "1 when tokens can be checked, 0 while no signing key is loaded.",
+		func() float64 {
+			if verifier.Ready() {
+				return 1
+			}
+			return 0
+		})
 	srv := server.New(cfg, log, server.Options{
 		Routes:     func(mux *http.ServeMux) { mux.Handle("/ws/connect", hub) },
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer
-		OnShutdown: hub.Shutdown,   // close every socket with 1001 "going away"
+		Metrics:    stats.Handler(),
+		OnShutdown: hub.Shutdown, // close every socket with 1001 "going away"
 	})
 	if err := srv.Listen(); err != nil {
 		log.Error("listen_failed", "error", err)

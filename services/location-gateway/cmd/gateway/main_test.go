@@ -74,6 +74,26 @@ func statusOf(t *testing.T, addr, path string) int {
 	return resp.StatusCode
 }
 
+func bodyOf(t *testing.T, addr, path string) string {
+	t.Helper()
+	resp, err := http.Get("http://" + local(addr) + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
+func wantMetrics(t *testing.T, body string, lines ...string) {
+	t.Helper()
+	for _, line := range lines {
+		if !strings.Contains(body, "\n"+line+"\n") {
+			t.Errorf("/metrics has no line %q", line)
+		}
+	}
+}
+
 func TestABadConfigExitsWith2AndSaysWhyInJSON(t *testing.T) {
 	var out syncBuffer
 	code := run(context.Background(), func(key string) string {
@@ -114,6 +134,7 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	if got := statusOf(t, admin, "/readyz"); got != 503 {
 		t.Fatalf("readyz %d without signing keys, want 503", got)
 	}
+	wantMetrics(t, bodyOf(t, admin, "/metrics"), "gateway_signing_keys_loaded 0")
 	sigterm()
 	select {
 	case code := <-exit:
@@ -194,6 +215,26 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 			t.Fatalf("entry not renewed (TTL %v): the renewal loop is not running", redis.TTL(entryKey))
 		}
 	}
+
+	// Prometheus' view of the above, on the admin port only.
+	if got := statusOf(t, started.WS, "/metrics"); got != 404 {
+		t.Fatalf("/metrics on the public port: %d, want 404", got)
+	}
+	body := bodyOf(t, started.Admin, "/metrics")
+	wantMetrics(t, body, "gateway_ws_connections 1", "gateway_ws_connections_max 20000", "gateway_signing_keys_loaded 1",
+		`gateway_ws_handshakes_total{result="accepted"} 1`, `gateway_ws_messages_total{result="ack"} 1`)
+	if strings.Contains(body, "0193f4b2") {
+		t.Fatal("a user ID is in the metrics")
+	}
+	// Redis fails: the registry's errors are counted (the renewal runs every second).
+	redis.SetError("LOADING")
+	for deadline := time.Now().Add(4 * time.Second); strings.Contains(bodyOf(t, started.Admin, "/metrics"),
+		`gateway_registry_errors_total{operation="renew"} 0`); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a failing Redis is not counted")
+		}
+	}
+	redis.SetError("")
 
 	sigterm()
 	f, err := ws.ReadFrame(r)

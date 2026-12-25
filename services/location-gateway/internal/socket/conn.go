@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -188,6 +189,11 @@ func (c *conn) finish() {
 	if reg := c.hub.opt.Registry; reg != nil {
 		reg.Release(c.claims.UserID, c.id)
 	}
+	code := "none"
+	if c.closeCode != 0 {
+		code = strconv.Itoa(int(c.closeCode))
+	}
+	c.hub.opt.Metrics.Closed(code)
 	c.log.Info("ws_closed",
 		"ws_close_code", int(c.closeCode), "ws_close_reason", c.closeReason,
 		"duration_ms", time.Since(c.opened).Milliseconds(),
@@ -293,6 +299,7 @@ var errRateLimited = errors.New("over the rate limit for too long")
 // overLimit counts a refused frame; the first of a run gets an error reply.
 func (c *conn) overLimit() error {
 	c.strikes++
+	c.hub.opt.Metrics.RateLimited()
 	if c.strikes == 1 {
 		c.send(errorReply(0, "RATE_LIMITED", "Too many messages: at most 1 per second."))
 	}
@@ -355,32 +362,38 @@ func closeFor(err error) (ws.StatusCode, string) {
 	}
 }
 
+// answer counts a message under its result and queues the reply.
+func (c *conn) answer(result string, reply []byte) {
+	c.hub.opt.Metrics.Message(result)
+	c.send(reply)
+}
+
 // handle runs one message from the app.
 func (c *conn) handle(msg []byte) {
 	var m inbound
 	if err := json.Unmarshal(msg, &m); err != nil {
-		c.send(errorReply(0, "BAD_JSON", "Each message must be one JSON object."))
+		c.answer("BAD_JSON", errorReply(0, "BAD_JSON", "Each message must be one JSON object."))
 		return
 	}
 	switch m.Type {
 	case "location":
 		if c.claims.Role != "DRIVER" {
-			c.send(errorReply(m.Seq, "FORBIDDEN", "Only drivers send locations."))
+			c.answer("FORBIDDEN", errorReply(m.Seq, "FORBIDDEN", "Only drivers send locations."))
 			return
 		}
 		if reason := checkLocation(m); reason != "" {
-			c.send(errorReply(m.Seq, "INVALID_LOCATION", reason))
+			c.answer("INVALID_LOCATION", errorReply(m.Seq, "INVALID_LOCATION", reason))
 			return
 		}
 		loc := Location{DriverID: c.claims.UserID, Lat: *m.Lat, Lng: *m.Lng, Heading: m.Heading,
 			SpeedMps: m.SpeedMps, AccuracyM: m.AccuracyM, ReceivedAt: time.Now().UTC()}
 		if err := c.hub.opt.Sink.Publish(c.hub.ctx, loc); err != nil {
 			c.log.Warn("location_not_stored", "error", err)
-			c.send(errorReply(m.Seq, "UNAVAILABLE", "Location not saved; send the next one."))
+			c.answer("UNAVAILABLE", errorReply(m.Seq, "UNAVAILABLE", "Location not saved; send the next one."))
 			return
 		}
-		c.send(ack(m.Seq))
+		c.answer("ack", ack(m.Seq))
 	default:
-		c.send(errorReply(m.Seq, "UNKNOWN_TYPE", "Unknown message type."))
+		c.answer("UNKNOWN_TYPE", errorReply(m.Seq, "UNKNOWN_TYPE", "Unknown message type."))
 	}
 }

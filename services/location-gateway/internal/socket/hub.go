@@ -76,12 +76,29 @@ type Registry interface {
 	Release(userID, connID string)
 }
 
+// Metrics counts what happens on the sockets (metrics.Metrics in
+// production; nil counts nothing).
+type Metrics interface {
+	Handshake(result string) // "accepted" or the error code
+	Message(result string)   // "ack" or the error code
+	Closed(code string)      // the close code; "none" when the connection was lost
+	RateLimited()
+}
+
+type noMetrics struct{}
+
+func (noMetrics) Handshake(string) {}
+func (noMetrics) Message(string)   {}
+func (noMetrics) Closed(string)    {}
+func (noMetrics) RateLimited()     {}
+
 // Options configures a Hub. Zero durations and rates take the defaults.
 type Options struct {
 	Verifier       Verifier
 	Log            *slog.Logger
 	Sink           LocationSink
 	Registry       Registry
+	Metrics        Metrics
 	MaxConnections int
 
 	PingInterval time.Duration // 15 s: keeps Envoy's 65 s idle timeout and mobile NATs open
@@ -126,6 +143,9 @@ func NewHub(o Options) *Hub {
 	if o.Sink == nil {
 		o.Sink = DiscardSink{}
 	}
+	if o.Metrics == nil {
+		o.Metrics = noMetrics{}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[*conn]struct{})}
 }
@@ -140,40 +160,40 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log := logging.With(r.Context(), h.log)
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
-		httpx.WriteProblem(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Open the socket with GET.")
+		h.refuse(w, r, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Open the socket with GET.")
 		return
 	}
 	if q := r.URL.Query(); q.Has("token") || q.Has("access_token") {
-		httpx.WriteProblem(w, r, http.StatusBadRequest, "TOKEN_IN_URL",
+		h.refuse(w, r, http.StatusBadRequest, "TOKEN_IN_URL",
 			"Send the access token in the Authorization header, never in the URL.")
 		return
 	}
 	if h.isClosing() {
 		w.Header().Set("Retry-After", "1")
-		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "SHUTTING_DOWN", "This server is restarting; reconnect.")
+		h.refuse(w, r, http.StatusServiceUnavailable, "SHUTTING_DOWN", "This server is restarting; reconnect.")
 		return
 	}
 	token, ok := bearer(r.Header.Get("Authorization"))
 	if !ok {
-		unauthenticated(w, r)
+		h.unauthenticated(w, r)
 		return
 	}
 	claims, err := h.opt.Verifier.Verify(r.Context(), token)
 	if err != nil {
 		log.Info("ws_token_rejected", "error", err)
-		unauthenticated(w, r)
+		h.unauthenticated(w, r)
 		return
 	}
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		w.Header().Set("Upgrade", "websocket")
-		httpx.WriteProblem(w, r, http.StatusUpgradeRequired, "WEBSOCKET_REQUIRED", "This endpoint only speaks WebSocket.")
+		h.refuse(w, r, http.StatusUpgradeRequired, "WEBSOCKET_REQUIRED", "This endpoint only speaks WebSocket.")
 		return
 	}
 	if h.active.Add(1) > int64(h.opt.MaxConnections) {
 		h.active.Add(-1)
 		log.Warn("ws_rejected_full", "max_connections", h.opt.MaxConnections)
 		w.Header().Set("Retry-After", "1")
-		httpx.WriteProblem(w, r, http.StatusServiceUnavailable, "GATEWAY_FULL",
+		h.refuse(w, r, http.StatusServiceUnavailable, "GATEWAY_FULL",
 			"This server is full; retry and you will reach another one.")
 		return
 	}
@@ -188,9 +208,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if raw != nil {
 			_ = raw.Close() // gobwas wrote the error answer; the connection is ours to close
 		}
+		h.opt.Metrics.Handshake("HANDSHAKE_FAILED")
 		log.Info("ws_handshake_failed", "error", err)
 		return
 	}
+	h.opt.Metrics.Handshake("accepted")
 
 	// net/http may already have read bytes the app sent right behind the
 	// handshake (its first frame) into rw's buffer: keep them, then read the
@@ -290,8 +312,14 @@ func bearer(header string) (string, bool) {
 	return token, token != ""
 }
 
-func unauthenticated(w http.ResponseWriter, r *http.Request) {
+// refuse answers a handshake with problem+json and counts it under its code.
+func (h *Hub) refuse(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
+	h.opt.Metrics.Handshake(code)
+	httpx.WriteProblem(w, r, status, code, detail)
+}
+
+func (h *Hub) unauthenticated(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-	httpx.WriteProblem(w, r, http.StatusUnauthorized, "UNAUTHENTICATED",
+	h.refuse(w, r, http.StatusUnauthorized, "UNAUTHENTICATED",
 		"A valid access token is required in the Authorization header.")
 }

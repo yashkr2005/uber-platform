@@ -163,6 +163,9 @@ type Options struct {
 	// Pod is the address other services use to reach this pod (host:port).
 	Pod string
 	Log *slog.Logger
+	// OnError counts a failed Redis operation: "write", "renew" or "delete"
+	// (nil: not counted). Unlike the log, it is called for every failure.
+	OnError func(operation string)
 	// TTL: zero takes the default above. RenewEvery: zero is a third of TTL.
 	TTL, RenewEvery time.Duration
 }
@@ -179,7 +182,8 @@ type Registry struct {
 	local     map[string]entry // user ID -> this pod's socket for that user
 	lastStamp int64            // claim times only grow on this pod, even within one millisecond
 
-	warns *throttle // Redis failures: one log line per renewal period
+	onError func(operation string)
+	warns   *throttle // Redis failures: one log line per renewal period
 
 	// Test seams: the clock for claim times, and a hook run right after a
 	// renewal took its snapshot (to place a race exactly there).
@@ -201,7 +205,10 @@ func New(rdb *redis.Client, o Options) *Registry {
 	if o.RenewEvery <= 0 {
 		o.RenewEvery = o.TTL / 3
 	}
-	return &Registry{rdb: rdb, pod: o.Pod, log: o.Log, ttl: o.TTL, every: o.RenewEvery,
+	if o.OnError == nil {
+		o.OnError = func(string) {}
+	}
+	return &Registry{rdb: rdb, onError: o.OnError, pod: o.Pod, log: o.Log, ttl: o.TTL, every: o.RenewEvery,
 		local: make(map[string]entry), warns: newThrottle(o.RenewEvery), now: time.Now}
 }
 
@@ -229,7 +236,7 @@ func (r *Registry) Claim(userID, connID string, replaced func()) {
 	n, err := claimScript.Run(ctx, r.rdb, []string{Key(userID)}, r.claimArgs(mine)...).Int()
 	switch {
 	case err != nil:
-		r.warn("ws_registry_write_failed", err) // written at the next renewal
+		r.warn("write", err) // written at the next renewal
 	case n == newerHoldsIt: // the user connected again elsewhere while this handshake ran
 		r.drop(userID, mine)
 	}
@@ -265,7 +272,7 @@ func (r *Registry) Release(userID, connID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 	if err := releaseScript.Run(ctx, r.rdb, []string{Key(userID)}, r.value(e)).Err(); err != nil {
-		r.warn("ws_registry_delete_failed", err)
+		r.warn("delete", err)
 	}
 }
 
@@ -316,7 +323,7 @@ func (r *Registry) RenewAll(ctx context.Context) {
 	err := claimScript.Load(loadCtx, r.rdb).Err() // EVALSHA below needs it; cheap when already loaded
 	cancel()
 	if err != nil {
-		r.warn("ws_registry_renew_failed", err)
+		r.warn("renew", err)
 		return
 	}
 
@@ -358,7 +365,7 @@ func (r *Registry) RenewAll(ctx context.Context) {
 	}
 	r.undoStale(ctx, wrote)
 	if failed > 0 {
-		r.warn("ws_registry_renew_failed", fmt.Errorf("%d of %d entries not renewed", failed, len(all)))
+		r.warn("renew", fmt.Errorf("%d of %d entries not renewed", failed, len(all)))
 	}
 	r.log.Debug("ws_registry_renewed", "extended", counts[extended], "written", counts[written],
 		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "failed", failed)
@@ -388,14 +395,15 @@ func (r *Registry) undoStale(ctx context.Context, wrote []claim) {
 		return nil
 	})
 	if err != nil {
-		r.warn("ws_registry_delete_failed", err)
+		r.warn("delete", err)
 	}
 }
 
-// warn logs a Redis failure at most once per renewal period: during an
+// warn counts a Redis failure and logs it at most once per renewal period: during an
 // outage every socket would otherwise log its own line.
-func (r *Registry) warn(event string, err error) {
+func (r *Registry) warn(operation string, err error) {
+	r.onError(operation)
 	if ok, held := r.warns.allow(); ok {
-		r.log.Warn(event, "error", err, "similar_failures_not_logged", held, "next_retry_ms", r.every.Milliseconds())
+		r.log.Warn("ws_registry_"+operation+"_failed", "error", err, "similar_failures_not_logged", held, "next_retry_ms", r.every.Milliseconds())
 	}
 }

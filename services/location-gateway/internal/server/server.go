@@ -1,8 +1,9 @@
 // Package server runs the gateway's two HTTP servers and stops them cleanly.
 //
 //   - public (WS_PORT, 8090): the apps' WebSockets, reached through Envoy only.
-//   - admin (ADMIN_PORT, 8091): /healthz and /readyz for Kubernetes. Envoy
-//     never routes to it, so nobody outside the cluster sees pod state.
+//   - admin (ADMIN_PORT, 8091): /healthz and /readyz for Kubernetes,
+//     /metrics for Prometheus. Envoy never routes to it, so nobody outside
+//     the cluster sees pod state.
 //
 // On SIGTERM (a deploy, a scale-down) the pod does not just die: Kubernetes
 // keeps sending new connections for a few seconds after it decides to stop a
@@ -46,6 +47,8 @@ type Options struct {
 	// OnShutdown runs alongside the HTTP shutdown, with its deadline
 	// (Day 11: close every socket with 1001 "going away").
 	OnShutdown func(ctx context.Context) error
+	// Metrics serves /metrics on the admin port, for Prometheus.
+	Metrics http.Handler
 }
 
 // Server holds both HTTP servers. Create it with New, bind with Listen, then Run.
@@ -101,6 +104,9 @@ func New(cfg config.Config, log *slog.Logger, opts Options) *Server {
 			probe(w, http.StatusServiceUnavailable, "NOT_READY")
 		}
 	})
+	if opts.Metrics != nil {
+		admin.Handle("GET /metrics", opts.Metrics)
+	}
 	s.admin = &http.Server{
 		Handler:           admin,
 		ReadHeaderTimeout: 2 * time.Second,
