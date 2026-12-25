@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Writes the Grafana dashboards in infra/grafana/dashboards.
+
+A Grafana dashboard is several hundred lines of JSON, mostly repeated layout.
+This file holds only what matters: which question each panel answers and its
+Prometheus query.
+
+  scripts/monitoring/dashboards.py           write the JSON files (make dashboards)
+  scripts/monitoring/dashboards.py --check   fail if they are not up to date
+
+Then open http://localhost:3000; Grafana picks up changed files in ~10 s.
+Python standard library only.
+"""
+import json
+import pathlib
+import sys
+
+OUT = pathlib.Path(__file__).resolve().parents[2] / "infra/grafana/dashboards"
+
+# Colors in a fixed order, chosen to stay distinguishable for color-blind
+# readers on Grafana's dark background. Red, amber and green only mean state.
+SERIES = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
+# These names have the same color on every panel they appear in.
+ENTITY = {"core_platform": 0, "location_gateway": 1, "rate_limit_service": 2, "redis:6379": 0, "redis-ratelimit:6379": 1}
+GOOD, WARN, BAD = "#0aac23", "#d28e05", "#d64545"
+
+RATE = "[$__rate_interval]"
+
+
+def _panel(kind, title, why, queries, unit, width, height):
+    return {
+        "type": kind, "title": title, "description": why,
+        "datasource": {"type": "prometheus", "uid": "prometheus"},
+        "_size": (width, height),
+        "targets": [{"refId": chr(65 + i), "expr": q, "legendFormat": legend or "__auto", "range": kind != "stat", "instant": kind == "stat"}
+                    for i, (legend, q) in enumerate(queries)],
+        "fieldConfig": {"defaults": {"unit": unit, "min": 0}, "overrides": []},
+    }
+
+
+def graph(title, why, *queries, unit="short", width=12, limit=None):
+    """Lines over time. limit draws a dashed line where the alert or the hard limit is."""
+    p = _panel("timeseries", title, why, queries, unit, width, 8)
+    d = p["fieldConfig"]["defaults"]
+    d["custom"] = {"lineWidth": 2, "fillOpacity": 0, "showPoints": "never", "spanNulls": False}
+    d["color"] = {"mode": "palette-classic"}
+    fixed = [legend for legend, _ in queries if legend and "{{" not in legend]
+    colors = [(i, legend) for i, legend in enumerate(fixed)] or [(i, name) for name, i in ENTITY.items()]
+    for i, legend in colors:   # named series keep their color whatever else is shown
+        p["fieldConfig"]["overrides"].append({"matcher": {"id": "byName", "options": legend}, "properties": [
+            {"id": "color", "value": {"mode": "fixed", "fixedColor": SERIES[i]}}]})
+    if limit is not None:
+        d["custom"]["thresholdsStyle"] = {"mode": "dashed"}
+        d["thresholds"] = {"mode": "absolute", "steps": [{"color": "transparent", "value": None}, {"color": BAD, "value": limit}]}
+    p["options"] = {"legend": {"displayMode": "list", "placement": "bottom", "showLegend": len(queries) > 1 or not fixed},
+                    "tooltip": {"mode": "multi", "sort": "desc"}}
+    return p
+
+
+def stat(title, why, query, unit="short", width=4, warn=None, bad=None):
+    """One number, colored by state when limits are given."""
+    p = _panel("stat", title, why, [("", query)], unit, width, 4)
+    d = p["fieldConfig"]["defaults"]
+    d["noValue"] = "no data"
+    steps = [{"color": GOOD if warn is not None or bad is not None else "text", "value": None}]
+    steps += [{"color": c, "value": v} for c, v in ((WARN, warn), (BAD, bad)) if v is not None]
+    d["thresholds"] = {"mode": "absolute", "steps": steps}
+    p["options"] = {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"}
+    return p
+
+
+def updown(title, why, query, legend, width=24):
+    """UP / DOWN per component, in words as well as color."""
+    p = _panel("stat", title, why, [(legend, query)], "none", width, 6)
+    d = p["fieldConfig"]["defaults"]
+    d["mappings"] = [{"type": "value", "options": {"0": {"text": "DOWN", "color": BAD}, "1": {"text": "UP", "color": GOOD}}}]
+    p["options"] = {"colorMode": "background", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "value_and_name"}
+    return p
+
+
+def dashboard(uid, title, *panels):
+    x = y = row = 0
+    placed = []
+    for i, p in enumerate(panels):
+        p = dict(p)
+        w, h = p.pop("_size")
+        if x + w > 24:
+            x, y, row = 0, y + row, 0
+        placed.append({**p, "id": i + 1, "gridPos": {"x": x, "y": y, "w": w, "h": h}})
+        x, row = x + w, max(row, h)
+    return {
+        "uid": uid, "title": title, "tags": ["uber-platform"], "schemaVersion": 41, "editable": False,
+        "timezone": "browser", "refresh": "10s", "time": {"from": "now-30m", "to": "now"}, "graphTooltip": 1,
+        "links": [{"type": "dashboards", "title": "Dashboards", "tags": ["uber-platform"], "asDropdown": True, "includeVars": False, "keepTime": True}],
+        "panels": placed,
+    }
+
+
+EDGE = 'envoy_http_conn_manager_prefix="ingress_http"'
+CORE_TIME = 'sum by (le) (rate(http_server_requests_seconds_bucket{job="core-platform"}' + RATE + '))'
+
+DASHBOARDS = {
+    "overview": dashboard("overview", "1. Overview: is everything all right?",
+        stat("Alerts firing", "Details: http://localhost:9093", 'count(ALERTS{alertstate="firing"}) or vector(0)', bad=1),
+        stat("Traffic", "Requests per second: all traffic through Envoy", f'sum(rate(envoy_http_downstream_rq_xx{{{EDGE}}}{RATE}))', "reqps"),
+        stat("Failing (5xx)", "Share of requests that failed on our side",
+             f'(sum(rate(envoy_http_downstream_rq_xx{{{EDGE},envoy_response_code_class="5"}}{RATE})) or vector(0)) / (sum(rate(envoy_http_downstream_rq_xx{{{EDGE}}}{RATE})) > 0) or vector(0)',
+             "percentunit", warn=0.01, bad=0.05),
+        stat("Response p95", "95 of 100 requests to core-platform are faster than this", f"histogram_quantile(0.95, {CORE_TIME})", "s", warn=0.5, bad=1),
+        stat("Open WebSockets", "Phones connected right now, all gateway pods", "sum(gateway_ws_connections)"),
+        stat("Redis memory", "At 100% every write fails (nothing is evicted)",
+             'redis_memory_used_bytes{instance="redis:6379"} / redis_memory_max_bytes{instance="redis:6379"}', "percentunit", warn=0.7, bad=0.85),
+        updown("Components", "Whether each one answers Prometheus. core-platform and location-gateway are DOWN until you run make core-run / make gateway-run",
+               "min by (job) (up)", "{{job}}"),
+        graph("Requests by result", "2xx worked, 4xx the app's mistake (or rate limited), 5xx our mistake",
+              *[(f"{c}xx", f'sum(rate(envoy_http_downstream_rq_xx{{{EDGE},envoy_response_code_class="{c}"}}{RATE}))') for c in (2, 4, 5)], unit="reqps"),
+        graph("Memory of our services", "A line that only ever climbs is a leak",
+              ("core-platform heap", 'sum(jvm_memory_used_bytes{area="heap"})'),
+              ("location-gateway", 'sum(process_resident_memory_bytes{job="location-gateway"})'), unit="bytes")),
+
+    "edge": dashboard("edge", "2. Edge (Envoy)",
+        graph("Response time by service", "p99 as Envoy sees it, including the network; REST requests are cut off at 2.5 s",
+              ("{{envoy_cluster_name}}", f'histogram_quantile(0.99, sum by (le, envoy_cluster_name) (rate(envoy_cluster_upstream_rq_time_bucket{RATE})))'), unit="ms"),
+        graph("Requests in flight", "Envoy lets at most 256 through to core-platform (192 logged in + 64 login)",
+              ("{{envoy_cluster_name}}", "sum by (envoy_cluster_name) (envoy_cluster_upstream_rq_active)")),
+        graph("Refused at the edge", "Turned away before they reached a service",
+              ("bad or missing token (401)", f"sum(rate(envoy_http_jwt_authn_denied{{{EDGE}}}{RATE}))"),
+              ("per-address flood limit (429)", f"sum(rate(envoy_http_local_rate_limit_rate_limited{RATE}))"),
+              ("global limit (429)", f"sum(rate(envoy_cluster_ratelimit_over_limit{RATE})) or vector(0)"),
+              ("circuit breaker (503)", f"sum(rate(envoy_cluster_upstream_rq_active_overflow{RATE}))"), unit="reqps"),
+        graph("Pods found", "Backends Envoy can send requests to",
+              ("{{envoy_cluster_name}}", "sum by (envoy_cluster_name) (envoy_cluster_membership_healthy)"), width=6),
+        graph("Pods ejected", "Taken out for 30 s after 5 failed connections in a row",
+              ("{{envoy_cluster_name}}", "sum by (envoy_cluster_name) (envoy_cluster_outlier_detection_ejections_active)"), width=6),
+        graph("Open client connections", "Capped at 60,000 per Envoy", ("connections", f"sum(envoy_http_downstream_cx_active{{{EDGE}}})")),
+        graph("Let through because the rate limiter was down", "Should be 0: limits fail open so that rides go on",
+              ("requests", f"sum(rate(envoy_cluster_ratelimit_failure_mode_allowed{RATE})) or vector(0)"), unit="reqps")),
+
+    "core": dashboard("core-platform", "3. core-platform (Spring Boot)",
+        graph("Response time", "p50 is the typical request, p99 the slowest 1%",
+              *[(f"p{int(q * 100)}", f"histogram_quantile({q}, {CORE_TIME})") for q in (0.5, 0.95, 0.99)], unit="s", limit=1),
+        graph("Requests by endpoint", "The URL pattern, never the ID in it",
+              ("{{method}} {{uri}}", f'topk(8, sum by (method, uri) (rate(http_server_requests_seconds_count{{job="core-platform"}}{RATE})))'), unit="reqps"),
+        graph("Database pool", "20 connections; waiting requests get 503 after 2 s",
+              ("in use", "sum(hikaricp_connections_active)"), ("idle", "sum(hikaricp_connections_idle)"),
+              ("waiting", "sum(hikaricp_connections_pending)"), limit=20),
+        graph("Errors", "Requests answered with 5xx, by exception",
+              ("{{exception}} {{status}}", f'sum by (exception, status) (rate(http_server_requests_seconds_count{{job="core-platform",status=~"5.."}}{RATE}))'), unit="reqps"),
+        graph("Java heap", "Falls back after each garbage collection; the limit is what the JVM may use",
+              ("used", 'sum(jvm_memory_used_bytes{area="heap"})'), ("limit", 'sum(jvm_memory_max_bytes{area="heap"} > 0)'), unit="bytes"),
+        graph("Garbage collection pauses", "Seconds paused per second", ("pause", f"sum(rate(jvm_gc_pause_seconds_sum{RATE}))"), unit="percentunit"),
+        graph("Password hashing", "Argon2id is slow on purpose; busy means a login was refused with 503",
+              ("{{operation}}", f"sum by (operation) (rate(auth_password_operations_total{RATE}))"),
+              ("refused: busy", f"sum(rate(auth_password_busy_total{RATE}))"), unit="ops"),
+        stat("Redis circuit breaker", "0 closed (normal), 1 open (Redis is failing), 2 testing", "max(redis_circuit_state)", bad=1, width=6),
+        stat("Stuck virtual threads", "Times a virtual thread blocked its carrier thread, last hour",
+             "sum(increase(jvm_threads_virtual_pinned_seconds_count[1h]))", width=6, warn=10)),
+
+    "gateway": dashboard("location-gateway", "4. location-gateway (Go)",
+        stat("Open WebSockets", "On all pods", "sum(gateway_ws_connections)", width=6),
+        stat("Capacity used", "Of WS_MAX_CONNECTIONS, fullest pod", "max(gateway_ws_connections / gateway_ws_connections_max)", "percentunit", width=6, warn=0.7, bad=0.85),
+        stat("Goroutines", "About 2 per socket; growing without sockets is a leak", 'sum(go_goroutines{job="location-gateway"})', width=6),
+        stat("Signing keys loaded", "1 yes, 0 no: nobody can connect", "min(gateway_signing_keys_loaded)", width=6),
+        graph("Messages from apps", "ack: accepted; otherwise the error code the app got",
+              ("{{result}}", f"sum by (result) (rate(gateway_ws_messages_total{RATE})) > 0"), unit="ops"),
+        graph("Connection attempts", "accepted, or why it was refused",
+              ("{{result}}", f"sum by (result) (rate(gateway_ws_handshakes_total{RATE})) > 0"), unit="ops"),
+        graph("Closed sockets by code", "1001 restart, 1008 misbehaving, 4001 token expired, 4002 replaced, none lost",
+              ("{{code}}", f"sum by (code) (rate(gateway_ws_closed_total{RATE})) > 0"), unit="ops"),
+        graph("Dropped frames and registry errors", "Frames over the rate limit; failed Redis updates",
+              ("frames over the limit", f"sum(rate(gateway_ws_frames_rate_limited_total{RATE}))"),
+              ("registry errors", f"sum(rate(gateway_registry_errors_total{RATE}))"), unit="ops"),
+        graph("Memory", "About 13 KB per idle socket", ("resident", 'sum(process_resident_memory_bytes{job="location-gateway"})'), unit="bytes"),
+        graph("CPU", "1 = one full core", ("cores", f'sum(rate(process_cpu_seconds_total{{job="location-gateway"}}{RATE}))'), unit="short")),
+
+    "data": dashboard("data-stores", "5. PostgreSQL, PgBouncer and Redis",
+        graph("Postgres connections", "The server allows 200; PgBouncer should keep this near 25",
+              ("{{state}}", "sum by (state) (pg_stat_activity_count) > 0")),
+        graph("Postgres transactions", "Per second, all databases",
+              ("committed", f"sum(rate(pg_stat_database_xact_commit{RATE}))"), ("rolled back", f"sum(rate(pg_stat_database_xact_rollback{RATE}))"), unit="ops"),
+        graph("Postgres cache hits", "Share of blocks found in memory; well below 99% means slow disk reads",
+              ("hit ratio", f'sum(rate(pg_stat_database_blks_hit{{datname="uber_core"}}{RATE})) / (sum(rate(pg_stat_database_blks_hit{{datname="uber_core"}}{RATE})) + sum(rate(pg_stat_database_blks_read{{datname="uber_core"}}{RATE})) > 0)'), unit="percentunit"),
+        graph("Longest open transaction", "Alert at 60 s: it holds locks and a pooled connection",
+              ("{{datname}}", 'max by (datname) (pg_stat_activity_max_tx_duration{state=~"active|idle in transaction"})'), unit="s", limit=60),
+        graph("PgBouncer: requests waiting for a connection", "Should stay 0",
+              ("waiting", "sum(pgbouncer_pools_client_waiting_connections)")),
+        graph("PgBouncer: real Postgres connections", "At most 25 + 5 in reserve",
+              ("busy", "sum(pgbouncer_pools_server_active_connections)"), ("idle", "sum(pgbouncer_pools_server_idle_connections)"), limit=30),
+        graph("Redis memory", "redis: sessions, locks, sockets (512 MB). redis-ratelimit: counters (64 MB)",
+              ("{{instance}}", "redis_memory_used_bytes"), unit="bytes"),
+        graph("Redis commands", "Per second", ("{{instance}}", f"sum by (instance) (rate(redis_commands_processed_total{RATE}))"), unit="ops"),
+        graph("Redis lookups", "Hits found a key, misses did not",
+              ("hits", f'sum(rate(redis_keyspace_hits_total{{instance="redis:6379"}}{RATE}))'), ("misses", f'sum(rate(redis_keyspace_misses_total{{instance="redis:6379"}}{RATE}))'), unit="ops"),
+        graph("Evicted keys", "Must be 0 on the app's Redis", ("{{instance}}", f"sum by (instance) (rate(redis_evicted_keys_total{RATE}))"), unit="ops")),
+
+    "kafka": dashboard("kafka", "6. Kafka",
+        stat("Brokers", "1 locally", "max(kafka_brokers)", width=6),
+        stat("Partitions missing copies", "Should be 0", "sum(kafka_topic_partition_under_replicated_partition)", width=6, bad=1),
+        stat("Messages waiting", "All consumer groups together", "sum(kafka_consumergroup_lag) or vector(0)", width=6, warn=1000, bad=10000),
+        stat("Topics", "Without Kafka's own", 'count(kafka_topic_partitions{topic!~"__.*"})', width=6),
+        graph("Messages written per topic", "Nothing until services publish (Day 14 on)",
+              ("{{topic}}", f'sum by (topic) (rate(kafka_topic_partition_current_offset{{topic!~"__.*"}}{RATE}))'), unit="ops"),
+        graph("Consumer lag", "Messages written but not yet processed; growing means the consumer is too slow or stopped",
+              ("{{consumergroup}} {{topic}}", "sum by (consumergroup, topic) (kafka_consumergroup_lag)"), limit=10000)),
+}
+
+
+def main():
+    stale = []
+    for name, content in DASHBOARDS.items():
+        path, text = OUT / f"{name}.json", json.dumps(content, indent=1) + "\n"
+        if "--check" in sys.argv:
+            if not path.exists() or path.read_text() != text:
+                stale.append(path.name)
+        else:
+            path.write_text(text)
+    if stale:
+        sys.exit("Not up to date (run make dashboards): " + ", ".join(stale))
+
+
+if __name__ == "__main__":
+    main()
