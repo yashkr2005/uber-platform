@@ -38,6 +38,8 @@ import java.util.UUID;
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
                 "management.server.port=0",
+                // Spring Boot turns metric exports off in tests; MetricsIT reads this one.
+                "management.prometheus.metrics.export.enabled=true",
                 "spring.jpa.properties.hibernate.generate_statistics=true",
                 "uber.auth.captcha.timeout=500ms",
         })

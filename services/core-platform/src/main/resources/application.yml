@@ -162,7 +162,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       probes:
@@ -177,6 +177,17 @@ management:
         # without a DB connection just stops receiving traffic.
         readiness:
           include: readinessState,db
+  metrics:
+    distribution:
+      # Buckets for request times, so Prometheus can compute p95/p99 over all
+      # pods together (percentiles from each pod cannot be averaged). Limited to
+      # the range that matters: Envoy cuts requests off at 2.5 s.
+      percentiles-histogram:
+        http.server.requests: true
+      minimum-expected-value:
+        http.server.requests: 5ms
+      maximum-expected-value:
+        http.server.requests: 3s
 
 # --- Logs: one JSON object per line, Elastic Common Schema (ECS) -------------
 # Loki, ELK and Datadog parse it without regexes. MDC values (request_id) and
