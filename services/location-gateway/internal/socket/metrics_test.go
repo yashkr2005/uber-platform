@@ -13,6 +13,7 @@ import (
 	"github.com/gobwas/ws"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
 )
@@ -45,14 +46,17 @@ func waitMetrics(t *testing.T, m *metrics.Metrics, lines ...string) {
 
 func TestEveryOutcomeIsCountedUnderItsOwnName(t *testing.T) {
 	m := metrics.New()
-	sink := &recordingSink{fail: func(l Location) error { // storing 1,1 fails
-		if l.Lat == 1 {
+	sink := &recordingSink{fail: func(l location.Ping) error { // 1,1 cannot be stored, 2,2 is a teleport
+		switch l.Lat {
+		case 1:
 			return io.ErrClosedPipe
+		case 2:
+			return location.ImpossibleMove{Metres: 900, AllowedMetres: 700}
 		}
 		return nil
 	}}
 	e := setup(t, func(o *Options) {
-		o.Metrics, o.Sink, o.MaxConnections, o.RateBurst, o.RatePerSec = m, sink, 2, 6, 0.001
+		o.Metrics, o.Sink, o.MaxConnections, o.RateBurst, o.RatePerSec = m, sink, 2, 7, 0.001
 	})
 
 	get := func(method, query string, header http.Header) {
@@ -87,8 +91,9 @@ func TestEveryOutcomeIsCountedUnderItsOwnName(t *testing.T) {
 	say(driver, `{"type":"dance"}`)
 	say(driver, `not json`)
 	say(driver, `{"type":"location","lat":1,"lng":1}`)
+	say(driver, `{"type":"location","lat":2,"lng":2}`)
 	say(driver, `{"type":"dance"}`)
-	say(driver, `{}`) // the 7th and 8th frame: over the limit
+	say(driver, `{}`) // the 8th and 9th frame: over the limit
 	say(driver, `{}`)
 	waitMetrics(t, m, `gateway_ws_frames_rate_limited_total 2`)
 
@@ -106,6 +111,7 @@ func TestEveryOutcomeIsCountedUnderItsOwnName(t *testing.T) {
 		`gateway_ws_messages_total{result="ack"} 1`,
 		`gateway_ws_messages_total{result="FORBIDDEN"} 1`,
 		`gateway_ws_messages_total{result="INVALID_LOCATION"} 1`,
+		`gateway_ws_messages_total{result="IMPOSSIBLE_MOVE"} 1`,
 		`gateway_ws_messages_total{result="UNKNOWN_TYPE"} 2`,
 		`gateway_ws_messages_total{result="BAD_JSON"} 1`,
 		`gateway_ws_messages_total{result="UNAVAILABLE"} 1`,

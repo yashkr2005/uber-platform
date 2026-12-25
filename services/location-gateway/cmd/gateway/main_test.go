@@ -150,8 +150,8 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 }
 
 // The whole gateway, wired as in production: real RS256 token, real key
-// set over HTTP, a socket through /ws/connect, its entry in Redis, then
-// SIGTERM (which deletes the entry).
+// set over HTTP, a socket through /ws/connect, its entry and the driver's
+// position in Redis, then SIGTERM (which deletes the entry).
 func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -202,6 +202,13 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	if f, err := ws.ReadFrame(r); err != nil || !strings.Contains(string(f.Payload), `"ack"`) {
 		t.Fatalf("ack: %q %v", f.Payload, err)
 	}
+	// Acknowledged means stored: the position, and the driver in its hexagon.
+	const driver = "0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e"
+	cell := redis.HGet("driver:loc:{BLR}:"+driver, "h3")
+	if in, err := redis.ZMembers("h3:drivers:{BLR}:" + cell); err != nil || len(in) != 1 || in[0] != driver {
+		t.Fatalf("drivers in cell %q: %v %v", cell, in, err)
+	}
+	wantMetrics(t, bodyOf(t, started.Admin, "/metrics"), "gateway_location_store_seconds_count 1")
 	if got, _ := redis.Get(entryKey); !strings.HasPrefix(got, "10.0.4.18:9090 ") {
 		t.Fatalf("Redis entry %q, want this pod's advertised address", got)
 	}

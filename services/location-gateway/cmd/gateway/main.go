@@ -17,6 +17,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
@@ -66,10 +67,14 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		OnError: stats.RegistryError})
 	go sockets.Run(background)
 
+	// Its own connections: a burst of locations must not hold up the registry.
+	locationRDB := registry.NewClient(cfg.RedisAddr)
+	defer locationRDB.Close()
+
 	hub := socket.NewHub(socket.Options{
 		Verifier:       verifier,
 		Log:            log,
-		Sink:           socket.DiscardSink{}, // Day 15: Redis H3 cells (one Lua script per move)
+		Sink:           location.NewStore(locationRDB, stats.LocationStored),
 		Registry:       sockets,
 		Metrics:        stats,
 		MaxConnections: cfg.MaxConnections,

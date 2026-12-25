@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 )
 
 // Messages are JSON text frames. Every message from the app has a "type"
@@ -43,28 +45,12 @@ func encode(r reply) []byte {
 	return b
 }
 
-// Location is one GPS ping from a driver, checked and stamped with the time
-// the gateway received it (phone clocks are not trusted).
-type Location struct {
-	DriverID   string
-	Lat, Lng   float64
-	Heading    *float64 // degrees from north, when the phone knows it
-	SpeedMps   *float64
-	AccuracyM  *float64
-	ReceivedAt time.Time
-}
-
-// LocationSink receives every accepted location. Until Day 15 stores them in
-// Redis (H3 cells, one Lua script per move) for nearby-driver search,
-// DiscardSink is used.
+// LocationSink receives every location that passed checkLocation. The app
+// gets its ack once Publish returns nil; a location.ImpossibleMove error is
+// answered IMPOSSIBLE_MOVE, any other UNAVAILABLE.
 type LocationSink interface {
-	Publish(ctx context.Context, loc Location) error
+	Publish(ctx context.Context, p location.Ping) error
 }
-
-// DiscardSink accepts locations and keeps nothing.
-type DiscardSink struct{}
-
-func (DiscardSink) Publish(context.Context, Location) error { return nil }
 
 // Speed above this (about 324 km/h) is a broken GPS fix, not a car.
 const maxSpeedMps = 90

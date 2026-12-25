@@ -18,6 +18,8 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
 // conn is one open socket.
@@ -45,6 +47,8 @@ type conn struct {
 	strikes   int
 	fragments int
 	gotClose  bool // the app sent its close frame
+
+	impossible *logging.Throttle // refused moves in the log; nil until the first
 
 	received atomic.Int64
 	sent     atomic.Int64
@@ -393,15 +397,37 @@ func (c *conn) handle(msg []byte) {
 			c.answer("INVALID_LOCATION", errorReply(m.Seq, "INVALID_LOCATION", reason))
 			return
 		}
-		loc := Location{DriverID: c.claims.UserID, Lat: *m.Lat, Lng: *m.Lng, Heading: m.Heading,
-			SpeedMps: m.SpeedMps, AccuracyM: m.AccuracyM, ReceivedAt: time.Now().UTC()}
-		if err := c.hub.opt.Sink.Publish(c.hub.ctx, loc); err != nil {
-			c.log.Warn("location_not_stored", "error", err)
-			c.answer("UNAVAILABLE", errorReply(m.Seq, "UNAVAILABLE", "Location not saved; send the next one."))
-			return
-		}
-		c.answer("ack", ack(m.Seq))
+		c.store(m)
 	default:
 		c.answer("UNKNOWN_TYPE", errorReply(m.Seq, "UNKNOWN_TYPE", "Unknown message type."))
+	}
+}
+
+// store passes a checked location on and tells the app how it went. The
+// position itself is never logged.
+func (c *conn) store(m inbound) {
+	err := c.hub.opt.Sink.Publish(c.hub.ctx, location.Ping{DriverID: c.claims.UserID, CityID: c.claims.CityID,
+		Lat: *m.Lat, Lng: *m.Lng, Heading: m.Heading, SpeedMps: m.SpeedMps, AccuracyM: m.AccuracyM,
+		ReceivedAt: time.Now().UTC()})
+	var impossible location.ImpossibleMove
+	switch {
+	case err == nil:
+		c.answer("ack", ack(m.Seq))
+	case errors.As(err, &impossible):
+		if c.impossible == nil {
+			c.impossible = logging.NewThrottle(time.Minute)
+		}
+		if ok, held := c.impossible.Allow(); ok {
+			c.log.Warn("location_impossible_move", "moved_m", impossible.Metres,
+				"allowed_m", impossible.AllowedMetres, "similar_moves_not_logged", held)
+		}
+		// No accusation: a bad GPS fix looks the same as a fake one.
+		c.answer("IMPOSSIBLE_MOVE", errorReply(m.Seq, "IMPOSSIBLE_MOVE",
+			"Too far from your last position to be real. Check your GPS; keep sending."))
+	default:
+		if ok, held := c.hub.notStored.Allow(); ok { // one line per period for the pod, not one per driver
+			c.log.Warn("location_not_stored", "error", err, "similar_failures_not_logged", held)
+		}
+		c.answer("UNAVAILABLE", errorReply(m.Seq, "UNAVAILABLE", "Location not saved; send the next one."))
 	}
 }

@@ -53,6 +53,8 @@ const (
 	maxStrikes      = 10 // frames over the rate limit in a row before disconnecting
 	maxLingerBytes  = 64 << 10
 
+	notStoredLogEvery = 20 * time.Second // at most one location_not_stored line per pod
+
 	// CodeTokenExpired closes a socket whose access token ran out.
 	CodeTokenExpired ws.StatusCode = 4001
 	// CodeReplaced closes a socket because the same account opened a newer
@@ -98,7 +100,7 @@ func (noMetrics) BufferFull()      {}
 type Options struct {
 	Verifier       Verifier
 	Log            *slog.Logger
-	Sink           LocationSink
+	Sink           LocationSink // required
 	Registry       Registry
 	Metrics        Metrics
 	MaxConnections int
@@ -117,6 +119,8 @@ type Hub struct {
 	log    *slog.Logger
 	ctx    context.Context // for work done on behalf of sockets; ends after shutdown
 	cancel context.CancelFunc
+
+	notStored *logging.Throttle // failed location writes in the log
 
 	active atomic.Int64 // sockets open or being opened (the cap counts both)
 
@@ -142,14 +146,12 @@ func NewHub(o Options) *Hub {
 	if o.RatePerSec <= 0 {
 		o.RatePerSec = 1
 	}
-	if o.Sink == nil {
-		o.Sink = DiscardSink{}
-	}
 	if o.Metrics == nil {
 		o.Metrics = noMetrics{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[*conn]struct{})}
+	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[*conn]struct{}),
+		notStored: logging.NewThrottle(notStoredLogEvery)}
 }
 
 // Count returns the sockets open or being opened on this pod.

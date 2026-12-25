@@ -115,9 +115,9 @@ gateway-test: ## Format check, vet and test location-gateway (Go), with the race
 	  { [ -z "$$unformatted" ] || { echo "Not gofmt-formatted (run gofmt -w): $$unformatted"; exit 1; }; } && \
 	  go vet ./... && go test -race ./...'
 
-gateway-it: ## Test location-gateway's socket registry against the stack's real Redis (make up first)
+gateway-it: ## Test location-gateway's Redis scripts (sockets, locations) against the stack's real Redis (make up first)
 	$(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 $(GO_IMAGE) \
-	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/'
+	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/'
 
 gateway-vuln: ## Check location-gateway's dependencies and Go version for known vulnerabilities
 	$(GO_RUN) sh -c 'cd $(GATEWAY_DIR) && go run $(GOVULNCHECK) ./...'

@@ -24,6 +24,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
@@ -63,11 +64,11 @@ func (b *syncBuffer) String() string {
 
 type recordingSink struct {
 	mu   sync.Mutex
-	locs []Location
-	fail func(Location) error
+	locs []location.Ping
+	fail func(location.Ping) error
 }
 
-func (s *recordingSink) Publish(_ context.Context, l Location) error {
+func (s *recordingSink) Publish(_ context.Context, l location.Ping) error {
 	if s.fail != nil {
 		if err := s.fail(l); err != nil {
 			return err
@@ -216,7 +217,7 @@ func (c *client) gone() bool {
 	return false
 }
 
-func location(seq int, lat, lng float64) string {
+func locationMsg(seq int, lat, lng float64) string {
 	return fmt.Sprintf(`{"type":"location","seq":%d,"lat":%v,"lng":%v,"heading":90,"speed_mps":8.3,"accuracy_m":5}`, seq, lat, lng)
 }
 
@@ -292,7 +293,7 @@ func TestTheHandshakeIsCheckedBeforeTheUpgrade(t *testing.T) {
 func TestADriverSendsALocationAndGetsAnAck(t *testing.T) {
 	e := setup(t, nil)
 	c := e.dial(t, "driver-token")
-	c.text(location(7, 12.9716, 77.5946))
+	c.text(locationMsg(7, 12.9716, 77.5946))
 
 	if r := c.reply(); r["type"] != "ack" || r["seq"] != float64(7) {
 		t.Fatalf("reply %v", r)
@@ -300,7 +301,7 @@ func TestADriverSendsALocationAndGetsAnAck(t *testing.T) {
 	e.sink.mu.Lock()
 	got := e.sink.locs
 	e.sink.mu.Unlock()
-	if len(got) != 1 || got[0].DriverID != driverID || got[0].Lat != 12.9716 || got[0].Lng != 77.5946 ||
+	if len(got) != 1 || got[0].DriverID != driverID || got[0].CityID != "BLR" || got[0].Lat != 12.9716 || got[0].Lng != 77.5946 ||
 		*got[0].Heading != 90 || time.Since(got[0].ReceivedAt) > time.Second {
 		t.Fatalf("sink got %+v", got)
 	}
@@ -316,14 +317,14 @@ func TestMessagesAreChecked(t *testing.T) {
 	e := setup(t, nil)
 	driver, rider := e.dial(t, "driver-token"), e.dial(t, "rider-token")
 
-	rider.text(location(1, 12.97, 77.59))
+	rider.text(locationMsg(1, 12.97, 77.59))
 	if r := rider.reply(); r["code"] != "FORBIDDEN" || r["seq"] != float64(1) {
 		t.Fatalf("rider location: %v", r)
 	}
 	for _, tc := range []struct{ msg, code string }{
-		{location(2, 91, 77.59), "INVALID_LOCATION"},
-		{location(3, 12.97, -180.5), "INVALID_LOCATION"},
-		{location(4, 0, 0), "INVALID_LOCATION"},
+		{locationMsg(2, 91, 77.59), "INVALID_LOCATION"},
+		{locationMsg(3, 12.97, -180.5), "INVALID_LOCATION"},
+		{locationMsg(4, 0, 0), "INVALID_LOCATION"},
 		{`{"type":"location","seq":5,"lat":12.97}`, "INVALID_LOCATION"},
 		{`{"type":"location","seq":6,"lat":12.97,"lng":77.59,"speed_mps":400}`, "INVALID_LOCATION"},
 		{`{"type":"location","seq":7,"lat":12.97,"lng":77.59,"heading":360}`, "INVALID_LOCATION"},
@@ -341,12 +342,62 @@ func TestMessagesAreChecked(t *testing.T) {
 	}
 }
 
+// An impossible move is refused with its own code. The log names the driver
+// and the distance, never the position, and at most once a minute per socket.
+func TestAnImpossibleMoveIsRefusedAndLoggedOnce(t *testing.T) {
+	e := setup(t, nil)
+	e.sink.fail = func(l location.Ping) error {
+		if l.Lat == 19.0761 {
+			return location.ImpossibleMove{Metres: 845123, AllowedMetres: 722}
+		}
+		return nil
+	}
+	c := e.dial(t, "driver-token")
+	for seq := 1; seq <= 3; seq++ {
+		c.text(locationMsg(seq, 19.0761, 72.8778))
+		if r := c.reply(); r["type"] != "error" || r["code"] != "IMPOSSIBLE_MOVE" || r["seq"] != float64(seq) {
+			t.Fatalf("reply %v", r)
+		}
+	}
+	c.text(locationMsg(4, 12.9716, 77.5946)) // the socket stays open
+	if r := c.reply(); r["type"] != "ack" {
+		t.Fatalf("reply %v", r)
+	}
+	logs := e.logs.String()
+	if n := strings.Count(logs, "location_impossible_move"); n != 1 {
+		t.Fatalf("%d log lines for 3 refused moves in a row, want 1", n)
+	}
+	if !strings.Contains(logs, `"moved_m":845123`) || !strings.Contains(logs, driverID) {
+		t.Fatalf("the log does not say who moved how far: %s", logs)
+	}
+	if strings.Contains(logs, "19.0761") || strings.Contains(logs, "72.8778") {
+		t.Fatal("a position reached the logs")
+	}
+}
+
+// With Redis down every driver's ping fails: one log line per period for the
+// whole pod, while each app still gets its answer.
+func TestLocationsNotStoredAreLoggedOncePerPod(t *testing.T) {
+	e := setup(t, nil)
+	e.sink.fail = func(location.Ping) error { return errors.New("redis: connection refused") }
+	for seq := 1; seq <= 20; seq++ {
+		c := e.dial(t, "driver-token")
+		c.text(locationMsg(seq, 12.9716, 77.5946))
+		if r := c.reply(); r["code"] != "UNAVAILABLE" || r["seq"] != float64(seq) {
+			t.Fatalf("reply %v", r)
+		}
+	}
+	if n := strings.Count(e.logs.String(), "location_not_stored"); n != 1 {
+		t.Fatalf("%d log lines for 20 drivers, want 1", n)
+	}
+}
+
 // --- frames ----------------------------------------------------------------
 
 func TestFragmentedMessagesAreReassembled(t *testing.T) {
 	e := setup(t, nil)
 	c := e.dial(t, "driver-token")
-	msg := []byte(location(9, 12.97, 77.59))
+	msg := []byte(locationMsg(9, 12.97, 77.59))
 	third := len(msg) / 3
 
 	c.frame(ws.NewFrame(ws.OpText, false, msg[:third]))
@@ -415,7 +466,7 @@ func withRsv(f ws.Frame) ws.Frame {
 func TestAnUnmaskedFrameIsAProtocolError(t *testing.T) {
 	e := setup(t, nil)
 	c := e.dial(t, "driver-token")
-	if err := ws.WriteFrame(c.conn, ws.NewTextFrame([]byte(location(1, 12.97, 77.59)))); err != nil {
+	if err := ws.WriteFrame(c.conn, ws.NewTextFrame([]byte(locationMsg(1, 12.97, 77.59)))); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.closed(); got != ws.StatusProtocolError {
@@ -449,7 +500,7 @@ func TestTheCloseIsOrderlyWhileTheAppKeepsSending(t *testing.T) {
 		t.Fatalf("close code %d", got)
 	}
 	for i := 0; i < 50; i++ { // the app had more on the way (frame() fails the test on a reset)
-		c.text(location(i, 12.97, 77.59))
+		c.text(locationMsg(i, 12.97, 77.59))
 	}
 	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := c.r.Read(make([]byte, 1)); err != io.EOF {
@@ -463,7 +514,7 @@ func TestTheRateLimitWarnsThenDisconnects(t *testing.T) {
 	e := setup(t, func(o *Options) { o.RateBurst, o.RatePerSec = 5, 1 })
 	c := e.dial(t, "driver-token")
 	for i := 1; i <= 6; i++ {
-		c.text(location(i, 12.97, 77.59))
+		c.text(locationMsg(i, 12.97, 77.59))
 	}
 	for i := 1; i <= 5; i++ {
 		if r := c.reply(); r["type"] != "ack" {
@@ -614,7 +665,7 @@ func TestAFrameSentWithTheHandshakeIsNotLost(t *testing.T) {
 	buf.WriteString("GET /ws/connect HTTP/1.1\r\nHost: gw\r\nAuthorization: Bearer driver-token\r\n" +
 		"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
 		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
-	_ = ws.WriteFrame(&buf, ws.MaskFrame(ws.NewTextFrame([]byte(location(42, 12.97, 77.59)))))
+	_ = ws.WriteFrame(&buf, ws.MaskFrame(ws.NewTextFrame([]byte(locationMsg(42, 12.97, 77.59)))))
 	if _, err := conn.Write(buf.Bytes()); err != nil { // one write: handshake + first frame
 		t.Fatal(err)
 	}
@@ -644,7 +695,7 @@ func TestFramesFromManySourcesNeverInterleave(t *testing.T) {
 	go func() {
 		for i := 1; i <= n; i++ {
 			window <- struct{}{}
-			c.frame(ws.NewTextFrame([]byte(location(i, 12.97, 77.59))))
+			c.frame(ws.NewTextFrame([]byte(locationMsg(i, 12.97, 77.59))))
 			c.frame(ws.NewPingFrame([]byte(fmt.Sprintf("p%d", i))))
 		}
 	}()
@@ -682,7 +733,7 @@ func TestASocketOutlivesTheHTTPServerTimeouts(t *testing.T) {
 
 	c := e.dial(t, "driver-token")
 	time.Sleep(600 * time.Millisecond)
-	c.text(location(1, 12.97, 77.59))
+	c.text(locationMsg(1, 12.97, 77.59))
 	if r := c.reply(); r["type"] != "ack" {
 		t.Fatalf("reply %v", r)
 	}
@@ -744,18 +795,18 @@ func TestAPhoneThatStopsReadingIsDroppedAfterTheWriteTimeout(t *testing.T) {
 
 func TestAPanicClosesOnlyThatSocket(t *testing.T) {
 	e := setup(t, nil)
-	e.sink.fail = func(l Location) error {
+	e.sink.fail = func(l location.Ping) error {
 		if l.Lat == 66.6 {
 			panic("bug in the location pipeline")
 		}
 		return nil
 	}
 	victim, bystander := e.dial(t, "driver-token"), e.dial(t, "driver-token")
-	victim.text(location(1, 66.6, 77.59))
+	victim.text(locationMsg(1, 66.6, 77.59))
 	if got := victim.closed(); got != ws.StatusInternalServerError {
 		t.Fatalf("close code %d", got)
 	}
-	bystander.text(location(2, 12.97, 77.59))
+	bystander.text(locationMsg(2, 12.97, 77.59))
 	if r := bystander.reply(); r["type"] != "ack" {
 		t.Fatalf("the other socket: %v", r)
 	}
@@ -836,7 +887,7 @@ func entry(rdb *redis.Client, userID string) string {
 // its entry is in Redis by then (the 101 alone does not promise that).
 func acked(t *testing.T, c *client) {
 	t.Helper()
-	c.text(location(1, 12.97, 77.59))
+	c.text(locationMsg(1, 12.97, 77.59))
 	if r := c.reply(); r["type"] != "ack" {
 		t.Fatalf("reply %v", r)
 	}
@@ -907,7 +958,7 @@ func TestShutdownDeletesEveryEntryBeforeReturning(t *testing.T) {
 	})
 	for _, token := range []string{"driver-token", "rider-token", "other-driver"} {
 		c := e.dial(t, token)
-		c.text(location(1, 12.97, 77.59)) // any reply (the rider's is FORBIDDEN) means Claim ran
+		c.text(locationMsg(1, 12.97, 77.59)) // any reply (the rider's is FORBIDDEN) means Claim ran
 		c.reply()
 	}
 	for _, id := range []string{driverID, riderID, otherDriver} {

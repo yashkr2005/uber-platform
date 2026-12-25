@@ -154,6 +154,8 @@ func TestEveryBadTokenIsRefused(t *testing.T) {
 		"no audience":                 sign(t, k1, "k1", drop("aud")),
 		"subject is not a user ID":    sign(t, k1, "k1", set("sub", "admin")),
 		"unknown role":                sign(t, k1, "k1", set("role", "SUPERUSER")),
+		"no city":                     sign(t, k1, "k1", drop("city_id")),
+		"city that is not a code":     sign(t, k1, "k1", set("city_id", "BLR}:x")),
 		"signed by another key":       sign(t, k2, "k1"),
 		"no key ID":                   sign(t, k1, ""),
 		"unknown key ID":              sign(t, k1, "k9"),
@@ -175,7 +177,7 @@ func TestEveryBadTokenIsRefused(t *testing.T) {
 func signWith(t *testing.T, method jwt.SigningMethod, key *rsa.PrivateKey) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(method, jwt.MapClaims{"iss": "uber-platform", "aud": []string{"uber-apps"},
-		"sub": userID, "role": "DRIVER", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+		"sub": userID, "role": "DRIVER", "city_id": "BLR", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
 	tok.Header["kid"] = "k1"
 	s, err := tok.SignedString(key)
 	if err != nil {
@@ -186,7 +188,7 @@ func signWith(t *testing.T, method jwt.SigningMethod, key *rsa.PrivateKey) strin
 
 func unsigned(t *testing.T) string {
 	tok := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{"iss": "uber-platform", "aud": "uber-apps",
-		"sub": userID, "role": "ADMIN", "exp": time.Now().Add(time.Hour).Unix()})
+		"sub": userID, "role": "ADMIN", "city_id": "BLR", "exp": time.Now().Add(time.Hour).Unix()})
 	tok.Header["kid"] = "k1"
 	s, err := tok.SignedString(jwt.UnsafeAllowNoneSignatureType)
 	if err != nil {
@@ -202,7 +204,7 @@ func hs256WithPublicKey(t *testing.T, pub *rsa.PublicKey) string {
 	enc := base64.RawURLEncoding
 	header := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT","kid":"k1"}`))
 	payload, _ := json.Marshal(map[string]any{"iss": "uber-platform", "aud": "uber-apps", "sub": userID,
-		"role": "ADMIN", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
+		"role": "ADMIN", "city_id": "BLR", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix()})
 	unsignedPart := header + "." + enc.EncodeToString(payload)
 	mac := hmac.New(sha256.New, der)
 	mac.Write([]byte(unsignedPart))

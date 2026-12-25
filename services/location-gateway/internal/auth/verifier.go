@@ -64,6 +64,7 @@ const (
 
 var (
 	uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	cityPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,31}$`) // the database's rule; the city is part of Redis keys
 	knownRoles  = map[string]bool{"RIDER": true, "DRIVER": true, "ADMIN": true}
 
 	// ErrInvalidToken is returned for every refused token. The reason is in
@@ -287,6 +288,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	}
 	if !knownRoles[claims.Role] {
 		return Claims{}, fmt.Errorf("%w: unknown role %q", ErrInvalidToken, claims.Role)
+	}
+	if !cityPattern.MatchString(claims.CityID) {
+		return Claims{}, fmt.Errorf("%w: no valid city", ErrInvalidToken)
 	}
 	return Claims{
 		UserID:    claims.Subject,

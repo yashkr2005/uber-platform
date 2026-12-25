@@ -12,6 +12,7 @@ package metrics
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -24,9 +25,10 @@ const other = "other"
 var (
 	handshakeResults = []string{"accepted", "METHOD_NOT_ALLOWED", "TOKEN_IN_URL", "SHUTTING_DOWN",
 		"UNAUTHENTICATED", "WEBSOCKET_REQUIRED", "GATEWAY_FULL", "HANDSHAKE_FAILED"}
-	messageResults = []string{"ack", "BAD_JSON", "UNKNOWN_TYPE", "FORBIDDEN", "INVALID_LOCATION", "UNAVAILABLE"}
-	closeCodes     = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
-	registryOps    = []string{"write", "renew", "delete"}
+	messageResults = []string{"ack", "BAD_JSON", "UNKNOWN_TYPE", "FORBIDDEN", "INVALID_LOCATION", "IMPOSSIBLE_MOVE",
+		"UNAVAILABLE"}
+	closeCodes  = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
+	registryOps = []string{"write", "renew", "delete"}
 )
 
 // Metrics is one gateway process's set of metrics.
@@ -38,6 +40,7 @@ type Metrics struct {
 	registry   *counter
 	limited    prometheus.Counter
 	bufferFull prometheus.Counter
+	stores     prometheus.Histogram
 }
 
 // New returns the metrics, with Go's own (goroutines, memory, GC) and the
@@ -59,8 +62,11 @@ func New() *Metrics {
 			Help: "Frames dropped because the app sent more than its rate limit."}),
 		bufferFull: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_buffer_full_total",
 			Help: "WebSockets closed because the app stopped reading and its queue was full (also counted under close code 1008)."}),
+		stores: prometheus.NewHistogram(prometheus.HistogramOpts{Name: "gateway_location_store_seconds",
+			Help:    "Time to check and store one driver location in Redis, failed attempts included.",
+			Buckets: []float64{.00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5}}),
 	}
-	reg.MustRegister(m.limited, m.bufferFull)
+	reg.MustRegister(m.limited, m.bufferFull, m.stores)
 	return m
 }
 
@@ -83,6 +89,9 @@ func (m *Metrics) RateLimited() { m.limited.Inc() }
 
 // BufferFull counts one socket closed because its app stopped reading.
 func (m *Metrics) BufferFull() { m.bufferFull.Inc() }
+
+// LocationStored records how long storing one driver location took.
+func (m *Metrics) LocationStored(took time.Duration) { m.stores.Observe(took.Seconds()) }
 
 // RegistryError counts one failed Redis operation (write, renew, delete).
 func (m *Metrics) RegistryError(operation string) { m.registry.inc(operation) }
