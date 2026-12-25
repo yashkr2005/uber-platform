@@ -36,4 +36,8 @@ add AUTH_JWT_PRIVATE_KEY "$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_b
 # Cloudflare's public test secret: accepts every token. Replace it in production.
 add TURNSTILE_SECRET "1x0000000000000000000000000000000AA"
 
+# Day 13: the exporters' read-only database login and Grafana's admin user.
+add MONITOR_DB_PASSWORD "$(openssl rand -hex 24)"
+add GRAFANA_ADMIN_PASSWORD "$(openssl rand -hex 12)"
+
 chmod 600 "$ENV_FILE"

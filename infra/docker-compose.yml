@@ -64,6 +64,9 @@ services:
       DB_USER: ${POSTGRES_USER}
       DB_PASSWORD: ${POSTGRES_PASSWORD}
       AUTH_TYPE: scram-sha-256          # Makes the image write the password in a SCRAM-usable form
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:?run make env}
+    entrypoint: ["/pgbouncer-start.sh"] # adds the monitoring login, then the image's own entrypoint
+    command: ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
     ports:
       - "127.0.0.1:6432:5432"           # Spring Boot connects here, NOT 5432 directly
     healthcheck:
@@ -75,6 +78,7 @@ services:
       - uber-net
     volumes:
       - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/start.sh:/pgbouncer-start.sh:ro
 
   # ---------------------------------------------------------------------------
   # 3. Redis Stack (In-Memory H3 Geo, Distributed Locks, & RedisBloom)
@@ -268,9 +272,172 @@ services:
     networks:
       - uber-net
 
+  # ===========================================================================
+  # 9. Monitoring (Day 13). Prometheus collects numbers from everything every
+  # 15 s, Grafana draws them, Alertmanager mails when a rule in
+  # prometheus/alerts.yml fires. Memory limits keep all of it under about 1 GB,
+  # so it can never push the database or Kafka out of a small Docker VM.
+  # ===========================================================================
+
+  # One-shot: creates the read-only login the exporters use, then exits.
+  monitor-role:
+    image: postgres:16-alpine
+    container_name: uber-monitor-role
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB}
+      MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD}
+    volumes:
+      - ./postgres/monitor-role.sql:/monitor-role.sql:ro
+    entrypoint: ["psql", "-q", "-f", "/monitor-role.sql"]
+    networks:
+      - uber-net
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.21.1
+    container_name: uber-postgres-exporter
+    depends_on:
+      monitor-role:
+        condition: service_completed_successfully
+    environment:
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_USER: uber_monitor
+      DATA_SOURCE_PASS: ${MONITOR_DB_PASSWORD}
+    read_only: true
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  pgbouncer-exporter:
+    image: prometheuscommunity/pgbouncer-exporter:v0.12.1
+    container_name: uber-pgbouncer-exporter
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+    environment:
+      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://uber_monitor:${MONITOR_DB_PASSWORD}@pgbouncer:5432/pgbouncer?sslmode=disable
+    read_only: true
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  # Reads both Redis servers; prometheus.yml names them.
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.100.0
+    container_name: uber-redis-exporter
+    environment:
+      REDIS_ADDR: ""
+    read_only: true
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    container_name: uber-kafka-exporter
+    depends_on:
+      # Also tells `docker compose up --wait` that kafka-init is meant to exit.
+      kafka-init:
+        condition: service_completed_successfully
+    command: ["--kafka.server=kafka:29092"]
+    read_only: true
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  # A mail inbox on this machine: catches every mail, delivers none.
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    container_name: uber-mailpit
+    environment:
+      MP_MAX_MESSAGES: 500
+    ports:
+      - "127.0.0.1:8025:8025"           # Inbox (http://localhost:8025)
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    container_name: uber-alertmanager
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    ports:
+      - "127.0.0.1:9093:9093"           # Firing alerts, silences
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - uber-net
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    container_name: uber-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+    ports:
+      - "127.0.0.1:9090:9090"           # Raw queries, targets, rules
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - uber-net
+
+  # No volume: data source and dashboards come from files, so nothing is lost
+  # when the container is recreated, and the password always matches infra/.env.
+  grafana:
+    image: grafana/grafana:13.4.1
+    container_name: uber-grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?run make env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana-dashboards/overview.json
+    ports:
+      - "127.0.0.1:3000:3000"           # Dashboards (http://localhost:3000)
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana-dashboards:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || curl -fsS http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - uber-net
+
 volumes:
   pg_data:
   kafka_data:
+  prometheus_data:
 
 networks:
   uber-net:

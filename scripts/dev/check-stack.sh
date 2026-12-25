@@ -32,7 +32,7 @@ psql_in_pg() { docker exec -e PGPASSWORD="$1" uber-postgres psql "$2" -v ON_ERRO
 kafka() { docker exec uber-kafka "$@"; }
 
 echo "Containers"
-for c in uber-postgres uber-pgbouncer uber-redis uber-redis-ratelimit uber-kafka uber-envoy; do
+for c in uber-postgres uber-pgbouncer uber-redis uber-redis-ratelimit uber-kafka uber-envoy uber-prometheus uber-alertmanager uber-grafana uber-mailpit; do
   check "$c is healthy" healthy "$c"
 done
 check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
@@ -122,8 +122,20 @@ check "keeps its counters in its own Redis (redis-ratelimit), not the app's" \
 check "its Redis drops the soonest-expiring counters when full (volatile-ttl)" \
   bash -c "docker exec uber-redis-ratelimit redis-cli CONFIG GET maxmemory-policy | grep -qx volatile-ttl"
 
+echo "Monitoring"
+M="$MONITOR_DB_PASSWORD"
+refuse "the exporters' database login cannot read a table" \
+  psql_in_pg "$M" "host=127.0.0.1 dbname=$DB user=uber_monitor" "select count(*) from users"
+refuse "... nor create one" psql_in_pg "$M" "host=127.0.0.1 dbname=$DB user=uber_monitor" "create table x()"
+check "... but reads statistics" bash -c \
+  "docker exec -e PGPASSWORD='$M' uber-postgres psql 'host=127.0.0.1 dbname=$DB user=uber_monitor' -tAc \"select pg_has_role('pg_monitor','member')\" | grep -qx t"
+refuse "... and cannot pause PgBouncer" psql_in_pg "$M" "host=pgbouncer port=5432 dbname=pgbouncer user=uber_monitor" "PAUSE"
+while read -r result what; do
+  case $result in ok) ok "$what" ;; *) bad "$what" ;; esac
+done < <(python3 "$ROOT/scripts/monitoring/check-live.py" 2>&1 || echo "bad check-live.py failed")
+
 echo "Ports on your Mac"
-for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901; do
+for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901 3000 9090 9093 8025; do
   check "localhost:$p is reachable" nc -z -G 2 127.0.0.1 "$p"
 done
 check "no port is published beyond 127.0.0.1" bash -c \

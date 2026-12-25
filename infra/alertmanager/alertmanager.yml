@@ -1,0 +1,27 @@
+# Turns firing alerts into messages: grouped, without repeats.
+#
+# Locally they are mailed to Mailpit (http://localhost:8025), a free inbox on
+# this machine: nothing leaves it. For a real destination, change the receiver
+# (Alertmanager supports email, Slack, Discord, Telegram and webhooks).
+global:
+  smtp_smarthost: mailpit:1025
+  smtp_from: alertmanager@uber-platform.local
+  smtp_require_tls: false      # Mailpit, on the private Docker network
+
+route:
+  receiver: local-inbox
+  group_by: [alertname]        # one mail for "5 topics lag", not five
+  group_wait: 15s
+  group_interval: 1m
+  repeat_interval: 4h
+
+# When something is down, the slowness it causes is not news.
+inhibit_rules:
+  - source_matchers: ['alertname="CoreRedisBreakerOpen"']
+    target_matchers: ['alertname="CoreLatencyHigh"']
+
+receivers:
+  - name: local-inbox
+    email_configs:
+      - to: oncall@uber-platform.local
+        send_resolved: true

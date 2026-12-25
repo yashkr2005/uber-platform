@@ -1,0 +1,186 @@
+# When to tell a human. Every rule waits ("for") so a single bad scrape does not
+# send mail, and says what to do first. Tested by alerts_test.yml
+# (`make monitoring-verify`).
+#
+# severity: critical = users are affected now; warning = they soon will be.
+# Business alerts (dispatch latency, OTP completion) come with those features.
+groups:
+  - name: availability
+    rules:
+      - alert: ComponentDown
+        expr: up{job!~"core-platform|location-gateway"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.instance }}) does not answer Prometheus"
+          action: "docker ps, then make logs s=<service>"
+
+      # The two services are started by hand (make core-run / gateway-run), so
+      # "never started today" is normal here. Only a service that WAS up in the
+      # last hour and stopped is an alert.
+      - alert: ServiceDown
+        expr: up{job=~"core-platform|location-gateway"} == 0 and max_over_time(up[1h]) == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} was running and has stopped answering"
+          action: "Read its last log lines; restart it if it crashed"
+
+      # The exporter answers, but what it watches does not.
+      - alert: DatastoreUnreachable
+        expr: pg_up == 0 or pgbouncer_up == 0 or redis_up == 0 or kafka_brokers < 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The exporter for {{ $labels.job }} ({{ $labels.instance }}) cannot reach it"
+          action: "Check the container's health and logs"
+
+  - name: postgres
+    rules:
+      - alert: PostgresConnectionsHigh
+        expr: sum by (instance) (pg_stat_activity_count) / on (instance) pg_settings_max_connections > 0.8
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Postgres uses {{ $value | humanizePercentage }} of its connections"
+          action: "Find who holds them: SELECT usename, state, count(*) FROM pg_stat_activity GROUP BY 1, 2"
+
+      - alert: PostgresDeadlocks
+        expr: sum by (instance, datname) (increase(pg_stat_database_deadlocks[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Transactions deadlocked in {{ $labels.datname }}"
+          action: "The Postgres log names both queries; make them lock rows in the same order"
+
+      - alert: PostgresLongTransaction
+        expr: max by (instance, datname) (pg_stat_activity_max_tx_duration{state=~"active|idle in transaction"}) > 60
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "A transaction in {{ $labels.datname }} has been open for {{ $value | humanizeDuration }}"
+          action: "It holds locks and one of PgBouncer's few server connections; look in pg_stat_activity"
+
+  - name: pgbouncer
+    rules:
+      - alert: PgBouncerClientsWaiting
+        expr: sum by (instance, database) (pgbouncer_pools_client_waiting_connections) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} requests are waiting for a database connection"
+          action: "All pooled connections are busy: look for slow queries before raising the pool size"
+
+  - name: redis
+    rules:
+      # The app's Redis never evicts (it holds locks), so full means every write
+      # fails: logins, sessions, socket registry.
+      - alert: RedisMemoryHigh
+        expr: redis_memory_used_bytes{instance="redis:6379"} / (redis_memory_max_bytes{instance="redis:6379"} > 0) > 0.85
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Redis has used {{ $value | humanizePercentage }} of its memory; at 100% every write fails"
+          action: "redis-cli --bigkeys shows what grew"
+
+  - name: kafka
+    rules:
+      - alert: KafkaConsumerLagHigh
+        expr: sum by (consumergroup, topic) (kafka_consumergroup_lag) > 10000
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.consumergroup }} is {{ $value }} messages behind on {{ $labels.topic }}"
+          action: "Is the consumer running and healthy? If yes, add instances"
+
+      - alert: KafkaUnderReplicated
+        expr: sum by (topic) (kafka_topic_partition_under_replicated_partition) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.topic }} has partitions with missing copies"
+          action: "A broker is down or cannot keep up"
+
+  - name: edge
+    rules:
+      # The floor of 0.1 requests/s keeps one failed test call from counting as
+      # "100% of traffic fails".
+      - alert: EdgeErrorRateHigh
+        expr: |
+          sum(rate(envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="5"}[5m]))
+            / sum(rate(envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http"}[5m])) > 0.05
+          and sum(rate(envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http"}[5m])) > 0.1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of requests at Envoy fail with 5xx"
+          action: "Envoy's access log: response_flags says who failed (UO overload, UT timeout, UH no backend)"
+
+      - alert: EdgeSheddingLoad
+        expr: sum by (envoy_cluster_name) (increase(envoy_cluster_upstream_rq_active_overflow[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Envoy's circuit breaker refused requests to {{ $labels.envoy_cluster_name }}"
+          action: "The service is slower than its traffic; look at its latency first"
+
+      # Rate limiting fails open on purpose; somebody must know while it does.
+      - alert: RateLimitNotEnforced
+        expr: sum(rate(envoy_cluster_ratelimit_failure_mode_allowed[5m])) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Global rate limits are off: the rate limit service does not answer"
+          action: "make logs s=ratelimit, and check uber-redis-ratelimit"
+
+  - name: core-platform
+    rules:
+      - alert: CoreLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(http_server_requests_seconds_bucket{job="core-platform"}[5m]))) > 1
+          and sum(rate(http_server_requests_seconds_count{job="core-platform"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The slowest 1% of requests take over {{ $value | humanizeDuration }}; Envoy gives up at 2.5 s"
+          action: "Compare database pool waits and Redis breaker state on the core-platform dashboard"
+
+      - alert: CoreDatabasePoolExhausted
+        expr: max by (instance) (hikaricp_connections_pending) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} threads wait for a database connection; after 2 s they answer 503"
+          action: "Look for slow queries or a transaction held open during a network call"
+
+      - alert: CoreRedisBreakerOpen
+        expr: redis_circuit_state > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "core-platform has cut itself off from a failing Redis: nobody can log in"
+          action: "Check uber-redis; the breaker closes by itself once Redis answers"
+
+  - name: location-gateway
+    rules:
+      - alert: GatewayNearlyFull
+        expr: gateway_ws_connections / gateway_ws_connections_max > 0.85
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} holds {{ $value | humanizePercentage }} of the sockets it accepts"
+          action: "Add pods; a full pod answers 503 GATEWAY_FULL"
+
+      - alert: GatewayNoSigningKeys
+        expr: gateway_signing_keys_loaded == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} has no keys to check tokens with, so nobody can connect"
+          action: "Is core-platform up? The gateway retries every 30 s"
+
+      - alert: GatewayRegistryFailing
+        expr: sum by (instance) (rate(gateway_registry_errors_total[2m])) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} cannot update the socket registry in Redis"
+          action: "Sockets keep working, but other services will lose track of drivers after 60 s"

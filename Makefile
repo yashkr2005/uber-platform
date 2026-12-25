@@ -6,7 +6,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run edge-verify
+.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run edge-verify monitoring-verify dashboards grafana-password
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -39,7 +39,8 @@ env: ## Create infra/.env, or add secrets it is missing (never changes existing 
 up: env ## Start everything and wait until it is healthy
 	$(COMPOSE) up -d --wait
 	@test "$$(docker wait uber-kafka-init)" = 0 || { $(COMPOSE) logs kafka-init; echo "kafka-init failed"; exit 1; }
-	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | sed -n '/^Kafka topics:/,$$p' | tail -n +2 | sed 's/^/  /'
+	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | awk '/^Kafka topics:/ {t = ""; next} !/^WARNING/ {t = t "  " $$0 "\n"} END {printf "%s", t}'
+	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"
 
 down: ## Stop everything (Postgres and Kafka data is kept)
 	@# rm -v also deletes the throwaway volumes the Kafka/Redis images declare,
@@ -61,6 +62,15 @@ db-verify: ## Run all migrations + guardrail tests in a rolled-back transaction
 
 edge-verify: ## Test envoy.yaml in a real Envoy against stub backends
 	@GO_IMAGE=$(GO_IMAGE) scripts/edge/verify-envoy.sh
+
+monitoring-verify: ## Test the alert rules and check the monitoring configuration
+	@scripts/monitoring/verify.sh
+
+dashboards: ## Regenerate the Grafana dashboards from scripts/monitoring/dashboards.py
+	@scripts/monitoring/dashboards.py
+
+grafana-password: ## Show the password of user "admin" on http://localhost:3000
+	@sed -n 's/^GRAFANA_ADMIN_PASSWORD=//p' infra/.env
 
 psql: ## Open psql inside the Postgres container
 	docker exec -it uber-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)

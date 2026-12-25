@@ -1,0 +1,537 @@
+# Unit tests for alerts.yml: made-up measurements, one per minute, and what must
+# fire after 10 minutes. Every rule has a case in which it fires and one, close
+# to the limit, in which it stays quiet. Run by `make monitoring-verify`.
+#
+# Series notation: "4x20" = 4, twenty-one times; "0+10x20" = 0, 10, 20, ...
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - name: ComponentDown fires
+    interval: 1m
+    input_series:
+      - series: 'up{job="kafka",instance="k:1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ComponentDown
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "kafka", instance: "k:1" }
+            exp_annotations:
+              summary: 'kafka (k:1) does not answer Prometheus'
+              action: 'docker ps, then make logs s=<service>'
+
+  - name: ComponentDown stays quiet
+    interval: 1m
+    input_series:
+      - series: 'up{job="kafka",instance="k:1"}'
+        values: '1 0 1x20'
+      - series: 'up{job="core-platform",instance="c:1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ComponentDown
+        exp_alerts: []
+
+  - name: ServiceDown fires
+    interval: 1m
+    input_series:
+      - series: 'up{job="core-platform",instance="c:1"}'
+        values: '1x5 0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "core-platform", instance: "c:1" }
+            exp_annotations:
+              summary: 'core-platform was running and has stopped answering'
+              action: 'Read its last log lines; restart it if it crashed'
+
+  - name: ServiceDown stays quiet
+    interval: 1m
+    input_series:
+      - series: 'up{job="core-platform",instance="c:1"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ServiceDown
+        exp_alerts: []
+
+  - name: DatastoreUnreachable fires
+    interval: 1m
+    input_series:
+      - series: 'redis_up{job="redis",instance="redis:6379"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DatastoreUnreachable
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "redis", instance: "redis:6379" }
+            exp_annotations:
+              summary: 'The exporter for redis (redis:6379) cannot reach it'
+              action: 'Check the container''s health and logs'
+
+  - name: DatastoreUnreachable stays quiet
+    interval: 1m
+    input_series:
+      - series: 'redis_up{job="redis",instance="redis:6379"}'
+        values: '1x20'
+      - series: 'pg_up{job="postgres",instance="p:1"}'
+        values: '1x20'
+      - series: 'pgbouncer_up{job="pgbouncer",instance="b:1"}'
+        values: '1x20'
+      - series: 'kafka_brokers{job="kafka",instance="k:1"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DatastoreUnreachable
+        exp_alerts: []
+
+  - name: PostgresConnectionsHigh fires
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_activity_count{instance="p:1",state="active"}'
+        values: '100x20'
+      - series: 'pg_stat_activity_count{instance="p:1",state="idle"}'
+        values: '70x20'
+      - series: 'pg_settings_max_connections{instance="p:1"}'
+        values: '200x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresConnectionsHigh
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "p:1" }
+            exp_annotations:
+              summary: 'Postgres uses 85% of its connections'
+              action: 'Find who holds them: SELECT usename, state, count(*) FROM pg_stat_activity GROUP BY 1, 2'
+
+  - name: PostgresConnectionsHigh stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_activity_count{instance="p:1",state="active"}'
+        values: '150x20'
+      - series: 'pg_settings_max_connections{instance="p:1"}'
+        values: '200x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresConnectionsHigh
+        exp_alerts: []
+
+  - name: PostgresDeadlocks fires
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_database_deadlocks{instance="p:1",datname="uber_core"}'
+        values: '0x7 1x13'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresDeadlocks
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "p:1", datname: "uber_core" }
+            exp_annotations:
+              summary: 'Transactions deadlocked in uber_core'
+              action: 'The Postgres log names both queries; make them lock rows in the same order'
+
+  - name: PostgresDeadlocks stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_database_deadlocks{instance="p:1",datname="uber_core"}'
+        values: '4x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresDeadlocks
+        exp_alerts: []
+
+  - name: PostgresLongTransaction fires
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="p:1",datname="uber_core",state="idle in transaction"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresLongTransaction
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "p:1", datname: "uber_core" }
+            exp_annotations:
+              summary: 'A transaction in uber_core has been open for 10m 0s'
+              action: 'It holds locks and one of PgBouncer''s few server connections; look in pg_stat_activity'
+
+  - name: PostgresLongTransaction stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_activity_max_tx_duration{instance="p:1",datname="uber_core",state="active"}'
+        values: '50x20'
+      - series: 'pg_stat_activity_max_tx_duration{instance="p:1",datname="uber_core",state="idle"}'
+        values: '900x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PostgresLongTransaction
+        exp_alerts: []
+
+  - name: PgBouncerClientsWaiting fires
+    interval: 1m
+    input_series:
+      - series: 'pgbouncer_pools_client_waiting_connections{instance="b:1",database="uber_core",user="a"}'
+        values: '4x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PgBouncerClientsWaiting
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "b:1", database: "uber_core" }
+            exp_annotations:
+              summary: '4 requests are waiting for a database connection'
+              action: 'All pooled connections are busy: look for slow queries before raising the pool size'
+
+  - name: PgBouncerClientsWaiting stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pgbouncer_pools_client_waiting_connections{instance="b:1",database="uber_core",user="a"}'
+        values: '0x9 3 0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PgBouncerClientsWaiting
+        exp_alerts: []
+
+  - name: RedisMemoryHigh fires
+    interval: 1m
+    input_series:
+      - series: 'redis_memory_used_bytes{instance="redis:6379"}'
+        values: '90x20'
+      - series: 'redis_memory_max_bytes{instance="redis:6379"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RedisMemoryHigh
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "redis:6379" }
+            exp_annotations:
+              summary: 'Redis has used 90% of its memory; at 100% every write fails'
+              action: 'redis-cli --bigkeys shows what grew'
+
+  - name: RedisMemoryHigh stays quiet
+    interval: 1m
+    input_series:
+      - series: 'redis_memory_used_bytes{instance="redis:6379"}'
+        values: '80x20'
+      - series: 'redis_memory_max_bytes{instance="redis:6379"}'
+        values: '100x20'
+      - series: 'redis_memory_used_bytes{instance="redis-ratelimit:6379"}'
+        values: '99x20'
+      - series: 'redis_memory_max_bytes{instance="redis-ratelimit:6379"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RedisMemoryHigh
+        exp_alerts: []
+
+  - name: KafkaConsumerLagHigh fires
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="g",topic="t",partition="0"}'
+        values: '6000x20'
+      - series: 'kafka_consumergroup_lag{consumergroup="g",topic="t",partition="1"}'
+        values: '6000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KafkaConsumerLagHigh
+        exp_alerts:
+          - exp_labels: { severity: "warning", consumergroup: "g", topic: "t" }
+            exp_annotations:
+              summary: 'g is 12000 messages behind on t'
+              action: 'Is the consumer running and healthy? If yes, add instances'
+
+  - name: KafkaConsumerLagHigh stays quiet
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="g",topic="t",partition="0"}'
+        values: '9000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KafkaConsumerLagHigh
+        exp_alerts: []
+
+  - name: KafkaUnderReplicated fires
+    interval: 1m
+    input_series:
+      - series: 'kafka_topic_partition_under_replicated_partition{topic="t",partition="0"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KafkaUnderReplicated
+        exp_alerts:
+          - exp_labels: { severity: "critical", topic: "t" }
+            exp_annotations:
+              summary: 't has partitions with missing copies'
+              action: 'A broker is down or cannot keep up'
+
+  - name: KafkaUnderReplicated stays quiet
+    interval: 1m
+    input_series:
+      - series: 'kafka_topic_partition_under_replicated_partition{topic="t",partition="0"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KafkaUnderReplicated
+        exp_alerts: []
+
+  - name: EdgeErrorRateHigh fires
+    interval: 1m
+    input_series:
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="2"}'
+        values: '0+540x20'
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="5"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeErrorRateHigh
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: '10% of requests at Envoy fail with 5xx'
+              action: 'Envoy''s access log: response_flags says who failed (UO overload, UT timeout, UH no backend)'
+
+  - name: EdgeErrorRateHigh stays quiet
+    interval: 1m
+    input_series:
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="2"}'
+        values: '0+590x20'
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="5"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeErrorRateHigh
+        exp_alerts: []
+
+  - name: EdgeSheddingLoad fires
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_upstream_rq_active_overflow{envoy_cluster_name="core_platform"}'
+        values: '0x7 5x13'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeSheddingLoad
+        exp_alerts:
+          - exp_labels: { severity: "warning", envoy_cluster_name: "core_platform" }
+            exp_annotations:
+              summary: 'Envoy''s circuit breaker refused requests to core_platform'
+              action: 'The service is slower than its traffic; look at its latency first'
+
+  - name: EdgeSheddingLoad stays quiet
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_upstream_rq_active_overflow{envoy_cluster_name="core_platform"}'
+        values: '5x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeSheddingLoad
+        exp_alerts: []
+
+  - name: RateLimitNotEnforced fires
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_ratelimit_failure_mode_allowed{envoy_cluster_name="core_platform"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RateLimitNotEnforced
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'Global rate limits are off: the rate limit service does not answer'
+              action: 'make logs s=ratelimit, and check uber-redis-ratelimit'
+
+  - name: RateLimitNotEnforced stays quiet
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_ratelimit_failure_mode_allowed{envoy_cluster_name="core_platform"}'
+        values: '7x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RateLimitNotEnforced
+        exp_alerts: []
+
+  - name: CoreLatencyHigh fires
+    interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="1.0"}'
+        values: '0+90x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="2.0"}'
+        values: '0+100x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="+Inf"}'
+        values: '0+100x20'
+      - series: 'http_server_requests_seconds_count{job="core-platform"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreLatencyHigh
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'The slowest 1% of requests take over 1.9s; Envoy gives up at 2.5 s'
+              action: 'Compare database pool waits and Redis breaker state on the core-platform dashboard'
+
+  - name: CoreLatencyHigh stays quiet
+    interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="1.0"}'
+        values: '0+1000x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="2.0"}'
+        values: '0+1000x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="+Inf"}'
+        values: '0+1000x20'
+      - series: 'http_server_requests_seconds_count{job="core-platform"}'
+        values: '0+1000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreLatencyHigh
+        exp_alerts: []
+
+  - name: CoreDatabasePoolExhausted fires
+    interval: 1m
+    input_series:
+      - series: 'hikaricp_connections_pending{instance="c:1",pool="core-hikari"}'
+        values: '6x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreDatabasePoolExhausted
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "c:1" }
+            exp_annotations:
+              summary: '6 threads wait for a database connection; after 2 s they answer 503'
+              action: 'Look for slow queries or a transaction held open during a network call'
+
+  - name: CoreDatabasePoolExhausted stays quiet
+    interval: 1m
+    input_series:
+      - series: 'hikaricp_connections_pending{instance="c:1",pool="core-hikari"}'
+        values: '0x9 3 0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreDatabasePoolExhausted
+        exp_alerts: []
+
+  - name: CoreRedisBreakerOpen fires
+    interval: 1m
+    input_series:
+      - series: 'redis_circuit_state{instance="c:1"}'
+        values: '1 2 1 2 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreRedisBreakerOpen
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "c:1" }
+            exp_annotations:
+              summary: 'core-platform has cut itself off from a failing Redis: nobody can log in'
+              action: 'Check uber-redis; the breaker closes by itself once Redis answers'
+
+  - name: CoreRedisBreakerOpen stays quiet
+    interval: 1m
+    input_series:
+      - series: 'redis_circuit_state{instance="c:1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreRedisBreakerOpen
+        exp_alerts: []
+
+  - name: GatewayNearlyFull fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_connections{instance="g:1"}'
+        values: '18000x20'
+      - series: 'gateway_ws_connections_max{instance="g:1"}'
+        values: '20000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayNearlyFull
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1 holds 90% of the sockets it accepts'
+              action: 'Add pods; a full pod answers 503 GATEWAY_FULL'
+
+  - name: GatewayNearlyFull stays quiet
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_connections{instance="g:1"}'
+        values: '16000x20'
+      - series: 'gateway_ws_connections_max{instance="g:1"}'
+        values: '20000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayNearlyFull
+        exp_alerts: []
+
+  - name: GatewayNoSigningKeys fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_signing_keys_loaded{instance="g:1"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayNoSigningKeys
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1 has no keys to check tokens with, so nobody can connect'
+              action: 'Is core-platform up? The gateway retries every 30 s'
+
+  - name: GatewayNoSigningKeys stays quiet
+    interval: 1m
+    input_series:
+      - series: 'gateway_signing_keys_loaded{instance="g:1"}'
+        values: '0 1x19'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayNoSigningKeys
+        exp_alerts: []
+
+  - name: GatewayRegistryFailing fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_registry_errors_total{instance="g:1",operation="renew"}'
+        values: '0+3x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayRegistryFailing
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1 cannot update the socket registry in Redis'
+              action: 'Sockets keep working, but other services will lose track of drivers after 60 s'
+
+  - name: GatewayRegistryFailing stays quiet
+    interval: 1m
+    input_series:
+      - series: 'gateway_registry_errors_total{instance="g:1",operation="renew"}'
+        values: '9x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayRegistryFailing
+        exp_alerts: []
+
+  # The 0.1 requests/s floor: one failed or slow call on an idle system is not
+  # an incident, although it is 100% of the traffic.
+  - name: EdgeErrorRateHigh ignores a lone failure
+    interval: 1m
+    input_series:
+      - series: 'envoy_http_downstream_rq_xx{envoy_http_conn_manager_prefix="ingress_http",envoy_response_code_class="5"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeErrorRateHigh
+        exp_alerts: []
+
+  - name: CoreLatencyHigh ignores a lone slow request
+    interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="1.0"}'
+        values: '0x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="2.0"}'
+        values: '0+1x20'
+      - series: 'http_server_requests_seconds_bucket{job="core-platform",le="+Inf"}'
+        values: '0+1x20'
+      - series: 'http_server_requests_seconds_count{job="core-platform"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreLatencyHigh
+        exp_alerts: []

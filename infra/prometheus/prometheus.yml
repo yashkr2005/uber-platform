@@ -1,5 +1,70 @@
-# Metrics scraping (Day 25)
+# What Prometheus collects, every 15 s. Each job is one kind of component; the
+# job name is what the dashboards and alert rules (alerts.yml) refer to.
+#
+# All targets are internal names and ports on uber-net. None of these endpoints
+# is routed by Envoy, so nobody outside can read them.
 global:
   scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
 
-scrape_configs: []
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # --- Our two services (`make core-run`, `make gateway-run`) ----------------
+  - job_name: core-platform
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["core-platform:8081"]
+
+  - job_name: location-gateway
+    static_configs:
+      - targets: ["location-gateway:8091"]
+
+  # --- Edge ------------------------------------------------------------------
+  - job_name: envoy
+    metrics_path: /stats/prometheus
+    static_configs:
+      - targets: ["envoy:9901"]
+
+  # --- Data stores, through exporters that translate their statistics ---------
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  - job_name: pgbouncer
+    static_configs:
+      - targets: ["pgbouncer-exporter:9127"]
+
+  # One exporter reads both Redis servers: Prometheus passes the server to look
+  # at as ?target=, and "instance" is set to that server, not the exporter.
+  - job_name: redis
+    metrics_path: /scrape
+    static_configs:
+      - targets: ["redis:6379", "redis-ratelimit:6379"]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: redis-exporter:9121
+
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  # --- The monitoring itself --------------------------------------------------
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
