@@ -50,6 +50,11 @@ type conn struct {
 	sent     atomic.Int64
 }
 
+// reasonBufferFull ends a socket whose app stopped reading. It shares close
+// code 1008 with misbehaving apps but has its own metric: a spike means bad
+// mobile networks, not an attack.
+const reasonBufferFull = "BUFFER_FULL: the app is not reading its messages"
+
 var errTooManyFragments = errors.New("too many fragments in one message")
 
 // peerClosed is the app's close frame, to be echoed.
@@ -90,7 +95,7 @@ func (c *conn) send(msg []byte) bool {
 	case c.out <- msg:
 		return true
 	default:
-		c.close(ws.StatusPolicyViolation, "BUFFER_FULL: the app is not reading its messages")
+		c.close(ws.StatusPolicyViolation, reasonBufferFull)
 		return false
 	}
 }
@@ -194,6 +199,9 @@ func (c *conn) finish() {
 		code = strconv.Itoa(int(c.closeCode))
 	}
 	c.hub.opt.Metrics.Closed(code)
+	if c.closeReason == reasonBufferFull {
+		c.hub.opt.Metrics.BufferFull()
+	}
 	c.log.Info("ws_closed",
 		"ws_close_code", int(c.closeCode), "ws_close_reason", c.closeReason,
 		"duration_ms", time.Since(c.opened).Milliseconds(),

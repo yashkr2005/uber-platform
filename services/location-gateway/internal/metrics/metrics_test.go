@@ -33,6 +33,7 @@ func TestCountersExistAtZeroBeforeAnythingHappens(t *testing.T) {
 		`gateway_ws_closed_total{code="4002"} 0`,
 		`gateway_registry_errors_total{operation="renew"} 0`,
 		`gateway_ws_frames_rate_limited_total 0`,
+		`gateway_ws_buffer_full_total 0`,
 	} {
 		has(t, body, line)
 	}

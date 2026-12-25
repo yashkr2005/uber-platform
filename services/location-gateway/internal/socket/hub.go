@@ -83,6 +83,7 @@ type Metrics interface {
 	Message(result string)   // "ack" or the error code
 	Closed(code string)      // the close code; "none" when the connection was lost
 	RateLimited()
+	BufferFull() // closed because the app did not read its messages
 }
 
 type noMetrics struct{}
@@ -91,6 +92,7 @@ func (noMetrics) Handshake(string) {}
 func (noMetrics) Message(string)   {}
 func (noMetrics) Closed(string)    {}
 func (noMetrics) RateLimited()     {}
+func (noMetrics) BufferFull()      {}
 
 // Options configures a Hub. Zero durations and rates take the defaults.
 type Options struct {

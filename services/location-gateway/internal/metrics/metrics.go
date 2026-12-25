@@ -37,6 +37,7 @@ type Metrics struct {
 	closes     *counter
 	registry   *counter
 	limited    prometheus.Counter
+	bufferFull prometheus.Counter
 }
 
 // New returns the metrics, with Go's own (goroutines, memory, GC) and the
@@ -56,8 +57,10 @@ func New() *Metrics {
 			"Failed updates of the socket registry in Redis, by operation.", "operation", registryOps),
 		limited: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_frames_rate_limited_total",
 			Help: "Frames dropped because the app sent more than its rate limit."}),
+		bufferFull: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_buffer_full_total",
+			Help: "WebSockets closed because the app stopped reading and its queue was full (also counted under close code 1008)."}),
 	}
-	reg.MustRegister(m.limited)
+	reg.MustRegister(m.limited, m.bufferFull)
 	return m
 }
 
@@ -77,6 +80,9 @@ func (m *Metrics) Closed(code string) { m.closes.inc(code) }
 
 // RateLimited counts one dropped frame.
 func (m *Metrics) RateLimited() { m.limited.Inc() }
+
+// BufferFull counts one socket closed because its app stopped reading.
+func (m *Metrics) BufferFull() { m.bufferFull.Inc() }
 
 // RegistryError counts one failed Redis operation (write, renew, delete).
 func (m *Metrics) RegistryError(operation string) { m.registry.inc(operation) }

@@ -2,6 +2,8 @@ package socket
 
 import (
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/gobwas/ws"
 
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
 )
 
@@ -107,8 +111,35 @@ func TestEveryOutcomeIsCountedUnderItsOwnName(t *testing.T) {
 		`gateway_ws_messages_total{result="UNAVAILABLE"} 1`,
 		`gateway_ws_closed_total{code="1000"} 1`,
 		`gateway_ws_closed_total{code="1003"} 1`,
+		`gateway_ws_buffer_full_total 0`,
 		// Nothing the gateway does itself may end up as "other".
 		`gateway_ws_handshakes_total{result="other"} 0`,
 		`gateway_ws_messages_total{result="other"} 0`,
 		`gateway_ws_closed_total{code="other"} 0`)
+}
+
+// A phone on a bad network and an app that floods the gateway both get 1008;
+// only the first may count as BUFFER_FULL.
+func TestASlowPhoneIsToldApartFromAMisbehavingApp(t *testing.T) {
+	m := metrics.New()
+	h := NewHub(Options{Verifier: fakeVerifier{}, Metrics: m, WriteTimeout: 50 * time.Millisecond,
+		Log: logging.New(io.Discard, "gw", "pod", slog.LevelInfo)})
+	open := func() *conn {
+		server, peer := net.Pipe() // a write blocks: this peer never reads
+		t.Cleanup(func() { peer.Close() })
+		h.active.Add(1)
+		return newConn(h, server, server, auth.Claims{ExpiresAt: time.Now().Add(time.Hour)}, h.log)
+	}
+
+	slow := open()
+	for slow.send([]byte("{}")) { // until the queue is full
+	}
+	slow.send([]byte("{}")) // still full: the same socket is not counted again
+	go slow.writeLoop()
+
+	flooding := open()
+	flooding.close(closeFor(errRateLimited))
+	go flooding.writeLoop()
+
+	waitMetrics(t, m, `gateway_ws_closed_total{code="1008"} 2`, `gateway_ws_buffer_full_total 1`)
 }
