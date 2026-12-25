@@ -26,6 +26,8 @@ A ride-hailing backend built step by step as a learning project: riders request 
  (users, drivers, trips, ledger, outbox)
 
  Jaeger collects traces from both services (OTLP).
+ Prometheus collects metrics from every box above; Grafana draws them and
+ Alertmanager mails when something is wrong.
 ```
 
 - **Envoy** is the only way in for the apps (:8000): `/api/*` goes to core-platform, `/ws/*` to location-gateway, everything else gets 404. It sheds overload, ejects failing pods and cuts off hung requests before they reach the database (see [Envoy](#envoy-edge-proxy)).
@@ -65,6 +67,8 @@ make proto-breaking  # fails if a .proto change would break services still on th
 make proto-gen       # lint, then regenerate the Go code in services/location-gateway/gen
 make gateway-test    # gofmt check, go vet, tests with the race detector for location-gateway
 make gateway-it      # the gateway's socket registry tests against the stack's real Redis
+make monitoring-verify # tests every alert rule and checks the monitoring configuration
+make grafana-password  # the password for the dashboards on http://localhost:3000 (user admin)
 make gateway-vuln    # govulncheck: known vulnerabilities in the gateway's Go version and modules
 make gateway-run     # runs location-gateway on the stack: sockets at ws://localhost:8000/ws/connect, health on :8091
 make down        # stops everything (data is kept); `make reset` wipes it
@@ -106,10 +110,14 @@ All ports are bound to `127.0.0.1` only:
 | core-platform health / probes | 8081 |
 | location-gateway WebSockets (direct, bypassing Envoy) | 8090 |
 | location-gateway health / probes | 8091 |
+| Grafana (dashboards) | 3000 |
+| Prometheus | 9090 |
+| Alertmanager | 9093 |
+| Mailpit (local mail inbox: alerts) | 8025 |
 
 ## Secrets
 
-- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
+- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
 - `infra/.env.example` documents the variables with a placeholder value.
 - Docker Compose refuses to start if a required variable is missing.
 
@@ -120,6 +128,7 @@ All ports are bound to `127.0.0.1` only:
 - **Virtual threads** serve every request, so slow I/O (DB, Redis, OSRM) parks a cheap thread instead of blocking one of a few hundred.
 - **Logs** are one JSON object per line (Elastic Common Schema). Every request gets an `X-Request-Id` (reused from the caller if it is safe, otherwise generated). It is returned in the response and appears as `request_id` on every log line of that request, plus one `http_request_completed` summary line with method, path, status and `duration_ms`.
 - **Health** is on a separate port (8081) that is never routed publicly. `/actuator/health/liveness` does not check the database, so a DB outage does not restart every pod; `/actuator/health/readiness` does, so traffic stops going to a pod that has lost its DB.
+- **Metrics** for Prometheus are at `/actuator/prometheus` on the same port: request times per URL pattern (never the ID in it) as histogram buckets, so p95/p99 can be computed over all pods, the database pool, heap and garbage collection, stuck virtual threads, password hashing and the Redis circuit breaker.
 - **Shutdown** is graceful: on SIGTERM it waits up to 30 s for in-flight requests.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
 - **Config** has no secrets: `DB_PASSWORD` and the auth secrets come from the environment (the app refuses to start without them). The `local` profile reads `infra/.env`.
@@ -139,12 +148,13 @@ All ports are bound to `127.0.0.1` only:
 
 ## location-gateway (Go 1.27)
 
-`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position over them, and later days push ride offers and trip updates down them. Three libraries besides Go's own: `golang-jwt/jwt` v5 (token checks), `gobwas/ws` (WebSocket frames) and `redis/go-redis` v9 (socket registry); tests also use `alicebob/miniredis`.
+`services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position over them, and later days push ride offers and trip updates down them. Four libraries besides Go's own: `golang-jwt/jwt` v5 (token checks), `gobwas/ws` (WebSocket frames), `redis/go-redis` v9 (socket registry) and `prometheus/client_golang` (metrics); tests also use `alicebob/miniredis`.
 
 - **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod), `REDIS_ADDR` (`redis:6379`), `GRPC_ADVERTISE_ADDR` (where other services reach this pod, written into the socket registry; in Kubernetes `$(POD_IP):9090`), `WS_REGISTRY_TTL` (60 s, from 3 s to 10 min). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
 - **Logs** (`internal/logging`) are JSON lines in the same shape as core-platform's (Elastic Common Schema, nested: `log.level`, `service.name`, `service.node.name`, `error.message`), so one query covers both services. Secrets are kept out in two layers: the types `Secret`, `PhoneNumber` and `RidePIN` print as `[REDACTED…]` everywhere (slog, JSON, `fmt`), with `.Reveal()` as the only way to the value; and every string, error and struct written is scanned for JWTs, `Bearer` credentials, `token=` query parameters and phone numbers as a last line of defence.
 - **Requests** (`internal/httpx`): the `X-Request-Id` from Envoy is kept if it follows the shared rule, otherwise replaced by a random UUID, and returned. One `http_request_completed` line per request (method, path without the query string, status, `duration_ms`). A panic becomes a detail-free 500 `INTERNAL_ERROR` with the stack trace in the log. Errors use core-platform's `application/problem+json` format. The response wrapper keeps `Hijack`, which the WebSocket upgrade needs.
-- **Two ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services) and `/readyz` are on the admin port (8091), which Envoy never routes to. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
+- **Two ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services), `/readyz` and `/metrics` are on the admin port (8091), which Envoy never routes to. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
+- **Metrics** (`internal/metrics`) at `/metrics` on the admin port, for Prometheus: open sockets and the cap, handshakes, messages and closed sockets by result, rate-limited frames, registry errors, whether signing keys are loaded, plus Go's and the process's own. Labels come from fixed lists only (an app's own close code counts as `other`), so no client can create new time series and no user ID ever becomes one; every counter starts at 0, so the first failure is already visible to an alert.
 - **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. At the same time every open socket gets close code 1001 ("going away"), so the apps reconnect, through Envoy, to another pod; new sockets get 503 `SHUTTING_DOWN`. The admin port closes last, so the liveness probe passes until the end. A second Ctrl+C stops at once.
 - **Token check** (`internal/auth`): the gateway checks every access token itself, although Envoy already did: it must know who is on each socket (user ID and role come from the verified token, never from a header a client could fake), and a request that skips Envoy must not get in. Same rules as Envoy and core-platform: RS256 only (`none`, HS256 signed with the public key, RS512 and PS256 are refused), a known key ID, issuer, audience, expiry, a UUID user ID and a known role; tokens over 4 KB are refused unread. Keys come from `JWKS_URL` (only RSA signing keys of 2,048 to 8,192 bits are kept, the set may be at most 64 KB) and are refreshed every 5 minutes; a token signed with a new key triggers one refresh at once, so a key rotation works on first use. All fetches, including failed ones, are at least 30 s apart, so made-up key IDs cannot turn into a flood of requests to core-platform, and a check never waits for a fetch in progress. `/readyz` stays 503 until keys are loaded, and until then the gateway retries every 30 s, also when other fetches got in first.
 
@@ -248,17 +258,42 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
 - **On SIGTERM** every socket deletes its entry before it counts as closed, and shutdown waits for that, so dispatch stops picking a pod that is going away. Its `ws_closed` lines are all written before `ws_shutdown_complete`.
 - Tested on an in-memory Redis (miniredis) by `make gateway-test`, and on the stack's real Redis Stack by `make gateway-it`.
 
+## Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)
+
+`make up` starts it with the rest. Everything is free, runs on this machine and stays under fixed memory limits (about 0.5 GB in use).
+
+```
+ core-platform :8081   location-gateway :8091   Envoy :9901
+ Postgres, PgBouncer, 2x Redis, Kafka (through exporters)
+        │  every 15 s
+        ▼
+   Prometheus ──► Grafana   (6 dashboards, http://localhost:3000)
+        │  a rule is true for long enough
+        ▼
+   Alertmanager ──► Mailpit (mail inbox, http://localhost:8025)
+```
+
+- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
+- **Alerts:** 19 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
+- **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; three metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
+- **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
+- **Not public:** all metrics are on internal ports Envoy never routes to, and the four web pages are bound to 127.0.0.1. Prometheus, Alertmanager and Mailpit have no login, so a shared environment must put one in front.
+- **Alert mail stays here:** Mailpit catches mail and delivers none. For real notifications, change the receiver in `infra/alertmanager/alertmanager.yml`.
+
 ## Repository layout
 
 ```
-infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus, OSRM
+infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus
+                           (rules and their tests), Alertmanager, Grafana dashboards, OSRM
 scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks
+scripts/monitoring/        dashboard generator, checks for monitoring configuration and queries
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
-                           httpx, server, auth, socket, registry), gen/ holds the generated gRPC code
+                           httpx, server, auth, socket, registry, metrics), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 ```
 
@@ -278,6 +313,6 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 10 | Go location gateway skeleton: validated config, ECS JSON logs with secret redaction, request IDs, problem+json, admin probes, graceful drain on SIGTERM | Done |
 | 11 | WebSockets: token check in Go (JWKS, rotation, flood-proof refresh), driver locations with validation, rate limit, heartbeat, token expiry, connection cap, close codes, graceful 1001 on shutdown | Done |
 | 12 | Socket registry in Redis: one socket per account (newest claim wins, close 4002), batched renewals, works through Redis outages; `BUFFER_FULL` close reason | Done |
-| 13 | Monitoring: Prometheus, Grafana and Alertmanager with exporters for Postgres, PgBouncer, Redis and Kafka, plus Envoy and both services | Planned |
-| 14 | OTP over Kafka: the code request answers 202 at once and a worker sends the SMS (sealed codes, stale requests dropped, each code sent once) | Planned |
+| 13 | Monitoring: Prometheus, Grafana (6 dashboards) and Alertmanager (19 tested rules, mail to a local inbox) with exporters for Postgres, PgBouncer, Redis and Kafka, plus Envoy and both services | Done |
+| 14 | OTP over Kafka, by SMS and email: the code request answers 202 at once and one worker per channel sends it (sealed codes, stale requests dropped, each code sent once per channel) | Planned |
 | 15+ | H3 cells with a Lua script and a GPS speed check (15), driver locations to Kafka (16), live tracking for riders (17), gRPC push to phones (18), staggered reconnects on deploy (19), then dispatch, pricing, payments, SLO alerting (39); 47 days in all | Planned |
