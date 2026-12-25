@@ -184,3 +184,24 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} cannot update the socket registry in Redis"
           action: "Sockets keep working, but other services will lose track of drivers after 60 s"
+
+      # A driver stays findable for 30 s after the last stored position.
+      - alert: DriverLocationsNotStored
+        expr: sum by (instance) (rate(gateway_ws_messages_total{result="UNAVAILABLE"}[2m])) > 0.1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} cannot store driver locations: these drivers are no longer found for rides"
+          action: "Is uber-redis up and below its memory limit? See location_not_stored in the gateway's log"
+
+      # A few drivers with fake GPS are normal; many at once are not cheats but
+      # our fault: a broken app release, or Redis' clock.
+      - alert: ManyImpossibleMoves
+        expr: |
+          sum(rate(gateway_ws_messages_total{result="IMPOSSIBLE_MOVE"}[5m]))
+            / (sum(rate(gateway_ws_messages_total{result=~"ack|IMPOSSIBLE_MOVE"}[5m])) > 0.1) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of driver positions are refused as impossible moves"
+          action: "One driver or many? Count user_id in the location_impossible_move log lines; for many, suspect a new app release"

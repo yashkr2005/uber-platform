@@ -372,6 +372,208 @@
   },
   {
    "type": "timeseries",
+   "title": "Time to store a driver's location",
+   "description": "Speed check and H3 cell move in Redis, one round trip; the gateway gives up after 500 ms",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "histogram_quantile(0.5, sum by (le) (rate(gateway_location_store_seconds_bucket[$__rate_interval])))",
+     "legendFormat": "p50",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "B",
+     "expr": "histogram_quantile(0.99, sum by (le) (rate(gateway_location_store_seconds_bucket[$__rate_interval])))",
+     "legendFormat": "p99",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p50"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "p99"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 6,
+   "gridPos": {
+    "x": 12,
+    "y": 4,
+    "w": 12,
+    "h": 8
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Locations stored and refused",
+   "description": "impossible moves: faster than 200 km/h since the last position (fake or broken GPS); not stored: Redis did not answer",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(gateway_ws_messages_total{result=\"ack\"}[$__rate_interval]))",
+     "legendFormat": "stored",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(gateway_ws_messages_total{result=\"IMPOSSIBLE_MOVE\"}[$__rate_interval]))",
+     "legendFormat": "impossible moves",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "C",
+     "expr": "sum(rate(gateway_ws_messages_total{result=\"UNAVAILABLE\"}[$__rate_interval]))",
+     "legendFormat": "not stored",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "stored"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "impossible moves"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "not stored"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#00a888"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 7,
+   "gridPos": {
+    "x": 0,
+    "y": 12,
+    "w": 12,
+    "h": 8
+   }
+  },
+  {
+   "type": "timeseries",
    "title": "Connection attempts",
    "description": "accepted, or why it was refused",
    "datasource": {
@@ -490,10 +692,10 @@
      "sort": "desc"
     }
    },
-   "id": 6,
+   "id": 8,
    "gridPos": {
     "x": 12,
-    "y": 4,
+    "y": 12,
     "w": 12,
     "h": 8
    }
@@ -618,10 +820,10 @@
      "sort": "desc"
     }
    },
-   "id": 7,
+   "id": 9,
    "gridPos": {
     "x": 0,
-    "y": 12,
+    "y": 20,
     "w": 12,
     "h": 8
    }
@@ -730,10 +932,10 @@
      "sort": "desc"
     }
    },
-   "id": 8,
+   "id": 10,
    "gridPos": {
     "x": 12,
-    "y": 12,
+    "y": 20,
     "w": 12,
     "h": 8
    }
@@ -798,10 +1000,10 @@
      "sort": "desc"
     }
    },
-   "id": 9,
+   "id": 11,
    "gridPos": {
     "x": 0,
-    "y": 20,
+    "y": 28,
     "w": 12,
     "h": 8
    }
@@ -866,10 +1068,10 @@
      "sort": "desc"
     }
    },
-   "id": 10,
+   "id": 12,
    "gridPos": {
     "x": 12,
-    "y": 20,
+    "y": 28,
     "w": 12,
     "h": 8
    }

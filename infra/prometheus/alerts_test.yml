@@ -508,6 +508,72 @@ tests:
         alertname: GatewayRegistryFailing
         exp_alerts: []
 
+  - name: DriverLocationsNotStored fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_messages_total{instance="g:1",result="UNAVAILABLE"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DriverLocationsNotStored
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1 cannot store driver locations: these drivers are no longer found for rides'
+              action: "Is uber-redis up and below its memory limit? See location_not_stored in the gateway's log"
+
+  - name: DriverLocationsNotStored stays quiet when one write in a while times out
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_messages_total{instance="g:1",result="UNAVAILABLE"}'
+        values: '0+1x20'
+      - series: 'gateway_ws_messages_total{instance="g:1",result="ack"}'
+        values: '0+60000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DriverLocationsNotStored
+        exp_alerts: []
+
+  - name: ManyImpossibleMoves fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_messages_total{instance="g:1",result="ack"}'
+        values: '0+900x20'
+      - series: 'gateway_ws_messages_total{instance="g:1",result="IMPOSSIBLE_MOVE"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ManyImpossibleMoves
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '10% of driver positions are refused as impossible moves'
+              action: 'One driver or many? Count user_id in the location_impossible_move log lines; for many, suspect a new app release'
+
+  - name: ManyImpossibleMoves ignores a few cheats
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_messages_total{instance="g:1",result="ack"}'
+        values: '0+900x20'
+      - series: 'gateway_ws_messages_total{instance="g:1",result="IMPOSSIBLE_MOVE"}'
+        values: '0+30x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ManyImpossibleMoves
+        exp_alerts: []
+
+  - name: ManyImpossibleMoves ignores one cheat on an idle system
+    interval: 1m
+    input_series:
+      - series: 'gateway_ws_messages_total{instance="g:1",result="ack"}'
+        values: '0+1x20'
+      - series: 'gateway_ws_messages_total{instance="g:1",result="IMPOSSIBLE_MOVE"}'
+        values: '0+4x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ManyImpossibleMoves
+        exp_alerts: []
+
   # The 0.1 requests/s floor: one failed or slow call on an idle system is not
   # an incident, although it is 100% of the traffic.
   - name: EdgeErrorRateHigh ignores a lone failure
