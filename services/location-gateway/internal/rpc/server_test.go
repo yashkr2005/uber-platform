@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -316,6 +317,8 @@ func TestBadOffersAreRefused(t *testing.T) {
 
 // --- trip updates ------------------------------------------------------------------
 
+var timestamps = regexp.MustCompile(`"@timestamp":"[^"]*"`)
+
 func TestEveryTripEventReachesTheApp(t *testing.T) {
 	at := timestamppb.New(time.UnixMilli(1798254935994))
 	head := `,"event_id":"` + offerID + `","trip_id":"` + tripID + `"`
@@ -351,7 +354,8 @@ func TestEveryTripEventReachesTheApp(t *testing.T) {
 		if e.sockets.user != rider || e.sockets.text != tc.want {
 			t.Errorf("for %s:\ngot  %s\nwant %s", e.sockets.user, e.sockets.text, tc.want)
 		}
-		if strings.Contains(e.logs.String(), "4821") || strings.Contains(e.logs.String(), "Ravi") {
+		// Without the timestamps: one in a thousand has "4821" among its nanoseconds.
+		if logs := timestamps.ReplaceAllString(e.logs.String(), ""); strings.Contains(logs, "4821") || strings.Contains(logs, "Ravi") {
 			t.Fatal("the PIN or the driver's name reached the logs")
 		}
 	}

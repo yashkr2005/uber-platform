@@ -653,6 +653,14 @@ func TestAStoppingPodMovesTheAppsOneAfterTheOther(t *testing.T) {
 	for i := range clients {
 		clients[i] = e.dial(t, "driver-token")
 	}
+	// dial returns with the answer to the handshake, a moment before the pod
+	// knows the socket. One that is not known yet has nothing to lose: it is
+	// closed with 1001 at once, without a turn.
+	waitFor(t, "all sockets to be known", func() bool {
+		e.hub.mu.Lock()
+		defer e.hub.mu.Unlock()
+		return len(e.hub.conns) == apps
+	})
 	started, done := time.Now(), make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

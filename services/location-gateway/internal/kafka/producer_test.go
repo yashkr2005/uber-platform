@@ -258,6 +258,7 @@ func TestEachDriversPositionsStayInOrder(t *testing.T) {
 	closeWithin(p, 10*time.Second)
 
 	next, partition, used := map[string]int64{}, map[string]int32{}, map[int32]bool{}
+	compressed := 0
 	records := e.read(drivers * each)
 	for _, r := range records {
 		var v record
@@ -272,9 +273,16 @@ func TestEachDriversPositionsStayInOrder(t *testing.T) {
 		}
 		next[v.DriverID]++
 		partition[v.DriverID], used[r.Partition] = r.Partition, true
-		if c := r.Attrs.CompressionType(); c != 3 {
+		switch c := r.Attrs.CompressionType(); c {
+		case 3:
+			compressed++
+		case 0: // a batch of a few records, sent as it is because LZ4 would make it bigger
+		default:
 			t.Fatalf("compression %d, want 3 (LZ4)", c)
 		}
+	}
+	if compressed < len(records)/2 {
+		t.Fatalf("only %d of %d records are compressed", compressed, len(records))
 	}
 	if len(records) != drivers*each || len(used) != 12 {
 		t.Fatalf("%d records in %d partitions, want %d in 12", len(records), len(used), drivers*each)

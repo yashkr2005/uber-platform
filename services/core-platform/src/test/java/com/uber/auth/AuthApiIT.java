@@ -585,7 +585,8 @@ class AuthApiIT extends IntegrationTest {
         JsonNode tokens = json.readTree(login(phone, PASSWORD, address, null).body());
         refresh(tokens.path("refreshToken").asString());
 
-        assertThat(output.getAll())
+        // Without the timestamps: a code's six digits can appear among their nanoseconds by chance.
+        assertThat(output.getAll().replaceAll("\"@timestamp\":\"[^\"]*\"", ""))
                 .contains("otp_sent", "otp_verified", "user_registered", "user_logged_in", "login_failed")
                 .doesNotContain(phone, phone.substring(1), PASSWORD, "a wrong password", smsCode, verificationToken,
                         tokens.path("accessToken").asString(), tokens.path("refreshToken").asString(), KEYS.phonePepper());
