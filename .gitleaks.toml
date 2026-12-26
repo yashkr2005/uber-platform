@@ -1,0 +1,16 @@
+# Secret scan (make secrets-scan, and CI on every push), over the whole history.
+# Gitleaks' own rules, minus the made-up values our tests use. They are listed
+# one by one: a real secret in the same files must still fail the scan.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Made-up values in tests"
+regexTarget = "line"
+regexes = [
+  '''"0123456789abcdef0123456789abcdef"''',            # the gateway's token in its tests
+  '''\.c2lnbmF0dXJlLWJ5dGVz"''',                      # a JWT whose signature is the text "signature-bytes"
+  '''Sec-WebSocket-Key"?: "?dGhlIHNhbXBsZSBub25jZQ==''', # the sample of the WebSocket standard (RFC 6455)
+  '''Bearer forged\.jwt\.token''',
+  '''access tokens: RS256-signed''',                  # a comment
+]
