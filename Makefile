@@ -8,7 +8,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up osrm-map admin-create down ps logs check db-verify psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up osrm-map admin-create admin-password down ps logs check db-verify psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -115,34 +115,50 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e OSRM_BASE_URL=http://osrm:5000 \
 	  -e KAFKA_BROKERS=kafka:29092 \
 	  -e GATEWAY_GRPC_ADDR=location-gateway:9090 \
+	  -e MAILPIT_HOST=mailpit \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
 
-admin-create: ## Create an ops account: PHONE=+919876543210 NAME="Asha Rao" CITY=BLR (asks for a password)
-	@# There is no request that creates an admin; this runs core-platform once,
-	@# with a free port, and ends. The password is typed without being shown and
-	@# reaches the program through its environment, never a command line.
-	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' && [ -n "$$NAME" ] && [ -n "$$CITY" ] || \
-	  { echo 'Usage: make admin-create PHONE=+919876543210 NAME="Asha Rao" CITY=BLR'; exit 1; }
-	@if [ -t 0 ]; then printf 'Password (12 characters or more, not shown): '; stty -echo; fi; \
-	  read -r UBER_CREATEADMIN_PASSWORD; if [ -t 0 ]; then stty echo; echo; fi; \
-	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE" UBER_CREATEADMIN_NAME="$$NAME" UBER_CREATEADMIN_CITY="$$CITY"; \
-	  out=$$($(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis \
+# Runs core-platform once, on a free port and without its background work, and ends.
+CORE_ONCE = $(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false \
-	  -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
+	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false
+
+# Asks for a password without showing it, into UBER_CREATEADMIN_PASSWORD.
+ASK_PASSWORD = if [ -t 0 ]; then printf 'Password (12 characters or more, not shown): '; stty -echo; fi; \
+	  read -r UBER_CREATEADMIN_PASSWORD; if [ -t 0 ]; then stty echo; echo; fi
+
+admin-create: ## Create an ops account: PHONE=+919876543210 EMAIL=asha@example.com NAME="Asha Rao" CITY=BLR (asks for a password)
+	@# There is no request that creates an admin; this runs on the server only.
+	@# The password reaches the program through its environment, never a command line.
+	@# EMAIL may be left out: the code of each login then goes to the phone only.
+	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' && [ -n "$$NAME" ] && [ -n "$$CITY" ] || \
+	  { echo 'Usage: make admin-create PHONE=+919876543210 EMAIL=asha@example.com NAME="Asha Rao" CITY=BLR'; exit 1; }
+	@$(ASK_PASSWORD); \
+	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE" UBER_CREATEADMIN_EMAIL="$$EMAIL" UBER_CREATEADMIN_NAME="$$NAME" UBER_CREATEADMIN_CITY="$$CITY"; \
+	  out=$$($(CORE_ONCE) -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_EMAIL -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
 	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \
 	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in "Admin created"*) ;; *) exit 1;; esac
 
+admin-password: ## Give an ops account a new password and end all its logins: PHONE=+919876543210 (asks for the password)
+	@# "Forgotten password" with a code is for riders and drivers. For an admin that code would
+	@# be both factors at once, so an admin's password is replaced here, by whoever has the server.
+	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' || { echo 'Usage: make admin-password PHONE=+919876543210'; exit 1; }
+	@$(ASK_PASSWORD); \
+	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE"; \
+	  out=$$($(CORE_ONCE) -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_ONLYPASSWORD=true \
+	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(New password set|No password set)/p' \
+	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No password set, core-platform did not start: \1/p'); \
+	  printf '%s\n' "$${out:-No password set: core-platform did not start (is the stack up?)}"; \
+	  case "$$out" in "New password set"*) ;; *) exit 1;; esac
+
 dlt-replay: ## Send the records of a dead-letter topic back, once their problem is fixed: TOPIC=trip.events
 	@printf '%s' "$$TOPIC" | grep -Eq '^[a-z]+([.][a-z]+)*$$' || { echo "Usage: make dlt-replay TOPIC=trip.events"; exit 1; }
 	@export UBER_REPLAYDEADLETTERS="$$TOPIC"; \
-	  out=$$($(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 \
-	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false -e UBER_REPLAYDEADLETTERS \
+	  out=$$($(CORE_ONCE) -e UBER_REPLAYDEADLETTERS \
 	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | grep -E '^(Sent|Not finished)'); \
 	  echo "$${out:-Nothing sent: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in Sent*) ;; *) exit 1;; esac

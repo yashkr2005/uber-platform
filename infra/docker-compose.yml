@@ -132,6 +132,7 @@ services:
       # Topics are created explicitly by kafka-init below; a typo in a topic
       # name then fails loudly instead of silently creating a new topic.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 60000   # Default 5 min: as long as auth.otp.dispatch may keep anything
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"   # Plenty for one local broker; leaves RAM for the rest
     volumes:
       - kafka_data:/var/lib/kafka/data
@@ -166,15 +167,20 @@ services:
         # trip.events        12          7 d    (key: trip_id, written by the outbox relay)
         # trip.events.DLT    12          14 d   (same partition count as its source topic)
         # safety.alerts      12          30 d   (key: trip_id)
+        # auth.otp.dispatch  12          5 min  (key: request ID; "send this message", without the message)
         $$KT --create --if-not-exists --topic driver.location --partitions 12 --replication-factor 1 --config retention.ms=7200000
         $$KT --create --if-not-exists --topic trip.events     --partitions 12 --replication-factor 1 --config retention.ms=604800000
         $$KT --create --if-not-exists --topic trip.events.DLT --partitions 12 --replication-factor 1 --config retention.ms=1209600000
         $$KT --create --if-not-exists --topic safety.alerts   --partitions 12 --replication-factor 1 --config retention.ms=2592000000
+        $$KT --create --if-not-exists --topic auth.otp.dispatch --partitions 12 --replication-factor 1 --config retention.ms=300000
         # Kafka deletes whole files, never the one being written, and starts a
         # new one after 7 days by default: with little traffic, drivers' positions
         # would stay for a week. 30-minute files make 2 h mean at most about 2.5 h.
         # (--alter, so that topics created before this line get it too.)
         /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --alter --topic driver.location --add-config segment.ms=1800000
+        # A code is worthless after 5 minutes, and so is the record about it: 1-minute files,
+        # looked at every minute, make 5 min mean at most about 7.
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --alter --topic auth.otp.dispatch --add-config segment.ms=60000,retention.ms=300000
         echo "Kafka topics:"
         $$KT --list
     networks:

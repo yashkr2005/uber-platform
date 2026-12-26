@@ -71,13 +71,16 @@ check "keeps nothing on disk (an old snapshot would bring back signed-out sessio
 
 echo "Kafka"
 topics=$(kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null)
-for t in driver.location trip.events trip.events.DLT safety.alerts; do
+for t in driver.location trip.events trip.events.DLT safety.alerts auth.otp.dispatch; do
   check "topic $t exists" grep -qx "$t" <<<"$topics"
 done
 check "trip.events keeps 7 days and has 12 partitions" bash -c \
   "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic trip.events | grep -q 'PartitionCount: 12.*retention.ms=604800000'"
 check "driver.location forgets positions after 2 h (a new file every 30 min)" bash -c \
   "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic driver.location | grep 'PartitionCount: 12' | grep 'retention.ms=7200000' | grep -q 'segment.ms=1800000'"
+check "auth.otp.dispatch forgets after 5 min (a new file every minute, checked every minute)" bash -c \
+  "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic auth.otp.dispatch | grep 'PartitionCount: 12' | grep 'retention.ms=300000' | grep -q 'segment.ms=60000' \
+   && docker exec uber-kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep -q 'log.retention.check.interval.ms=60000'"
 check "automatic topic creation is off" bash -c \
   "docker exec uber-kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep -q 'auto.create.topics.enable=false'"
 
