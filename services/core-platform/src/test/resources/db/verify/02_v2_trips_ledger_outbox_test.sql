@@ -296,7 +296,7 @@ SELECT pg_temp.expect_true('ledger: a refund is a new reversing transaction; rid
 \warn ''
 \warn '== V2: outbox_events ========================================================'
 
--- In the app this INSERT sits in the same transaction as the trip UPDATE (Day 28).
+-- In the app this INSERT sits in the same transaction as the trip UPDATE.
 INSERT INTO outbox_events (aggregate_type, aggregate_id, event_type, topic, payload, headers)
 VALUES ('TRIP', current_setting('test.trip')::uuid, 'TripCompleted', 'trip.events',
         jsonb_build_object('trip_id', current_setting('test.trip'), 'status', 'COMPLETED', 'final_fare', 26100),

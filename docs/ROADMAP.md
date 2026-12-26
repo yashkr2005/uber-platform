@@ -1,0 +1,219 @@
+# Roadmap: Days 17–25
+
+Days 1–16 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+
+## The order, and why
+
+| Day | Topic | Needs |
+|---|---|---|
+| [17](#day-17-clean-deploys-maps-drivers) | Clean deploys, maps, drivers | – |
+| [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI | routes and online drivers (17) |
+| [19](#day-19-booking-trips-events) | Booking, trips, events | quotes (18) |
+| [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state | trips (19), drivers and routes (17) |
+| [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security | – |
+| [22](#day-22-payments-ledger-history) | Payments, ledger, history | trip events (19) |
+| [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals | the whole trip (19–22) |
+| [24](#day-24-hardening-and-security-tests) | Hardening and security tests | every endpoint (17–23) |
+| [25](#day-25-load-attacks-chaos-release) | Load, attacks, chaos, release | the hardened system (24) |
+
+Hardening comes before the load tests on purpose: encryption between services costs time, so numbers measured without it would describe a system that is never deployed.
+
+## What "done" means, every day
+
+A day is finished only when all of this is true. If something does not fit, it is reported that day, not quietly cut.
+
+1. Unit and integration tests pass against the real Postgres, Redis and Kafka, not only against fakes.
+2. Each protection is broken on purpose once, and a test notices.
+3. The feature was used live through Envoy with real accounts, and measured under load on its own.
+4. Its dependencies were stopped one by one, and it failed the way this page says.
+5. New metrics have a dashboard panel, and new alerts have a test in which they fire and one in which they stay quiet.
+6. Every new endpoint: another user's ID gives 404, unknown JSON fields change nothing, no secret or personal data is in the logs.
+7. No secret is in the files or the history. README and data-flow page are up to date.
+
+## Day 17: Clean deploys, maps, drivers
+
+**Built**
+- **Staggered reconnects:** when a gateway pod stops, it tells each app to reconnect after its own random delay, spread over the shutdown time. Apps that lose the connection without a message wait with growing, random delays.
+- **OSRM** with a map of Bengaluru, cut from a pinned OpenStreetMap extract (algorithm MLD), reachable only inside the Docker network. The port published today goes away.
+- **Route client** in core-platform: 200 ms limit, circuit breaker, a cap on calls at the same time. Without OSRM it answers with the straight line times a detour factor, marked as an estimate.
+- **Drivers:** driver sign-up with vehicle and licence, KYC queue and decisions for ops, going online and offline, suspension.
+- **Ops access:** admin endpoints only for the role ADMIN; the first admin is created by a command on the server, never through the API. Every admin action goes into an append-only audit log.
+
+**Protects against:** all apps reconnecting in the same second; a slow map service holding up requests; an unapproved or suspended driver getting rides; admin actions nobody can trace.
+
+**Done when**
+- One of two gateway pods with 3,000 sockets is stopped: every app is back on the other pod, spread over the planned time, none refused.
+- With OSRM frozen, a route answers within 250 ms.
+- A suspended driver is offline, has no socket and is in no hexagon.
+
+## Day 18: Prices, surge, caches, CI
+
+**Built**
+- **Fares** per city and vehicle tier: base, distance, time, minimum. Whole paise, never floating point.
+- **Quote tokens**, signed with HMAC-SHA256, valid for 3 minutes, usable once. They bind rider, pickup, drop, city, **vehicle tier**, currency, surge and fare.
+- **Surge** per hexagon: supply is the free drivers seen in `driver.location`, demand the number of different riders asking for a price, both over a few minutes, smoothed over neighbouring hexagons, capped, changing in small steps. 1.0x when the data is missing or old.
+- **Caches** for prices and routes: 5 s in memory, then Redis; one computation per key however many ask; expiry times spread by up to 15%.
+- **CI** on GitHub for every push: all test suites, secret scan, scan of dependencies and images for known vulnerabilities.
+
+**Protects against:** changed fares; a cheap tier's quote used for an expensive car; a quote used twice; one rider or a few fake drivers moving the surge; a stadium full of people asking for the same hexagon.
+
+**Done when**
+- Every single changed field of a quote is refused.
+- 1,000 requests at once for one cold key lead to one computation.
+- With Redis, Kafka or OSRM down, a price still comes, at 1.0x or with an estimated route.
+
+## Day 19: Booking, trips, events
+
+**Built**
+- **Booking** with a quote and an idempotency key; one active trip per rider.
+- **Trip state machine:** requested, assigned, arrived, in progress, completed, cancelled. Only legal steps, each with a version check. Cancelling by rider, driver or system with a reason; a trip nobody accepts ends by itself.
+- **Access:** every query contains the user from the token, so a trip of someone else does not exist (404).
+- **Transactional outbox:** trip change and event in one database transaction. The relay sends to Kafka in order per trip, with several copies running, retries and growing waits.
+- **Consumers** that ignore a repeated event, and dead-letter topics for the ones that can never work, with a command to replay them.
+
+**Protects against:** double taps and retried requests; two people changing one trip at once; events lost or invented when a pod dies; one bad message blocking a queue; reading other people's trips.
+
+**Done when**
+- 100 identical bookings at once create one trip.
+- The relay is killed again and again under load: every committed event arrives, in order per trip.
+- Every illegal state change is refused, tested as a complete table.
+
+## Day 20: Dispatch, ride PIN, reconnect state
+
+**Built**
+- **Search:** the rider's hexagon and its neighbours in one atomic read, only drivers who are online, approved, free, of the right tier and seen in the last 30 s.
+- **Ranking** of the ten best by driving time from OSRM.
+- **Offers** one driver at a time over gRPC: lock for 15 s, released only by its owner. Declined, timed out or offline: the next driver. Nobody left: a wider search, then a clear "no driver found".
+- **Two guards against double booking:** the lock in Redis and, because a lock can expire or be lost, a version check on driver and trip in Postgres. The second one decides.
+- **Ride PIN:** 4 random digits, stored only as HMAC, 5 attempts, used once. Shown to the rider only. If Redis loses it, the rider gets a new one, so a trip can always start.
+- **Live tracking** (Day 16) is switched on at assignment and off at the end; the stop is repeated until it is acknowledged, and running trips are started again after a Redis restart.
+- **Reconnect state:** an app that comes back gets its current trip and status in one answer, so nothing missed on the way matters.
+
+**Protects against:** one driver on two trips; two drivers for one rider; offers to phones that are gone; the wrong passenger; PIN guessing; an app showing an old state after a tunnel.
+
+**Done when**
+- Hundreds of riders book at once around a few drivers: no driver and no trip is assigned twice, also when Redis is restarted in between.
+- A whole ride runs live through two gateway pods, from quote to completion.
+
+## Day 21: Codes by SMS and email, account security
+
+**Built**
+- **Codes over Kafka:** the request answers 202 at once; one worker per channel sends. Kafka carries only a request ID and the expiry; code and address stay encrypted in Redis.
+- **Two channels, both free:** email through Mailpit locally and Brevo for real inboxes; a Telegram bot in place of SMS. A paid SMS service can be added behind the same interface. If a provider fails, the next one is tried.
+- **Email addresses** stored like phone numbers: HMAC for lookup, encrypted for sending. Phone and email are each proven with their own code.
+- **Rules:** a repeated request sends the same code after 30 s, late requests are dropped, each code is sent once per channel, only real mobile numbers are accepted, a failed request does not use up the user's quota.
+- **Accounts:** forgotten password, deleting the account, "log out everywhere", immediate end of tokens and sockets on suspension or password change, a second factor for admins.
+
+**Protects against:** a slow provider holding up sign-up; codes readable in Kafka or in logs; codes used twice; SMS fraud; a stolen token that still works after a ban; a stolen admin password.
+
+**Done when**
+- One request puts a code in the Mailpit inbox and in Telegram; with one channel down the other still arrives.
+- Kafka, Redis and the logs are searched after a test run: no code, phone number or address in readable form.
+- Old records really leave the topic after its short retention, also while new ones keep arriving.
+
+## Day 22: Payments, ledger, history
+
+**Built**
+- **Payments** started by the trip's event: one charge per trip, whatever is repeated. A simulated payment provider that answers late, twice, wrongly or not at all.
+- **Webhooks:** signature checked on the raw body, older than 5 minutes refused, each one processed once.
+- **Ledger:** charge, platform fee, tax and driver earnings as balanced entries in one transaction; refunds and cancellation fees as new entries, never as edits.
+- **Reconciliation:** a daily job compares trips, provider and ledger and reports every difference.
+- **History:** trips, receipts and earnings, page by page. **Ratings** after the trip.
+- **Read replica** for history, with a rule that a user always sees their own latest change; if the replica is down or far behind, the main database answers.
+
+**Protects against:** charging twice; forged or replayed webhooks; money that appears or disappears; rounding errors; heavy history queries slowing down bookings.
+
+**Done when**
+- Every message and every webhook delivered three times and out of order: one charge, and all accounts add up to zero.
+- With the replica stopped, history still works.
+
+## Day 23: Safety, tracing, service goals
+
+**Built**
+- **RideCheck:** leaving the route, a long stop, a possible crash. Each must last a moment before it counts, so a traffic light is no emergency. The rider is asked, ops gets an alert.
+- **Fraud signals:** the same rider and driver again and again, trips that do not move, routes that do not fit the map. They flag a case for a person and block nobody by themselves.
+- **Masked calls:** an interface with a local stand-in, since real number masking costs money.
+- **Tracing** with OpenTelemetry through Envoy, Go, Java, gRPC and Kafka: one ride is one trace in Jaeger, without personal data.
+- **Service goals** (SLOs) for booking, dispatch, live position, payment and login, with alerts on how fast the error budget is used up. Alerts for the partition runway, relay delay and dead letters.
+
+**Protects against:** nobody noticing a rider in trouble; fake rides for bonuses; long searches for the slow step; alarms that cry wolf.
+
+**Done when**
+- Recorded rides, normal and dangerous, are played back: all dangerous ones are found, no normal one is flagged.
+- One trace shows a ride from the tap to the payment.
+
+## Day 24: Hardening and security tests
+
+**Built**
+- **Images** for both services: small, not running as root, read-only file system, no shell where possible, scanned.
+- **Encryption and identity inside the network:** mTLS between core-platform and gateway, TLS for Postgres and PgBouncer, users with passwords and only the rights they need for Redis and Kafka, a database user for the app that can neither change the schema nor edit the ledger.
+- **Keys:** token signing keys and encryption keys can be changed without logging anyone out.
+- **Closed doors:** only Envoy is reachable; admin tools have logins; security headers; a production profile that refuses to start with any development shortcut.
+- **Security test suite**, run in CI: every endpoint with another user's IDs, with extra fields, with changed quotes, PINs and tokens, without a token, with the wrong role; logs, Kafka and Redis searched for secrets and personal data.
+
+**Protects against:** someone who already got into the network; one leaked password opening everything; a development shortcut in production.
+
+**Done when**
+- The whole stack starts with the production profile, and every test of Days 1–23 passes against it.
+- A new endpoint without an access test fails the build.
+
+## Day 25: Load, attacks, chaos, release
+
+**Built**
+- **Load tests** in the repository (`make load-test`): k6 for the API; our own Go client for 10,000 sockets, because k6 needs one to a few megabytes for each. Goal: 500 bookings a second and an offer to the driver within 500 ms (p99).
+- **Attacks:** random IDs, login flood, code flood, one key hit by everyone. Logged-in riders must not notice.
+- **Chaos:** kill gateway and core-platform pods during rides; pause Redis, Postgres, Kafka, OSRM, the replica and the payment provider, one after the other.
+- **Backups** of Postgres with a tested restore.
+- **Runbooks** for every alert: what it means, what to check, what to do. A final review of the code, the dependencies and this page.
+
+**Done when**
+- After every drill: no trip assigned twice, no event lost, no money missing, and the system recovers by itself.
+- A backup is restored into an empty database and the ledger still adds up.
+- Every measured number is in the README, including those that miss the goal.
+
+## Where every topic of the 47-day plan went
+
+| Topic | Was | Now |
+|---|---|---|
+| OTP over Kafka, SMS and email | 17 | 21 |
+| Staggered reconnects | 18 | 17 |
+| Spare day | 19 | gone |
+| OSRM; circuit breaker for it | 20–21 | 17 |
+| Quote tokens | 22 | 18 |
+| Surge and smoothing | 23–24 | 18 |
+| Two-level cache, one computation per key | 25 | 18 |
+| Dispatch: search, ranking, locks | 26–28 | 20 |
+| Trip state machine, access checks | 29 | 19 |
+| Outbox relay | 30 | 19 |
+| Ride PIN | 31 | 20 |
+| Dead-letter topics | 32 | 19 |
+| Payments, webhooks, ledger | 33–34 | 22 |
+| Read replica | 35 | 22 |
+| Safety, collusion, masked calls | 36–37 | 23 |
+| Tracing; service goals and alerts | 38–39 | 23 |
+| Load and attack tests, chaos | 40–45 | 25 |
+| Reconnect state | 43 | 20 |
+| Security and log audit, hardening, mTLS | 46–47 | 24 |
+| Runbooks | 47 | 25 |
+
+Needed, but without a day in any earlier plan; now scheduled:
+
+| Topic | Day |
+|---|---|
+| Driver sign-up, KYC decisions, going online, suspension, audit log | 17 |
+| CI with secret and vulnerability scans | 18 |
+| Cancelling, and ending trips nobody accepts | 19 |
+| Forgotten password, account deletion, ending tokens at once, second factor for admins | 21 |
+| Refunds, reconciliation, history, ratings | 22 |
+| Restricted database user, Redis and Kafka logins, key rotation | 24 |
+| Backups with a tested restore | 25 |
+
+Comments in the migrations `V1` and `V2` still name days of the old plan. They stay: Flyway compares a checksum of the file, so editing an applied migration would stop core-platform from starting.
+
+## What this project cannot prove
+
+- **Real SMS** costs money and in India needs a registered sender (DLT). Telegram stands in.
+- **Real payments and masked calls** need a business account. Both are simulated behind an interface.
+- **Large numbers:** everything runs on one laptop, with 4 GB of memory for Docker, load generator included. Parts are measured one by one; the results show what one copy of each service can do, not that millions of users were served.
+- **Failover of the data stores:** Redis and Kafka run as one node each. The tests show how the services behave without them, not how a cluster changes its leader.
+- **An independent audit:** the security tests are our own. Before real users, someone else must try to break in.

@@ -74,7 +74,7 @@ public class CorrelationIdFilter extends OncePerRequestFilter {
                     .log("http_request_completed");
 
             // Remove only our key: other MDC entries (e.g. trace IDs added by
-            // tracing on Day 36) belong to someone else.
+            // tracing) belong to someone else.
             MDC.remove(MDC_REQUEST_ID);
         }
     }

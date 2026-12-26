@@ -214,7 +214,7 @@ DASHBOARDS = {
         stat("Partitions missing copies", "Should be 0", "sum(kafka_topic_partition_under_replicated_partition)", width=6, bad=1),
         stat("Messages waiting", "All consumer groups together", "sum(kafka_consumergroup_lag) or vector(0)", width=6, warn=1000, bad=10000),
         stat("Topics", "Without Kafka's own", 'count(kafka_topic_partitions{topic!~"__.*"})', width=6),
-        graph("Messages written per topic", "driver.location from the Go gateway; trip.events once trips exist (Day 30)",
+        graph("Messages written per topic", "driver.location from the Go gateway; trip.events once trips exist",
               ("{{topic}}", f'sum by (topic) (rate(kafka_topic_partition_current_offset{{topic!~"__.*"}}{RATE}))'), unit="ops"),
         graph("Consumer lag", "Messages written but not yet processed; growing means the consumer is too slow or stopped",
               ("{{consumergroup}} {{topic}}", "sum by (consumergroup, topic) (kafka_consumergroup_lag)"), limit=10000)),

@@ -198,7 +198,7 @@ Rules on every socket, and the close code the app gets when it breaks one:
 
 ### Calls from core-platform (`internal/rpc`, gRPC on 9090)
 
-core-platform decides, the gateway holds the phones. So core-platform looks up a user's pod in Redis (`ws:conn`) and calls it. The contract is [`dispatch.v1`](#grpc-contracts-apiproto); the caller itself comes with dispatch (Day 26), until then `make gateway-call` plays its part.
+core-platform decides, the gateway holds the phones. So core-platform looks up a user's pod in Redis (`ws:conn`) and calls it. The contract is [`dispatch.v1`](#grpc-contracts-apiproto); the caller itself comes with dispatch (Day 20), until then `make gateway-call` plays its part.
 
 | Call | What the app gets | Answer |
 |---|---|---|
@@ -206,7 +206,7 @@ core-platform decides, the gateway holds the phones. So core-platform looks up a
 | `PushTripEvent` | `{"type":"driver_assigned","event_id":…,"trip_id":…,…}`; also `driver_arrived`, `trip_started`, `trip_completed`, `trip_cancelled`, `ride_check` | the same, without `EXPIRED` |
 | `SyncTripTracking` | the driver's position, see the next section | `acknowledged` |
 
-- **Every call needs the shared token** (`authorization: Bearer …`, `GATEWAY_GRPC_TOKEN`), and the gateway does not start without one. Otherwise anything on the internal network could show drivers false offers or follow a driver around. The token still travels unencrypted inside that network; mTLS is planned for the hardening at the end (Day 47).
+- **Every call needs the shared token** (`authorization: Bearer …`, `GATEWAY_GRPC_TOKEN`), and the gateway does not start without one. Otherwise anything on the internal network could show drivers false offers or follow a driver around. The token still travels unencrypted inside that network; mTLS comes with the hardening (Day 24).
 - **A driver never sees a dead offer.** `DELIVERED` means the offer was written to the socket, not that it waits in a queue. If `expires_at` or the caller's deadline comes first, for example behind a slow connection, the waiting offer is dropped: by then the next driver has it. An offer without `expires_at` is refused.
 - **Repeated calls are safe:** a socket shows the same `offer_id` once, and the app can ignore a repeated `event_id`.
 - **The countdown is a duration** (`expires_in_ms`), not a time of day: phone clocks are often wrong.
@@ -364,6 +364,7 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
 ## Repository layout
 
 ```
+docs/ROADMAP.md            what is still to come, day by day
 infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus
                            (rules and their tests), Alertmanager, Grafana dashboards, OSRM
 scripts/db/                migration + guardrail test runner
@@ -397,5 +398,14 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 14 | Driver locations: H3 hexagons in Redis, one Lua script per ping that moves the driver and refuses impossible moves (also after a reconnect), two alerts | Done |
 | 15 | Driver positions to Kafka: a ring in memory that loses only the oldest, in order and once per driver, LZ4, unharmed by Kafka outages; positions kept 2 h; two alerts | Done |
 | 16 | gRPC server for core-platform (ride offers, trip updates; shared token) and live tracking: the rider sees the driver from any pod, only during the trip; three alerts | Done |
-| 17 | OTP over Kafka, by SMS and email: the code request answers 202 at once and one worker per channel sends it (sealed codes, stale requests dropped, each code sent once per channel) | Planned |
-| 18+ | Staggered reconnects on deploy (18), one spare day (19), then maps and routes, quotes, dispatch, pricing, payments, SLO alerting (39); 47 days in all | Planned |
+| 17 | Clean deploys, maps, drivers: staggered reconnects, OSRM with circuit breaker and fallback, driver sign-up, KYC, going online, audit log | Planned |
+| 18 | Prices, surge, caches, CI: signed quotes used once, demand and supply per hexagon, one computation per key, scans on every push | Planned |
+| 19 | Booking, trips, events: trip state machine, access per user, transactional outbox relay, dead-letter topics | Planned |
+| 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, trip state after a reconnect | Planned |
+| 21 | Codes by SMS and email over Kafka; forgotten password, account deletion, ending tokens at once, second factor for admins | Planned |
+| 22 | Payments with signed webhooks, ledger, refunds, reconciliation; history and ratings from a read replica | Planned |
+| 23 | Safety checks and fraud signals, tracing across all services, service goals with alerts | Planned |
+| 24 | Hardening: images, mTLS and TLS, least rights for every login, key rotation, security tests for every endpoint | Planned |
+| 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
+
+What each day builds, protects against and must prove is in [docs/ROADMAP.md](docs/ROADMAP.md).
