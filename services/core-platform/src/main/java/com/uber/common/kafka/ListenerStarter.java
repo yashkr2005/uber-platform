@@ -2,7 +2,6 @@ package com.uber.common.kafka;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.context.event.EventListener;
@@ -29,7 +28,6 @@ import java.util.concurrent.TimeUnit;
  * <p>Only the first start needs help. A listener that ran once reconnects by itself.
  */
 @Component
-@ConditionalOnProperty(name = "uber.kafka.listeners-enabled", matchIfMissing = true)
 class ListenerStarter {
 
     private static final Logger log = LoggerFactory.getLogger(ListenerStarter.class);
