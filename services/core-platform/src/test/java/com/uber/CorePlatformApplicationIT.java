@@ -12,6 +12,7 @@ import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import com.uber.common.db.TripPartitionMaintenance;
 import com.uber.support.IntegrationTest;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.config.CronTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
@@ -30,6 +31,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +40,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -76,18 +79,23 @@ class CorePlatformApplicationIT extends IntegrationTest {
     // --- Flyway ---------------------------------------------------------------
 
     @Test
-    void flywayAppliedV1AndV2OnStartup() {
+    void flywayAppliedEveryMigrationOnStartup() throws Exception {
+        List<String> files = Stream.of(new PathMatchingResourcePatternResolver().getResources("classpath:db/migration/V*.sql"))
+                .map(file -> file.getFilename().substring(1, file.getFilename().indexOf("__")))
+                .sorted(Comparator.comparingInt(Integer::parseInt)).toList();
+        assertThat(files).hasSizeGreaterThanOrEqualTo(3);
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version, success FROM flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank");
-        assertThat(history).extracting(row -> row.get("version")).containsExactly("1", "2");
+        assertThat(history).extracting(row -> row.get("version").toString()).containsExactlyElementsOf(files);
         assertThat(history).allSatisfy(row -> assertThat(row.get("success")).isEqualTo(true));
 
         Integer tables = jdbc.queryForObject("""
                 SELECT count(*) FROM pg_tables
                 WHERE schemaname = 'public'
-                  AND tablename IN ('users', 'drivers', 'trips', 'ledger_transactions', 'ledger_entries', 'outbox_events')
+                  AND tablename IN ('users', 'drivers', 'trips', 'ledger_transactions', 'ledger_entries', 'outbox_events',
+                                    'admin_audit_log')
                 """, Integer.class);
-        assertThat(tables).isEqualTo(6);
+        assertThat(tables).isEqualTo(7);
 
         Integer tripPartitions = jdbc.queryForObject(
                 "SELECT count(*) FROM pg_inherits WHERE inhparent = 'trips'::regclass", Integer.class);

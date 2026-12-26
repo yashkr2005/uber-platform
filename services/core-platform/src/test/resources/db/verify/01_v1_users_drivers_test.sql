@@ -129,7 +129,7 @@ SELECT pg_temp.expect_true('drivers: APPROVED driver can go AVAILABLE',
      FROM drivers WHERE driver_id = '01940000-0000-7000-8000-000000000001'));
 
 SELECT pg_temp.expect_error('drivers: suspending a driver who is online',
-    $q$UPDATE drivers SET kyc_status = 'SUSPENDED'
+    $q$UPDATE drivers SET kyc_status = 'SUSPENDED', kyc_reason = 'complaints'
        WHERE driver_id = '01940000-0000-7000-8000-000000000001'$q$,
     'chk_drivers_online_requires_kyc');
 
