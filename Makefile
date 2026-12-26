@@ -112,6 +112,24 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
 
+admin-create: ## Create an ops account: PHONE=+919876543210 NAME="Asha Rao" CITY=BLR (asks for a password)
+	@# There is no request that creates an admin; this runs core-platform once,
+	@# with a free port, and ends. The password is typed without being shown and
+	@# reaches the program through its environment, never a command line.
+	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' && [ -n "$$NAME" ] && [ -n "$$CITY" ] || \
+	  { echo 'Usage: make admin-create PHONE=+919876543210 NAME="Asha Rao" CITY=BLR'; exit 1; }
+	@if [ -t 0 ]; then printf 'Password (12 characters or more, not shown): '; stty -echo; fi; \
+	  read -r UBER_CREATEADMIN_PASSWORD; if [ -t 0 ]; then stty echo; echo; fi; \
+	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE" UBER_CREATEADMIN_NAME="$$NAME" UBER_CREATEADMIN_CITY="$$CITY"; \
+	  out=$$($(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis \
+	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
+	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN \
+	  -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
+	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
+	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \
+	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up, and no other make command building it?)}"; \
+	  case "$$out" in "Admin created"*) ;; *) exit 1;; esac
+
 proto-lint: ## Check the .proto contracts against Buf's style rules
 	$(GO_RUN) sh -c '$(GO_TOOLS) && buf lint'
 
