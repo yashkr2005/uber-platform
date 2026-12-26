@@ -41,9 +41,11 @@ spring:
       # with its own error before Envoy gives up on it.
       connection-timeout: 2000
       # A connection from the pool is tested before use. When Postgres has just
-      # disappeared behind PgBouncer, the test gets no answer: with the default of
-      # 5 s the first 20 requests ran into Envoy's timeout. Three tries fit in 2 s.
-      validation-timeout: 700
+      # disappeared behind PgBouncer, the test gets no answer, and the next
+      # connection is tried as long as the 2 s are not over. So an answer can take
+      # both limits together, and that has to stay below Envoy's 2.5 s. Throwing a
+      # good connection away by mistake is cheap: PgBouncer keeps the one behind it.
+      validation-timeout: 400
       data-source-properties:
         # Seconds. Whoever is in the middle of a query when the server freezes
         # gives the connection back after 10 s, instead of never.
