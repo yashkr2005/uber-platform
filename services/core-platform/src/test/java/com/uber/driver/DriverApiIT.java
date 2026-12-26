@@ -323,7 +323,7 @@ class DriverApiIT extends IntegrationTest {
     @Test
     void aFrozenDatabaseIsA503BeforeEnvoyGivesUp() throws Exception {
         Account driver = api.driver();
-        Thread.sleep(600);   // the pool tests a connection again when it was unused for 0.5 s
+        api.get("/api/v1/driver", driver.token());   // so that the pool has a connection that has worked a moment ago
         POSTGRES.getDockerClient().pauseContainerCmd(POSTGRES.getContainerId()).exec();
         try {
             for (int i = 0; i < 3; i++) {
