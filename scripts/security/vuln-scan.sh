@@ -17,14 +17,17 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export PATH="$PATH:$HOME/.docker/bin"
 GRYPE=anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
-JAR=$(find services/core-platform/target -maxdepth 1 -name 'core-platform-*.jar' 2>/dev/null | head -1)
-[[ -n "$JAR" ]] || { echo "No jar in services/core-platform/target: run make core-test first" >&2; exit 1; }
+# make core-test builds in a volume, ./mvnw (as on GitHub) in the project folder.
+BUILD=$PWD/services/core-platform/target
+if docker volume inspect uber-target-core-test >/dev/null 2>&1; then BUILD=uber-target-core-test; fi
+VERSION=$(grep -A 2 '<artifactId>core-platform</artifactId>' services/core-platform/pom.xml | sed -n 's/.*<version>\(.*\)<.*/\1/p')
+JAR=/build/core-platform-$VERSION.jar
 
 # The database (4 GB unpacked) stays in a volume; Grype checks if it is of today.
 # (The Docker socket: images that are here already need no download.)
 grype() {
   docker run --rm -v uber-grype:/cache -e GRYPE_DB_CACHE_DIR=/cache -e GRYPE_CHECK_FOR_APP_UPDATE=false "${@:2}" \
-    -v "$PWD":/repo:ro -v /var/run/docker.sock:/var/run/docker.sock --user 0 -w /repo "$GRYPE" $1
+    -v "$PWD":/repo:ro -v "$BUILD":/build:ro -v /var/run/docker.sock:/var/run/docker.sock --user 0 -w /repo "$GRYPE" $1
 }
 
 # scan WHAT LEVEL: one line when it is fine, the table when it is not.

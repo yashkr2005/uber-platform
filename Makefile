@@ -12,11 +12,14 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
-# machine. Dependencies are cached in the uber-m2 volume between runs.
+# machine. Dependencies are cached in the uber-m2 volume between runs. Every command
+# builds in a folder (volume) of its own, not in services/core-platform/target: an
+# editor with a Java extension compiles into that one at the same time, and two
+# builds in one folder leave half-written classes behind.
 MAVEN_IMAGE := maven:3.9.16-eclipse-temurin-25
 CORE_DIR  := services/core-platform
 STACK_NET := uber-platform_uber-net
-MVN_RUN   := docker run --rm -v "$(CURDIR)":/repo -w /repo/$(CORE_DIR) -v uber-m2:/root/.m2
+MVN_RUN    = docker run --rm -v "$(CURDIR)":/repo -w /repo/$(CORE_DIR) -v uber-m2:/root/.m2 -v uber-target-$@:/repo/$(CORE_DIR)/target
 
 # Protobuf contracts and location-gateway (Go) run inside the official Go image.
 # Buf and the Go code generators are installed at pinned versions; downloads
@@ -130,7 +133,7 @@ admin-create: ## Create an ops account: PHONE=+919876543210 NAME="Asha Rao" CITY
 	  -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
 	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \
-	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up, and no other make command building it?)}"; \
+	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in "Admin created"*) ;; *) exit 1;; esac
 
 proto-lint: ## Check the .proto contracts against Buf's style rules
