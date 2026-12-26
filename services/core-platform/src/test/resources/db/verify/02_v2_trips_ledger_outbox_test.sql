@@ -212,7 +212,7 @@ SELECT pg_temp.expect_true('partial index: outbox relay poll uses idx_outbox_eve
     position('idx_outbox_events_pending' IN pg_temp.plan_of(
             $q$SELECT event_id FROM outbox_events
                WHERE status = 'PENDING' AND next_attempt_at <= now()
-               ORDER BY created_at LIMIT 500$q$)) > 0);
+               ORDER BY seq LIMIT 500$q$)) > 0);
 
 \warn ''
 \warn '== V2: double-entry ledger =================================================='
