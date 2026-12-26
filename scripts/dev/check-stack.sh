@@ -47,6 +47,8 @@ check "stores passwords as SCRAM-SHA-256" \
   bash -c "docker exec uber-postgres psql -U '$U' -d '$DB' -tAc 'show password_encryption' | grep -qx scram-sha-256"
 check "network login with the right password works" \
   psql_in_pg "$PW" "host=127.0.0.1 dbname=$DB user=$U" "select 1"
+check "refused rows do not end up in the log" \
+  bash -c "docker exec uber-postgres psql -U '$U' -d '$DB' -tAc 'show log_error_verbosity' | grep -qx terse"
 refuse "network login with a wrong password is rejected" \
   psql_in_pg "wrong-password" "host=127.0.0.1 dbname=$DB user=$U" "select 1"
 

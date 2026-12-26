@@ -51,6 +51,9 @@ spring:
         # gives the connection back after 10 s, instead of never.
         socketTimeout: 10
         tcpKeepAlive: true
+        # When Postgres refuses a row, it answers with the whole row, and the error with
+        # its text goes to the log: names, addresses. The message alone says which rule it was.
+        logServerErrorDetail: false
         # Shows up in pg_stat_activity, so DBAs can see who runs a query.
         ApplicationName: core-platform
 

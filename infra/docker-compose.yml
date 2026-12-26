@@ -34,6 +34,8 @@ services:
       - "wal_level=logical"             # Ready for CDC / Debezium Outbox if needed
       - "-c"
       - "hba_file=/etc/postgresql/pg_hba.conf"   # Our auth rules, mounted below
+      - "-c"
+      - "log_error_verbosity=terse"     # Else each refused row is in the log, with names and addresses
       # password_encryption defaults to scram-sha-256 in PostgreSQL 14+ (MD5 is deprecated).
     shm_size: 256mb                     # Docker's default 64 MB /dev/shm breaks parallel queries
     volumes:

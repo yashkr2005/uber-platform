@@ -43,6 +43,7 @@ import java.util.concurrent.Future;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The service as a whole: migrations, partitions, PgBouncer prepared statements,
@@ -249,6 +250,15 @@ class CorePlatformApplicationIT extends IntegrationTest {
         assertThat(line.path("error").path("message").asString()).contains("leaky-detail");
         assertThat(line.path("error").path("stack_trace").asString())
                 .contains("IllegalStateException", "FailureProbeController");
+    }
+
+    /** Postgres answers with the whole row when it refuses one, and the error goes to the log with its text. */
+    @Test
+    void aRefusedRowDoesNotTellWhoItIsAbout() {
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
+                VALUES (gen_random_uuid(), 'RIDER', 'not a hash', decode('00', 'hex'), 'Somebody Private', 'x', 'BLR')"""))
+                .rootCause().hasMessageContaining("violates check constraint").message().doesNotContain("Somebody Private", "Failing row");
     }
 
     @Test
