@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–20 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–21 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
@@ -10,7 +10,7 @@ Days 1–20 are done (see [Progress](../README.md#progress)). The rest was plann
 | [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI (done) | routes and online drivers (17) |
 | [19](#day-19-booking-trips-events) | Booking, trips, events (done) | quotes (18) |
 | [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state (done) | trips (19), drivers and routes (17) |
-| [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security | – |
+| [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security (done) | – |
 | [22](#day-22-payments-ledger-history) | Payments, ledger, history | trip events (19) |
 | [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals | the whole trip (19–22) |
 | [24](#day-24-hardening-and-security-tests) | Hardening and security tests | every endpoint (17–23) |
@@ -46,7 +46,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 **Done when**
 - One of two gateway pods with 3,000 sockets is stopped: every app is back on the other pod, spread over the planned time, none refused.
 - With OSRM frozen, a route answers within 250 ms.
-- A suspended driver is offline and in no hexagon before the admin gets the answer, and cannot go online again. The socket stays open on purpose: the app shows the reason, and nothing else works on it. Ending tokens and sockets at once needs its own mechanism, which Day 21 builds for every kind of ban.
+- A suspended driver is offline and in no hexagon before the admin gets the answer, and cannot go online again. (Its token and socket lived on until Day 21, which ends both at once for every kind of ban.)
 
 ## Day 18: Prices, surge, caches, CI
 
@@ -108,6 +108,8 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 21: Codes by SMS and email, account security
 
+**Done** on 27 December 2026. How it works is in the README: [accounts and tokens](../README.md#accounts-and-tokens-comuberauth), [messages](../README.md#messages-comuberauthmessage).
+
 **Built**
 - **Codes over Kafka:** the request answers 202 at once; one worker per channel sends. Kafka carries only a request ID and the expiry; code and address stay encrypted in Redis.
 - **Two channels, both free:** email through Mailpit locally and Brevo for real inboxes; a Telegram bot in place of SMS. A paid SMS service can be added behind the same interface. If a provider fails, the next one is tried.
@@ -121,6 +123,10 @@ A day is finished only when all of this is true. If something does not fit, it i
 - One request puts a code in the Mailpit inbox and in Telegram; with one channel down the other still arrives.
 - Kafka, Redis and the logs are searched after a test run: no code, phone number or address in readable form.
 - Old records really leave the topic after its short retention, also while new ones keep arriving.
+
+**Found on the way:** every look at a driver's history lost one database connection for good (Day 18, unnoticed because no test looked 20 times). Fixed; every integration test now checks that all connections are back, and an alert watches for it. Rows that Postgres refuses are no longer written into the logs with names in them.
+
+**Open, because it needs the user:** the Telegram bot and Brevo are tested against stand-ins only until their free logins are in `infra/.env`. Everything else works without them.
 
 ## Day 22: Payments, ledger, history
 
