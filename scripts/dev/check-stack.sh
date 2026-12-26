@@ -64,6 +64,8 @@ check "RedisBloom module works (BF.ADD / BF.EXISTS)" bash -c \
   "docker exec uber-redis redis-cli BF.ADD check:bf x >/dev/null && docker exec uber-redis redis-cli BF.EXISTS check:bf x | grep -qx 1; rc=\$?; docker exec uber-redis redis-cli DEL check:bf >/dev/null; exit \$rc"
 check "maxmemory-policy is noeviction (locks are never silently evicted)" \
   bash -c "docker exec uber-redis redis-cli CONFIG GET maxmemory-policy | grep -qx noeviction"
+check "keeps nothing on disk (an old snapshot would bring back signed-out sessions)" \
+  bash -c '[ "$(docker exec uber-redis redis-cli CONFIG GET save)" = save ]'
 
 echo "Kafka"
 topics=$(kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null)
