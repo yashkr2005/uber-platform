@@ -51,7 +51,8 @@ public class AuditLog {
         return jdbc.sql("""
                         SELECT audit_id, admin_id, action, details::text AS details, created_at FROM admin_audit_log
                         WHERE target_id = :target ORDER BY audit_id DESC LIMIT :limit""")
-                .param("target", targetId).param("limit", limit).query(Row.class).stream()
+                .param("target", targetId).param("limit", limit).query(Row.class)
+                .list().stream()   // not .stream() on the query: that one keeps its connection until somebody closes it
                 .map(r -> new Entry(r.auditId(), r.adminId(), r.action(), json.readTree(r.details()), r.createdAt()))
                 .toList();
     }

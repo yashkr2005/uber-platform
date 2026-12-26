@@ -1,8 +1,11 @@
 package com.uber.support;
 
+import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.HikariPoolMXBean;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -29,6 +32,8 @@ import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 
+import javax.sql.DataSource;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -137,6 +142,8 @@ public abstract class IntegrationTest {
     private StringRedisTemplate redisOfTheApp;
     @Autowired
     private CircuitBreaker breakerOfRedis;
+    @Autowired
+    private DataSource poolOfTheApp;
 
     /** A test that froze Redis leaves an open circuit breaker behind. It closes by itself, after a pause and a few good calls. */
     @BeforeEach
@@ -149,6 +156,16 @@ public abstract class IntegrationTest {
             }
             return breakerOfRedis.getState() == CircuitBreaker.State.CLOSED;
         });
+    }
+
+    /**
+     * A connection that nobody gives back is gone until the restart, and after 20 of them so is the service. One look
+     * at a driver's history cost one, and no test noticed: they looked less than 20 times. So every test is asked.
+     */
+    @AfterEach
+    protected void everyConnectionIsBack() throws SQLException {
+        HikariPoolMXBean pool = poolOfTheApp.unwrap(HikariDataSource.class).getHikariPoolMXBean();
+        Road.await("every database connection to be back in the pool", () -> pool.getActiveConnections() == 0);
     }
 
     protected static String pgBouncerUrl(String database) {
