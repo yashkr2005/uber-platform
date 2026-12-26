@@ -1,13 +1,13 @@
 # Roadmap: Days 17–25
 
-Days 1–17 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–18 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
 | Day | Topic | Needs |
 |---|---|---|
 | [17](#day-17-clean-deploys-maps-drivers) | Clean deploys, maps, drivers (done) | – |
-| [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI | routes and online drivers (17) |
+| [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI (done) | routes and online drivers (17) |
 | [19](#day-19-booking-trips-events) | Booking, trips, events | quotes (18) |
 | [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state | trips (19), drivers and routes (17) |
 | [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security | – |
@@ -50,11 +50,13 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 18: Prices, surge, caches, CI
 
+**Done** on 26 December 2026. How it works is in the README: [prices](../README.md#prices-comuberpricing), [routes](../README.md#routes-comuberrouting-osrm), [checks on every push](../README.md#checks-on-every-push-githubworkflows).
+
 **Built**
 - **Fares** per city and vehicle tier: base, distance, time, minimum. Whole paise, never floating point.
 - **Quote tokens**, signed with HMAC-SHA256, valid for 3 minutes, usable once. They bind rider, pickup, drop, city, **vehicle tier**, currency, surge and fare.
 - **Surge** per hexagon: supply is the free drivers seen in `driver.location`, demand the number of different riders asking for a price, both over a few minutes, smoothed over neighbouring hexagons, capped, changing in small steps. 1.0x when the data is missing or old.
-- **Caches** for prices and routes: 5 s in memory, then Redis; one computation per key however many ask; expiry times spread by up to 15%.
+- **Cache** for routes, the slow part of a price: 5 s in memory, then Redis; one computation per key and pod however many ask; expiry times spread by up to 15%. A finished price is not cached: it belongs to one rider and takes well under a millisecond once the route is known.
 - **CI** on GitHub for every push: all test suites, secret scan, scan of dependencies and images for known vulnerabilities.
 
 **Protects against:** changed fares; a cheap tier's quote used for an expensive car; a quote used twice; one rider or a few fake drivers moving the surge; a stadium full of people asking for the same hexagon.
@@ -63,6 +65,13 @@ A day is finished only when all of this is true. If something does not fit, it i
 - Every single changed field of a quote is refused.
 - 1,000 requests at once for one cold key lead to one computation.
 - With Redis, Kafka or OSRM down, a price still comes, at 1.0x or with an estimated route.
+
+**For the next days**
+- A retried booking must bring the same booking ID to `Quotes.redeem`, so that ID has to follow from the client's idempotency key (Day 19).
+- An alert for many refused quotes comes with booking, the only place that refuses them (Day 19).
+- A driver whose phone died stays "free" and counts as not heard. Many of them switch surge off, which is the safe side. Day 20 sends silent drivers offline.
+
+Days 19 and 20 are built in one go: a booking without a search for a driver leads nowhere, and an offer without a trip has nothing to offer.
 
 ## Day 19: Booking, trips, events
 

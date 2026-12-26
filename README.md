@@ -62,7 +62,7 @@ make up          # creates infra/.env with a random password, starts the stack, 
 make check       # verifies every service: logins, auth, topics, ports
 make db-verify   # runs all migrations + guardrail tests in a transaction that is rolled back
 make edge-verify # tests infra/envoy/envoy.yaml in a real Envoy against stub backends
-make core-test   # builds core-platform, runs unit tests + integration tests (real Postgres + PgBouncer)
+make core-test   # builds core-platform, runs unit + integration tests (real Postgres, PgBouncer, Redis, Kafka, OSRM)
 make core-run    # runs core-platform on the stack: API on :8080, health on :8081 (Ctrl+C stops it)
 make admin-create PHONE=+91... NAME="Asha Rao" CITY=BLR  # creates an ops account; asks for its password
 make sms-code PHONE=+91...  # shows the last code the local app "texted" to that number
@@ -73,6 +73,8 @@ make gateway-test    # gofmt check, go vet, tests with the race detector for loc
 make gateway-it      # the gateway's Redis and Kafka tests against the stack's real Redis and Kafka
 make monitoring-verify # tests every alert rule and checks the monitoring configuration
 make grafana-password  # the password for the dashboards on http://localhost:3000 (user admin)
+make secrets-scan    # Gitleaks: passwords, keys and tokens in all commits and new files
+make vuln-scan       # Grype: known vulnerabilities in core-platform's libraries and in all images
 make gateway-vuln    # govulncheck: known vulnerabilities in the gateway's Go version and modules
 make gateway-run     # runs location-gateway on the stack: sockets at ws://localhost:8000/ws/connect, health on :8091
 make gateway-call RPC=SyncTripTracking DATA='{"trip_id":"..."}'  # calls its gRPC server like core-platform does
@@ -97,6 +99,9 @@ curl -s -X POST http://localhost:8000/api/v1/auth/login -H 'Content-Type: applic
 curl -i http://localhost:8000/api/v1/users/<userId> -H 'Authorization: Bearer <accessToken>'   # 401 without a token
 curl 'http://localhost:8000/api/v1/routes?fromLat=12.9716&fromLng=77.5946&toLat=13.1989&toLng=77.7066' \
   -H 'Authorization: Bearer <accessToken>'     # {"distanceMeters":34416,"durationSeconds":2207,"estimated":false}
+# 3. ask what a trip costs: one price per kind of car (13200 = 132 rupees) and the token to book it with
+curl -s -X POST http://localhost:8000/api/v1/quotes -H 'Authorization: Bearer <accessToken>' -H 'Content-Type: application/json' \
+  -d '{"pickupLat":12.9788,"pickupLng":77.5996,"dropLat":12.9352,"dropLng":77.6245}'
 curl http://localhost:8081/actuator/health                                # {"status":"UP", "components":{"db":..., "redis":...}}
 docker logs uber-envoy 2>/dev/null | tail -1                              # Envoy's JSON line for the last request (written every 10 s)
 ```
@@ -126,8 +131,9 @@ All ports are bound to `127.0.0.1` only:
 
 ## Secrets
 
-- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password, the token core-platform presents to location-gateway), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
+- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password, the token core-platform presents to location-gateway, the key that signs prices), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
 - `infra/.env.example` documents the variables with a placeholder value.
+- Every push is searched for secrets, in the files and in the whole history (see [CI](#checks-on-every-push-githubworkflows)).
 - Docker Compose refuses to start if a required variable is missing.
 
 ## core-platform (Spring Boot 4.2, Java 25)
@@ -141,6 +147,7 @@ All ports are bound to `127.0.0.1` only:
 - **Shutdown** is graceful: on SIGTERM it waits up to 30 s for in-flight requests.
 - **A new pod warms up first:** before it reports ready it opens its connections to Redis, OSRM and Cloudflare, each with up to three tries. The first call of a new JVM is slow (over 1.5 s to Cloudflare in one of two starts measured here), and without this the first people after a deploy were told to complete a CAPTCHA they had just completed.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
+- **It starts without Redis, Kafka and OSRM.** Each feature that needs one says so when it is asked. Kafka needed help: Spring starts the listeners with the app, and a Kafka whose name cannot be found (a stopped container, a Kubernetes service without ready pods) then ends the whole start. `ListenerStarter` starts them in the background instead and tries again every 5 s.
 - **Config** has no secrets: `DB_PASSWORD` and the auth secrets come from the environment (the app refuses to start without them). The `local` profile reads `infra/.env`.
 
 ## Accounts and tokens (`com.uber.auth`)
@@ -150,7 +157,7 @@ All ports are bound to `127.0.0.1` only:
 - **Login** (`POST /api/v1/auth/login`): an unknown phone, a wrong password and a disabled account get the same 401 after the same Argon2id work, so neither the answer nor its timing reveals who has an account. After 3 failures for one phone (15 min) or 10 from one client address (10 min), the next login needs a Cloudflare Turnstile token in `X-Captcha-Token` (403 `CAPTCHA_REQUIRED` otherwise); the check times out after 1.5 s and then refuses. The client address is the real one: Envoy appends it to `X-Forwarded-For`, which Tomcat trusts from private-network proxies only.
 - **Access tokens**: RS256 JWTs valid for 15 minutes (`iss`, `aud`, `sub`, `role`, `city_id`), signed with a key from the environment and named by `kid`. The public key is at `GET /.well-known/jwks.json`: Envoy uses it to check tokens at the edge (since Day 9), the Go gateway will too. Every other endpoint requires a valid token: right key, issuer, audience, not expired.
 - **Refresh tokens** (`POST /api/v1/auth/refresh`, `/logout`): opaque, valid for 7 days of inactivity, swapped on every use. Redis keeps only a hash of the current token per session; presenting an older token of the session (a stolen copy) ends the whole session, thief included. The check-and-swap is one Lua script, so two refreshes at once cannot both swap. **Parallel refreshes:** an app waking up often refreshes two or three times at once with the same token. For 10 s after a swap, the previous token gets the *same* new token instead of counting as theft; an older token, or the previous one after 10 s, still ends the session. Redis keeps that new token only encrypted, with a key that only the previous token produces, so a copy of Redis is still useless. Apps should still refresh one at a time.
-- **Cache-penetration shield** (`GET /api/v1/users/{id}`): a RedisBloom filter of live user IDs answers "no such user" for made-up IDs without touching the cache or PostgreSQL; a "NULL" marker (60 s) absorbs the filter's rare false positives. If Redis loses the filter, lookups go to PostgreSQL and the filter is rebuilt from it in the background (one pod at a time). Counted in the metric `user.profile.lookups`, not logged.
+- **Cache-penetration shield** (`GET /api/v1/users/{id}`): a Bloom filter (in Redis) of live user IDs answers "no such user" for made-up IDs without touching the cache or PostgreSQL; a "NULL" marker (60 s) absorbs the filter's rare false positives. If Redis loses the filter, lookups go to PostgreSQL and the filter is rebuilt from it in the background (one pod at a time). Counted in the metric `user.profile.lookups`, not logged.
 - **Errors** are `application/problem+json` with a stable `code` and the `request_id`; validation errors list the fields, never the rejected values.
 - **Outages:** logins and refreshes need Redis (sessions, risk counters) and stop while it is down, with a 503 `DEPENDENCY_UNAVAILABLE` and `Retry-After: 5`. A **circuit breaker** (Resilience4j) wraps every Redis command: the first calls each wait for Redis' 500 ms command timeout, and once half of the last 10 calls (at least 5) failed it opens, so for the next 5 s every call fails in a few milliseconds without touching Redis, and request threads do not pile up waiting. Then 3 trial calls decide whether it closes again. Only connection failures and timeouts count, never a script or data error. Its state is logged (`redis_circuit_breaker_state_changed`) and exported as the metric `redis.circuit.state`. A refresh never answers 401 because of an outage, so apps keep their tokens. Requests with a valid access token keep working. The database down gives the same 503 within about 2 s, also when it is frozen and answers nothing at all; only requests that are in the middle of a query at that moment end in Envoy's 504. A bug gives a plain 500 `INTERNAL_ERROR` with no detail; the full stack trace is in the log under the same `request_id`.
 - **Logs** carry user IDs only: never phone numbers, codes, names, passwords or tokens (an integration test checks the log output).
@@ -160,14 +167,46 @@ All ports are bound to `127.0.0.1` only:
 
 `GET /api/v1/routes` answers with the road distance and the driving time between two points, for any logged-in user. [OSRM](https://project-osrm.org) knows the roads. Its map covers Bengaluru (longitude 77.30–77.90, latitude 12.70–13.35), cut from OpenStreetMap by `infra/osrm/setup-osrm.sh`.
 
-- **Always an answer within 150 ms,** plus a few milliseconds of our own. One time limit covers the whole call: connecting, waiting, reading. (A read timeout starts again with every byte; against a server that sends one byte now and then, a limit of 200 ms became 18.8 s in our test.)
+- **Always an answer within 200 ms,** plus a few milliseconds of our own: at most 50 ms for a look into Redis and 150 ms for OSRM. One time limit covers the whole call: connecting, waiting, reading. (A read timeout starts again with every byte; against a server that sends one byte now and then, a limit of 200 ms became 18.8 s in our test.)
 - **Without OSRM the answer is an estimate,** marked `"estimated": true`: a rider still gets a price. Distance = 1.3 × the straight line + 900 m (at most 1.8 ×), time = 90 s + that distance at 55 km/h. The numbers are fitted to about 7,400 real routes of this map.
 - **Circuit breaker:** after half of the recent calls failed, OSRM is left alone for a while and estimates come at once. At most 64 calls wait at the same time; more get an estimate.
+- **Cache** (`RouteCache`): 5 s in memory, then Redis for 5 minutes, less a random 0–15% so that entries do not expire together. Points are rounded to 4 decimals (about 11 m), so neighbours at one gate share an answer. However many ask for the same route at once, each pod asks OSRM once and the others wait for that answer; there is no lock across pods, because waiting for one costs more than the 12 ms it would save. Estimates are never kept: the next question tries the map again.
 - **"There is no way" is not an outage.** A point more than 1 km from any road, or two points without a connection, is 422 `NO_ROUTE`; a point outside the map 422 `OUTSIDE_SERVICE_AREA`. Without the 1 km limit OSRM moves *any* point to its nearest road: Delhi to Bengaluru airport was "Ok, 46 km".
 - **Times are for empty roads:** the map knows speed limits, not traffic.
 - **Not reachable from outside:** OSRM has no published port and no login; it runs without root rights on a read-only file system.
 - **Where people go is in no log,** only the results are counted (`route_lookups_seconds`). OSRM would write the start and end of every trip into its own log; that is switched off, and `make check` verifies it.
 - **Measured** on this Mac: 1,074 routes/s, 12 ms (median) and 73 ms (p99), with 280 MB of memory.
+
+## Prices (`com.uber.pricing`)
+
+`POST /api/v1/quotes` tells a rider what a trip costs, for every kind of car at once. That price is what the rider pays, whatever happens afterwards.
+
+```json
+{"quoteToken": "v1.eyJ…", "expiresInSeconds": 180, "currency": "INR", "surge": 1.00,
+ "options": [{"vehicleTier": "AUTO", "amount": 11400}, {"vehicleTier": "MINI", "amount": 13200}, …],
+ "distanceMeters": 7059, "durationSeconds": 675, "estimated": false}
+```
+
+- **The quote is a signed token, not a row.** It holds rider, pickup, drop, city, hexagon, currency, all fares, surge, route and expiry, signed with HMAC-SHA256 (`QUOTE_SIGNING_KEY`, at least 32 random bytes, no default: the app does not start without it). A request can choose none of these: the rider comes from the access token, the city from the pickup, and extra fields change nothing. The token is signed, not encrypted: the app can read it, but not change it.
+- **Used once, within 3 minutes.** `Quotes.redeem` is what a booking calls: 400 `QUOTE_INVALID` (changed, made up, or another rider's: the same answer), 409 `QUOTE_EXPIRED`, 400 `TIER_NOT_OFFERED`, 409 `QUOTE_ALREADY_USED`. The same booking may repeat the call after a lost answer, any other may not. The mark in Redis outlives the quote by a minute, for pods whose clocks differ. Without Redis nobody can tell whether a quote was used, so booking answers 503.
+- **Fares** (`application.yml`, per city and vehicle tier) are base + distance + time, times surge, at least the minimum, rounded to whole rupees. Integers only, in paise: a floating point number cannot hold 0.1 exactly.
+- **Surge** is calculated per H3 hexagon (0.74 km²), every 30 s, by one pod for all:
+  - *Demand:* different riders who asked for a price in the last 5 minutes. Asking ten times counts once.
+  - *Supply:* drivers who are free in Postgres **and** sent a position in the last 2 minutes (Kafka topic `driver.location`).
+  - *Both are counted around a hexagon,* not only in it: neighbours count 40%, the ring behind them 10%.
+  - *Limits:* fewer than 8 riders change nothing; at most 0.2 up or down per round; neighbours differ by at most 0.3, so nobody walks across the street for a better price; at most 2.0x, the [legal limit in India](https://www.business-standard.com/india-news/cab-aggregators-surge-pricing-rapido-uber-ola-125070200228_1.html).
+- **Missing data makes nothing expensive.** When positions stop arriving, it looks as if all drivers had gone home. So if fewer than 70% of the free drivers were heard, or the last round is over 2 minutes old, the price is the normal one, and the alert `SurgeOff` fires after 5 minutes.
+- **A price needs neither Redis nor Kafka nor OSRM:** without them it is 1.0x and the route an estimate.
+
+| Stopped or frozen | What the rider gets |
+|---|---|
+| OSRM | an estimated route, in 240 ms at most |
+| Redis | the normal price, in 210 ms at most |
+| Kafka | the surge from the last positions for up to 2 minutes, then the normal price |
+| Postgres | a price as always (surge stops being calculated, then 1.0x) |
+
+- **Where riders and drivers were is forgotten after 10 minutes.** Positions, tokens and names are in no log.
+- **Measured** on this Mac, one pod with 512 MB, 64 callers, without Envoy: 10,200 prices/s for one trip everybody asks for (median 4.7 ms, p99 30 ms), 1,780/s when every trip is a new one (median 14 ms, p99 75 ms). Through Envoy a single price took 16–26 ms, a repeated one 7–10 ms.
 
 ## Drivers (`com.uber.driver`, `com.uber.admin`)
 
@@ -335,6 +374,21 @@ key 0193f4b2-…   {"driver_id":"0193f4b2-…","city_id":"BLR","h3":"8860145b49f
 - **Measured** on this Mac: LZ4 makes the positions of a full pod 63% smaller (241 → 90 bytes; 48% with 60 drivers, whose batches are small); one gateway delivers about 118,000 positions/s to the local broker, 20 times what a full pod produces. With `uber-kafka` frozen for 18 s, every ping was acknowledged within 18 ms, and all positions arrived afterwards, once and in order.
 - **Alerts:** `PositionsNotReachingKafka` when Kafka is more than 10 s behind, which comes before any loss, and `PositionsLostForKafka`.
 
+### Socket registry (`internal/registry`, Redis)
+
+Other services must know which pod holds a user's socket: core-platform asks that pod, over gRPC, to push a ride offer down it, and another pod passes a driver's position on to it. Each pod records its sockets in Redis:
+
+```
+ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     expires after WS_REGISTRY_TTL (60 s)
+```
+
+- **Written when a socket opens, deleted when it closes,** and renewed every third of the TTL (20 s), 500 entries per round trip. A pod that crashes leaves its entries for at most 60 s, so an entry is a hint: the pod it names confirms. Readers need only the first field. The braces make the user ID the Redis Cluster hash tag, so users spread over all shards.
+- **One socket per account, newest wins.** A newer socket (the phone moved from Wi-Fi to mobile data, or a second phone) closes the older one with **4002**: at once on the same pod, at that pod's next renewal on another. "Newest" is the claim time in the entry, not whichever write reached Redis first. A first write lost in a Redis blip, a slow write arriving late, or an old entry written back after a Redis restart can never make an old socket close a live one. A claim and a renewal are the same Lua script (extend the entry if it is ours, write ours if it is missing or older, back off if it is newer), and a delete is compare-and-delete, so an old socket's cleanup never removes a newer entry. Claim times on one pod always increase; across pods this relies on NTP-synced clocks (standard on Kubernetes nodes), since a reconnect takes far longer than their drift.
+- **Redis down never costs a socket.** Every Redis call is capped at 500 ms and never retried by the client (the next renewal is the retry), so a Redis that stops answering delays a new socket's first reply by half a second at most. Sockets keep working, and their entries are written back at the first renewal after Redis answers again. Failures are logged once per 20 s with a count of the others (`ws_registry_write_failed`, `ws_registry_renew_failed`, `ws_registry_delete_failed`, and go-redis's own messages as `redis_client_message`), not once per socket. The gateway starts, and is ready, without Redis.
+- **Races are handled, not hoped away:** a socket that ends while a renewal is running does not get its entry written back, a socket replaced during a renewal is closed once, and a socket that closes right after its handshake leaves nothing behind (its entry is written before its loops start). Tests place each race exactly with hooks.
+- **On SIGTERM** every socket deletes its entry before it counts as closed, and shutdown waits for that, so dispatch stops picking a pod that is going away. Its `ws_closed` lines are all written before `ws_shutdown_complete`.
+- Tested on an in-memory Redis (miniredis) by `make gateway-test`, and on the stack's real Redis by `make gateway-it`.
+
 ## gRPC contracts (`api/proto`)
 
 One `.proto` file is the single source for both languages. location-gateway serves it (see [Calls from core-platform](#calls-from-core-platform-internalrpc-grpc-on-9090)):
@@ -385,20 +439,22 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - invalid rows are rejected (bad phone hash, rider used as driver, unbalanced ledger, …)
 - query plans use the intended indexes (partition pruning, no extra sort, index-only scans)
 
-### Socket registry (`internal/registry`, Redis)
+## Checks on every push (`.github/workflows`)
 
-Other services must know which pod holds a user's socket: core-platform asks that pod, over gRPC, to push a ride offer down it, and another pod passes a driver's position on to it. Each pod records its sockets in Redis:
+GitHub runs these for every push to `main` and every pull request; the two scans also run once a week, because new holes are found in old code. Every step is a `make` command or `mvnw verify`, so all of it runs on your machine too.
 
-```
-ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     expires after WS_REGISTRY_TTL (60 s)
-```
+| Job | What it proves |
+|---|---|
+| core-platform | unit and integration tests with real Postgres, PgBouncer, Redis, Kafka and OSRM in containers |
+| location-gateway | format, `go vet`, tests with the race detector, tests against the real Redis and Kafka |
+| Envoy, alerts, database, contracts | edge tests, alert rules, migrations and their guardrails, generated code is up to date, pods of the last version understand the new contracts |
+| Secrets | Gitleaks over all files and all commits |
+| Known vulnerabilities | `govulncheck` for the gateway, [Grype](https://github.com/anchore/grype) for core-platform's libraries (fails on High and Critical) and all images (fails on Critical) |
 
-- **Written when a socket opens, deleted when it closes,** and renewed every third of the TTL (20 s), 500 entries per round trip. A pod that crashes leaves its entries for at most 60 s, so an entry is a hint: the pod it names confirms. Readers need only the first field. The braces make the user ID the Redis Cluster hash tag, so users spread over all shards.
-- **One socket per account, newest wins.** A newer socket (the phone moved from Wi-Fi to mobile data, or a second phone) closes the older one with **4002**: at once on the same pod, at that pod's next renewal on another. "Newest" is the claim time in the entry, not whichever write reached Redis first. A first write lost in a Redis blip, a slow write arriving late, or an old entry written back after a Redis restart can never make an old socket close a live one. A claim and a renewal are the same Lua script (extend the entry if it is ours, write ours if it is missing or older, back off if it is newer), and a delete is compare-and-delete, so an old socket's cleanup never removes a newer entry. Claim times on one pod always increase; across pods this relies on NTP-synced clocks (standard on Kubernetes nodes), since a reconnect takes far longer than their drift.
-- **Redis down never costs a socket.** Every Redis call is capped at 500 ms and never retried by the client (the next renewal is the retry), so a Redis that stops answering delays a new socket's first reply by half a second at most. Sockets keep working, and their entries are written back at the first renewal after Redis answers again. Failures are logged once per 20 s with a count of the others (`ws_registry_write_failed`, `ws_registry_renew_failed`, `ws_registry_delete_failed`, and go-redis's own messages as `redis_client_message`), not once per socket. The gateway starts, and is ready, without Redis.
-- **Races are handled, not hoped away:** a socket that ends while a renewal is running does not get its entry written back, a socket replaced during a renewal is closed once, and a socket that closes right after its handshake leaves nothing behind (its entry is written before its loops start). Tests place each race exactly with hooks.
-- **On SIGTERM** every socket deletes its entry before it counts as closed, and shutdown waits for that, so dispatch stops picking a pod that is going away. Its `ws_closed` lines are all written before `ws_shutdown_complete`.
-- Tested on an in-memory Redis (miniredis) by `make gateway-test`, and on the stack's real Redis Stack by `make gateway-it`.
+- **Only findings with a fix fail:** for the others there is nothing to do. Exceptions need a reason and are in `.grype.yaml`, tied to the exact version of a package, so the next version is looked at again.
+- **Nobody else's code changes unnoticed:** actions and scanners are pinned to a checksum. A tag can be moved to other code by whoever takes over the project; that has [happened to another scanner](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23).
+- **No secret is stored on GitHub.** Each job makes random ones with `make env`, and the token GitHub gives it can only read the code.
+- **Both languages speak of the same thing:** `api/testdata/` holds one position record and a list of points with their hexagons. The Go tests prove that the gateway writes exactly that, the Java tests that core-platform reads it.
 
 ## Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)
 
@@ -409,14 +465,14 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
  Postgres, PgBouncer, 2x Redis, Kafka (through exporters)
         │  every 15 s
         ▼
-   Prometheus ──► Grafana   (6 dashboards, http://localhost:3000)
+   Prometheus ──► Grafana   (7 dashboards, http://localhost:3000)
         │  a rule is true for long enough
         ▼
    Alertmanager ──► Mailpit (mail inbox, http://localhost:8025)
 ```
 
-- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
-- **Alerts:** 28 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
+- **Alerts:** 29 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
 - **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
 - **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; three metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
 - **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
@@ -426,6 +482,7 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
 ## Repository layout
 
 ```
+.github/workflows/         tests and scans on every push; exceptions, with reasons, in .gitleaks.toml and .grype.yaml
 docs/ROADMAP.md            what is still to come, day by day
 infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus
                            (rules and their tests), Alertmanager, Grafana dashboards, OSRM
@@ -433,11 +490,13 @@ scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks, restart of containers whose configuration changed
 scripts/monitoring/        dashboard generator, checks for monitoring configuration and queries
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
+scripts/security/          scan for known vulnerabilities
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
                            httpx, server, auth, socket, registry, location, kafka, tracking, rpc, metrics), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
+api/testdata/              examples both services are tested with: a driver position, points and their hexagons
 ```
 
 ## Progress
@@ -461,7 +520,7 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 15 | Driver positions to Kafka: a ring in memory that loses only the oldest, in order and once per driver, LZ4, unharmed by Kafka outages; positions kept 2 h; two alerts | Done |
 | 16 | gRPC server for core-platform (ride offers, trip updates; shared token) and live tracking: the rider sees the driver from any pod, only during the trip; three alerts | Done |
 | 17 | Clean deploys, maps, drivers: apps move one after the other from a stopping pod, OSRM with circuit breaker and fallback, driver sign-up, KYC, going online, suspension, admins, audit log; two alerts | Done |
-| 18 | Prices, surge, caches, CI: signed quotes used once, demand and supply per hexagon, one computation per key, scans on every push | Planned |
+| 18 | Prices, surge, caches, CI: signed quotes used once, demand and supply per hexagon, one route lookup however many ask, all tests and scans on every push, newer images without known critical holes; one alert | Done |
 | 19 | Booking, trips, events: trip state machine, access per user, transactional outbox relay, dead-letter topics | Planned |
 | 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, trip state after a reconnect | Planned |
 | 21 | Codes by SMS and email over Kafka; forgotten password, account deletion, ending tokens at once, second factor for admins | Planned |
