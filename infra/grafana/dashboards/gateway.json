@@ -574,6 +574,202 @@
   },
   {
    "type": "timeseries",
+   "title": "Positions for Kafka",
+   "description": "sent; dropped: the oldest, because the buffer was full; failed: refused by Kafka, or the pod stopped first",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "sum(rate(gateway_kafka_positions_total{result=\"sent\"}[$__rate_interval]))",
+     "legendFormat": "sent",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "B",
+     "expr": "sum(rate(gateway_kafka_positions_total{result=\"dropped\"}[$__rate_interval]))",
+     "legendFormat": "dropped",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "C",
+     "expr": "sum(rate(gateway_kafka_positions_total{result=\"failed\"}[$__rate_interval]))",
+     "legendFormat": "failed",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "ops",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "sent"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "dropped"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "failed"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#00a888"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 8,
+   "gridPos": {
+    "x": 12,
+    "y": 12,
+    "w": 12,
+    "h": 8
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Kafka behind",
+   "description": "How long the oldest position that Kafka has not confirmed has been waiting, slowest pod; normally under a second",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max(gateway_kafka_behind_seconds)",
+     "legendFormat": "oldest position",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "s",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "thresholdsStyle": {
+       "mode": "dashed"
+      }
+     },
+     "color": {
+      "mode": "palette-classic"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "transparent",
+        "value": null
+       },
+       {
+        "color": "#d64545",
+        "value": 10
+       }
+      ]
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "oldest position"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": false
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 9,
+   "gridPos": {
+    "x": 0,
+    "y": 20,
+    "w": 12,
+    "h": 8
+   }
+  },
+  {
+   "type": "timeseries",
    "title": "Connection attempts",
    "description": "accepted, or why it was refused",
    "datasource": {
@@ -692,10 +888,10 @@
      "sort": "desc"
     }
    },
-   "id": 8,
+   "id": 10,
    "gridPos": {
     "x": 12,
-    "y": 12,
+    "y": 20,
     "w": 12,
     "h": 8
    }
@@ -820,10 +1016,10 @@
      "sort": "desc"
     }
    },
-   "id": 9,
+   "id": 11,
    "gridPos": {
     "x": 0,
-    "y": 20,
+    "y": 28,
     "w": 12,
     "h": 8
    }
@@ -932,10 +1128,10 @@
      "sort": "desc"
     }
    },
-   "id": 10,
+   "id": 12,
    "gridPos": {
     "x": 12,
-    "y": 20,
+    "y": 28,
     "w": 12,
     "h": 8
    }
@@ -1000,10 +1196,10 @@
      "sort": "desc"
     }
    },
-   "id": 11,
+   "id": 13,
    "gridPos": {
     "x": 0,
-    "y": 28,
+    "y": 36,
     "w": 12,
     "h": 8
    }
@@ -1068,10 +1264,10 @@
      "sort": "desc"
     }
    },
-   "id": 12,
+   "id": 14,
    "gridPos": {
     "x": 12,
-    "y": 28,
+    "y": 36,
     "w": 12,
     "h": 8
    }

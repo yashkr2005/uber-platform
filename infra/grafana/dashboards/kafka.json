@@ -249,7 +249,7 @@
   {
    "type": "timeseries",
    "title": "Messages written per topic",
-   "description": "Nothing until services publish (Day 15 on)",
+   "description": "driver.location from the Go gateway; trip.events once trips exist (Day 30)",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"

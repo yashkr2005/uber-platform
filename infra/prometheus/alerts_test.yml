@@ -534,6 +534,61 @@ tests:
         alertname: DriverLocationsNotStored
         exp_alerts: []
 
+  - name: PositionsNotReachingKafka fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_kafka_behind_seconds{instance="g:1"}'
+        values: '0.2x3 0+60x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PositionsNotReachingKafka
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1: Kafka has not taken driver positions for 4m 0s'
+              action: 'Is uber-kafka up? Drivers notice nothing, but surge pricing and route checks get no new positions'
+
+  - name: PositionsNotReachingKafka stays quiet during a short leader change
+    interval: 15s
+    input_series:
+      - series: 'gateway_kafka_behind_seconds{instance="g:1"}'
+        values: '0.2x4 12 27 0.2x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: PositionsNotReachingKafka
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PositionsNotReachingKafka
+        exp_alerts: []
+
+  - name: PositionsLostForKafka fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_kafka_positions_total{instance="g:1",result="sent"}'
+        values: '0+60000x20'
+      - series: 'gateway_kafka_positions_total{instance="g:1",result="dropped"}'
+        values: '0+50x20'
+      - series: 'gateway_kafka_positions_total{instance="g:1",result="failed"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PositionsLostForKafka
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "g:1", result: "dropped" }
+            exp_annotations:
+              summary: 'g:1 loses driver positions meant for Kafka (dropped)'
+              action: "dropped: Kafka is down or too slow for longer than the buffer lasts. failed: see kafka_positions_failed in the gateway's log (topic missing?)"
+
+  - name: PositionsLostForKafka stays quiet long after a loss
+    interval: 1m
+    input_series:
+      - series: 'gateway_kafka_positions_total{instance="g:1",result="failed"}'
+        values: '400x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PositionsLostForKafka
+        exp_alerts: []
+
   - name: ManyImpossibleMoves fires
     interval: 1m
     input_series:

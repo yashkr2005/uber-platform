@@ -194,6 +194,24 @@ groups:
           summary: "{{ $labels.instance }} cannot store driver locations: these drivers are no longer found for rides"
           action: "Is uber-redis up and below its memory limit? See location_not_stored in the gateway's log"
 
+      # Normally under a second. The gateway keeps positions in memory for a
+      # while, so this fires before anything is lost.
+      - alert: PositionsNotReachingKafka
+        expr: gateway_kafka_behind_seconds > 10
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }}: Kafka has not taken driver positions for {{ $value | humanizeDuration }}"
+          action: "Is uber-kafka up? Drivers notice nothing, but surge pricing and route checks get no new positions"
+
+      - alert: PositionsLostForKafka
+        expr: sum by (instance, result) (rate(gateway_kafka_positions_total{result=~"dropped|failed"}[2m])) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} loses driver positions meant for Kafka ({{ $labels.result }})"
+          action: "dropped: Kafka is down or too slow for longer than the buffer lasts. failed: see kafka_positions_failed in the gateway's log (topic missing?)"
+
       # A few drivers with fake GPS are normal; many at once are not cheats but
       # our fault: a broken app release, or Redis' clock.
       - alert: ManyImpossibleMoves
