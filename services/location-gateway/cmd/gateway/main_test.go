@@ -261,9 +261,13 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	if got := statusOf(t, started.WS, "/metrics"); got != 404 {
 		t.Fatalf("/metrics on the public port: %d, want 404", got)
 	}
+	const sent = `gateway_kafka_positions_total{result="sent"} 1`
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(bodyOf(t, started.Admin, "/metrics"), sent) && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond) // Kafka gets positions a moment after the app got its ack
+	}
 	body := bodyOf(t, started.Admin, "/metrics")
 	wantMetrics(t, body, "gateway_ws_connections 1", "gateway_ws_connections_max 20000", "gateway_signing_keys_loaded 1",
-		"gateway_kafka_waiting 0", "gateway_kafka_behind_seconds 0", `gateway_kafka_positions_total{result="sent"} 1`,
+		"gateway_kafka_waiting 0", "gateway_kafka_behind_seconds 0", sent,
 		`gateway_kafka_positions_total{result="dropped"} 0`,
 		`gateway_ws_handshakes_total{result="accepted"} 1`, `gateway_ws_messages_total{result="ack"} 1`)
 	if strings.Contains(body, "0193f4b2") {

@@ -23,7 +23,8 @@ import (
 //	                                check only. Gone 15 min after the last accepted ping.
 //	driver:online:{BLR}:<driver id> written by core-platform (com.uber.driver) while the driver is
 //	                                online: approved, not suspended, on duty. A token alone does not
-//	                                put anybody on the map.
+//	                                put anybody on the map. Its value is for the search for a driver
+//	                                (vehicle tier, or BUSY with a rider); here only its existence counts.
 //
 // The braces make the city the Redis Cluster hash tag: all keys of one city
 // are on one shard. A script may only touch one shard, and it needs the old

@@ -28,8 +28,11 @@
 // socket's cleanup must not erase the new entry.
 //
 // Redis being down never closes or refuses a socket. Sockets keep working,
-// entries are written back at the next renewal after Redis returns, and the
-// failure is logged at most once per renewal period, not once per socket.
+// and the failure is logged at most once per renewal period, not once per
+// socket. A Redis that restarted has forgotten everything, so each renewal
+// also leaves a marker (ws:renewed:<pod address>) and the pod looks for it
+// every 2 s: when it is gone, all entries are written back at once. Waiting
+// for the next renewal would leave drivers without offers for up to 20 s.
 package registry
 
 import (
@@ -52,6 +55,8 @@ const (
 	// RenewEvery fits three renewals into one TTL, so one or two failed
 	// rounds drop nobody.
 	RenewEvery = 20 * time.Second
+
+	checksPerRenewal = 10 // how often Run looks whether Redis lost its memory: every 2 s
 
 	callTimeout = 500 * time.Millisecond // one Redis call; a socket waits at most this long on a slow Redis
 	batchSize   = 500                    // renewals per round trip
@@ -278,18 +283,39 @@ func (r *Registry) Count() int {
 	return len(r.local)
 }
 
-// Run renews every entry each RenewEvery until ctx ends.
+// Run renews every entry each RenewEvery until ctx ends, and at once when
+// Redis has lost its memory.
 func (r *Registry) Run(ctx context.Context) {
 	tick := time.NewTicker(r.every)
 	defer tick.Stop()
+	check := time.NewTicker(r.every / checksPerRenewal)
+	defer check.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
 			r.RenewAll(ctx)
+		case <-check.C:
+			if r.forgotten(ctx) {
+				r.RenewAll(ctx)
+			}
 		}
 	}
+}
+
+func (r *Registry) marker() string { return "ws:renewed:" + r.pod }
+
+// forgotten reports whether Redis answers but does not know the last
+// renewal. No answer means nothing: the renewals report an outage.
+func (r *Registry) forgotten(ctx context.Context) bool {
+	if r.Count() == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	n, err := r.rdb.Exists(ctx, r.marker()).Result()
+	return err == nil && n == 0
 }
 
 type claim struct {
@@ -361,6 +387,10 @@ func (r *Registry) RenewAll(ctx context.Context) {
 	r.undoStale(ctx, wrote)
 	if failed > 0 {
 		r.warn("renew", fmt.Errorf("%d of %d entries not renewed", failed, len(all)))
+	} else {
+		markCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		r.rdb.Set(markCtx, r.marker(), 1, r.ttl) // if this fails, everything is renewed once more
+		cancel()
 	}
 	r.log.Debug("ws_registry_renewed", "extended", counts[extended], "written", counts[written],
 		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "failed", failed)

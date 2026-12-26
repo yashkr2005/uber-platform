@@ -219,6 +219,32 @@ func TestALostEntryIsWrittenBackAtTheNextRenewal(t *testing.T) {
 	}
 }
 
+// Found with a real restart of Redis: until the next renewal, up to 20 s
+// later, no offer reached a driver.
+func TestARestartOfRedisIsNoticedLongBeforeTheNextRenewal(t *testing.T) {
+	e := newEnv(t)
+	r := e.registry("pod-a:9090", e.addr, 30*time.Second) // renews every 10 s, looks every second
+	u := e.user()
+	r.Claim(u, "c1", never)
+	r.RenewAll(context.Background())
+	if r.forgotten(context.Background()) {
+		t.Fatal("renewed a moment ago, yet it counts as forgotten")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	e.rdb.Del(context.Background(), Key(u), r.marker()) // all that Redis knew about this pod
+	for deadline := time.Now().Add(4 * time.Second); e.get(u) == ""; time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the entry did not come back")
+		}
+	}
+	if got := e.owner(u); got != "pod-a:9090 c1" {
+		t.Fatalf("written back as %q", got)
+	}
+}
+
 // --- one socket per user ------------------------------------------------------------
 
 // The user reconnected through pod B (a new network, a new phone) while the
