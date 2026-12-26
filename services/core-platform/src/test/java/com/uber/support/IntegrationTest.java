@@ -42,6 +42,7 @@ import java.util.UUID;
                 "management.prometheus.metrics.export.enabled=true",
                 "spring.jpa.properties.hibernate.generate_statistics=true",
                 "uber.auth.captcha.timeout=500ms",
+                "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })
 @Import(IntegrationTest.TestEndpoints.class)
 public abstract class IntegrationTest {

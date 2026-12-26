@@ -107,6 +107,7 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
 	  -e SPRING_PROFILES_ACTIVE=local \
 	  -e REDIS_HOST=redis \
+	  -e OSRM_BASE_URL=http://osrm:5000 \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
