@@ -1035,3 +1035,151 @@ tests:
             exp_annotations:
               summary: 'Bookings with prices we have not signed: 0.5 per second'
               action: "Do all pods have the same QUOTE_SIGNING_KEY? If yes, somebody tries to make up prices: see http_path /api/v1/trips with status 400 in the log"
+
+  # Busy, but now and then there is a moment with few connections: nothing is lost.
+  - name: CoreDatabaseConnectionsLost
+    interval: 1m
+    input_series:
+      - series: 'hikaricp_connections_active{instance="c:1",pool="core-hikari"}'
+        values: '12x20 2 12x24 15x80'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: CoreDatabaseConnectionsLost
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: CoreDatabaseConnectionsLost
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "c:1" }
+            exp_annotations:
+              summary: 'c:1 has had 12 database connections in use without a break for over 30 minutes'
+              action: "Growing step by step: some code does not close its query (JdbcClient's stream()). A restart gives them back; spring.datasource.hikari.leak-detection-threshold=10000 logs who took them"
+
+  # Single failures all the time; then no provider for mails takes anything. SMS go on.
+  - name: CodesNotArriving
+    interval: 1m
+    input_series:
+      - series: 'auth_messages_total{instance="c:1",channel="email",result="delivered"}'
+        values: '0+20x20 400x20'
+      - series: 'auth_messages_total{instance="c:1",channel="email",result="failed"}'
+        values: '0+2x20 40+20x20'
+      - series: 'auth_messages_total{instance="c:1",channel="sms",result="delivered"}'
+        values: '0+20x40'
+      - series: 'auth_messages_total{instance="c:1",channel="sms",result="failed"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CodesNotArriving
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CodesNotArriving
+        exp_alerts:
+          - exp_labels: { severity: "critical", channel: "email" }
+            exp_annotations:
+              summary: '100 codes and notices by email were not sent in 5 minutes'
+              action: "message_provider_failed in core-platform's log names the provider and the reason. The other channel still works: only accounts without it are cut off"
+
+  - name: MessageProviderFailing
+    interval: 1m
+    input_series:
+      - series: 'auth_message_provider_errors_total{instance="c:1",channel="email",provider="brevo"}'
+        values: '0+1x20 20+10x20'
+      - series: 'auth_message_provider_errors_total{instance="c:1",channel="email",provider="mailpit"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: MessageProviderFailing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: MessageProviderFailing
+        exp_alerts:
+          - exp_labels: { severity: "warning", channel: "email", provider: "brevo" }
+            exp_annotations:
+              summary: 'brevo (email) refuses messages: 100 in 10 minutes'
+              action: "Login or key expired, quota used up (Brevo: 300 a day), or too fast (Telegram: one a second per chat)? See message_provider_failed in core-platform's log"
+
+  # A short burst is worked off; then the workers for SMS stand still.
+  - name: CodesWaiting
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="messages-sms",topic="auth.otp.dispatch",partition="0"}'
+        values: '2 90 1 2 8+2x20'
+      - series: 'kafka_consumergroup_lag{consumergroup="messages-sms",topic="auth.otp.dispatch",partition="1"}'
+        values: '0 50 0 2 8+2x20'
+      - series: 'kafka_consumergroup_lag{consumergroup="messages-email",topic="auth.otp.dispatch",partition="0"}'
+        values: '3x25'
+      - series: 'kafka_consumergroup_lag{consumergroup="trip-push",topic="trip.events",partition="0"}'
+        values: '100x25'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CodesWaiting
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: CodesWaiting
+        exp_alerts:
+          - exp_labels: { severity: "critical", consumergroup: "messages-sms" }
+            exp_annotations:
+              summary: '40 codes and notices wait to be sent (messages-sms); a code lives for 5 minutes'
+              action: "Is core-platform up, and is a provider answering slowly? Compare the time until a message is sent on the dashboard Accounts and codes"
+
+  # Limits of single addresses are everyday life. Kafka being away is not.
+  - name: CodeRequestsRefused
+    interval: 1m
+    input_series:
+      - series: 'auth_codes_requests_total{instance="c:1",purpose="phone",result="limited"}'
+        values: '0+20x30'
+      - series: 'auth_codes_requests_total{instance="c:1",purpose="phone",result="queue_down"}'
+        values: '0x10 1x5 1+6x15'
+      - series: 'auth_codes_requests_total{instance="c:1",purpose="email",result="queue_down"}'
+        values: '0x10 0x5 0+4x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CodeRequestsRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: CodeRequestsRefused
+        exp_alerts:
+          - exp_labels: { severity: "critical", result: "queue_down" }
+            exp_annotations:
+              summary: '50 requests for a code were refused in 5 minutes (queue_down)'
+              action: "queue_down: is uber-kafka up? budget_empty: more than uber.auth.otp.sends-per-minute for all users together; an attack on the budget, or real growth?"
+
+  # Forged tokens are the CAPTCHA doing its job. Cloudflare being away is not.
+  - name: CaptchaCannotBeChecked
+    interval: 1m
+    input_series:
+      - series: 'auth_captcha_checks_total{instance="c:1",result="refused"}'
+        values: '0+20x30'
+      - series: 'auth_captcha_checks_total{instance="c:1",result="unavailable"}'
+        values: '0x15 0+4x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: CaptchaCannotBeChecked
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: CaptchaCannotBeChecked
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: '20 CAPTCHA tokens could not be checked in 5 minutes'
+              action: "Nobody can sign up. See www.cloudflarestatus.com, then our own way out to challenges.cloudflare.com. Do not switch the CAPTCHA off: codes cost money"
+
+  - name: SomebodyGuessesCodes
+    interval: 1m
+    input_series:
+      - series: 'auth_codes_checks_total{instance="c:1",purpose="phone",result="right"}'
+        values: '0+300x60'
+      - series: 'auth_codes_checks_total{instance="c:1",purpose="phone",result="wrong"}'
+        values: '0+30x30 900+600x30'
+      - series: 'auth_codes_checks_total{instance="c:1",purpose="phone",result="locked"}'
+        values: '0x30 0+60x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SomebodyGuessesCodes
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SomebodyGuessesCodes
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '11.0 wrong codes per second, more than right ones'
+              action: "Each code allows five tries, so nobody gets far. Did it start with a new app release? If not, lower the limit of /api/v1/auth/ in infra/ratelimit until it stops"

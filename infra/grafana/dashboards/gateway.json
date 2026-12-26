@@ -1187,7 +1187,7 @@
   {
    "type": "timeseries",
    "title": "Closed sockets by code",
-   "description": "1001 restart, 1008 misbehaving or too slow (see the next panel), 4001 token expired, 4002 replaced, none lost",
+   "description": "1001 restart, 1008 misbehaving or too slow (see the next panel), 4001 token expired, 4002 replaced, 4003 logged out everywhere, none lost",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"

@@ -157,6 +157,17 @@ groups:
           summary: "{{ $value }} threads wait for a database connection; after 2 s they answer 503"
           action: "Look for slow queries or a transaction held open during a network call"
 
+      # A connection that is never given back. The pool shrinks one by one, and
+      # the alert above fires when the last one is gone. Even a busy service has a
+      # moment with few connections in use; here there was none for half an hour.
+      - alert: CoreDatabaseConnectionsLost
+        expr: min by (instance) (min_over_time(hikaricp_connections_active[30m])) > 5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has had {{ $value }} database connections in use without a break for over 30 minutes"
+          action: "Growing step by step: some code does not close its query (JdbcClient's stream()). A restart gives them back; spring.datasource.hikari.leak-detection-threshold=10000 logs who took them"
+
       - alert: CoreRedisBreakerOpen
         expr: redis_circuit_state > 0
         for: 1m
@@ -277,6 +288,68 @@ groups:
         annotations:
           summary: "Bookings with prices we have not signed: {{ $value | printf \"%.1f\" }} per second"
           action: "Do all pods have the same QUOTE_SIGNING_KEY? If yes, somebody tries to make up prices: see http_path /api/v1/trips with status 400 in the log"
+
+  - name: accounts
+    rules:
+      # Without codes nobody signs up, and no admin gets in.
+      - alert: CodesNotArriving
+        expr: |
+          sum by (channel) (increase(auth_messages_total{result=~"failed|late"}[5m])) > 5
+          and sum by (channel) (increase(auth_messages_total{result=~"failed|late"}[5m]))
+            / sum by (channel) (increase(auth_messages_total[5m])) > 0.2
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} codes and notices by {{ $labels.channel }} were not sent in 5 minutes"
+          action: "message_provider_failed in core-platform's log names the provider and the reason. The other channel still works: only accounts without it are cut off"
+
+      # The next provider in the list has taken over. That is the plan, but then there is no spare left.
+      - alert: MessageProviderFailing
+        expr: sum by (channel, provider) (increase(auth_message_provider_errors_total[10m])) > 20
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.provider }} ({{ $labels.channel }}) refuses messages: {{ $value | printf \"%.0f\" }} in 10 minutes"
+          action: "Login or key expired, quota used up (Brevo: 300 a day), or too fast (Telegram: one a second per chat)? See message_provider_failed in core-platform's log"
+
+      # Counts what the workers have not even read: when they stand still, the other metrics stand still too.
+      - alert: CodesWaiting
+        expr: sum by (consumergroup) (kafka_consumergroup_lag{topic="auth.otp.dispatch"}) > 20
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} codes and notices wait to be sent ({{ $labels.consumergroup }}); a code lives for 5 minutes"
+          action: "Is core-platform up, and is a provider answering slowly? Compare the time until a message is sent on the dashboard Accounts and codes"
+
+      - alert: CodeRequestsRefused
+        expr: sum by (result) (increase(auth_codes_requests_total{result=~"budget_empty|queue_down"}[5m])) > 5
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} requests for a code were refused in 5 minutes ({{ $labels.result }})"
+          action: "queue_down: is uber-kafka up? budget_empty: more than uber.auth.otp.sends-per-minute for all users together; an attack on the budget, or real growth?"
+
+      # While Cloudflare does not answer nobody passes, so nobody can sign up or reset a password.
+      - alert: CaptchaCannotBeChecked
+        expr: sum(increase(auth_captcha_checks_total{result="unavailable"}[5m])) > 5
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} CAPTCHA tokens could not be checked in 5 minutes"
+          action: "Nobody can sign up. See www.cloudflarestatus.com, then our own way out to challenges.cloudflare.com. Do not switch the CAPTCHA off: codes cost money"
+
+      # Wrong codes are typing mistakes, about one in ten. When most are wrong, somebody guesses,
+      # with many addresses at once: each code allows five tries only.
+      - alert: SomebodyGuessesCodes
+        expr: |
+          sum(rate(auth_codes_checks_total{result=~"wrong|locked"}[5m])) > 0.2
+          and sum(rate(auth_codes_checks_total{result=~"wrong|locked"}[5m]))
+            / sum(rate(auth_codes_checks_total[5m])) > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | printf \"%.1f\" }} wrong codes per second, more than right ones"
+          action: "Each code allows five tries, so nobody gets far. Did it start with a new app release? If not, lower the limit of /api/v1/auth/ in infra/ratelimit until it stops"
 
   - name: location-gateway
     rules:
