@@ -171,6 +171,11 @@ public class PhoneVerification {
         };
     }
 
+    /** True while {@link #consumeVerification} would work. Uses nothing up. */
+    public boolean isVerified(String phoneHash, String token) {
+        return token != null && token.length() <= 128 && sha256(token).equals(redis.opsForValue().get(key(phoneHash, "verified")));
+    }
+
     /** True once: when the token is the one issued for this number's phone hash and has not expired. */
     public boolean consumeVerification(String phoneHash, String token) {
         if (token == null || token.length() > 128) {

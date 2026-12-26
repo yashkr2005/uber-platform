@@ -6,27 +6,26 @@ import com.uber.auth.api.AuthDtos.OtpCheckResponse;
 import com.uber.auth.api.AuthDtos.RegisterRequest;
 import com.uber.auth.crypto.PasswordHasher;
 import com.uber.auth.crypto.PhoneNumbers;
-import com.uber.auth.crypto.PiiCipher;
 import com.uber.auth.otp.PhoneVerification;
 import com.uber.auth.risk.CaptchaVerifier;
 import com.uber.auth.risk.LoginRisk;
 import com.uber.auth.token.AccessTokens;
 import com.uber.auth.token.RefreshTokens;
 import com.uber.auth.token.RefreshTokens.Rotation;
+import com.uber.auth.user.Accounts;
+import com.uber.auth.user.Accounts.NewAccount;
+import com.uber.auth.user.Role;
 import com.uber.auth.user.UserEntity;
-import com.uber.auth.user.UserIdBloomFilter;
 import com.uber.auth.user.UserRepository;
-import com.uber.common.id.UuidV7;
 import com.uber.common.web.ApiException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
-import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Sign-up, login, token refresh and logout.
@@ -41,26 +40,24 @@ public class AuthService {
     private static final Logger log = LoggerFactory.getLogger(AuthService.class);
 
     private final UserRepository users;
+    private final Accounts accounts;
     private final PhoneNumbers phones;
-    private final PiiCipher pii;
     private final PasswordHasher passwords;
     private final AccessTokens accessTokens;
     private final RefreshTokens refreshTokens;
-    private final UserIdBloomFilter bloom;
     private final LoginRisk risk;
     private final CaptchaVerifier captcha;
     private final PhoneVerification phoneVerification;
 
-    public AuthService(UserRepository users, PhoneNumbers phones, PiiCipher pii, PasswordHasher passwords,
-                       AccessTokens accessTokens, RefreshTokens refreshTokens, UserIdBloomFilter bloom,
+    public AuthService(UserRepository users, Accounts accounts, PhoneNumbers phones, PasswordHasher passwords,
+                       AccessTokens accessTokens, RefreshTokens refreshTokens,
                        LoginRisk risk, CaptchaVerifier captcha, PhoneVerification phoneVerification) {
         this.users = users;
+        this.accounts = accounts;
         this.phones = phones;
-        this.pii = pii;
         this.passwords = passwords;
         this.accessTokens = accessTokens;
         this.refreshTokens = refreshTokens;
-        this.bloom = bloom;
         this.risk = risk;
         this.captcha = captcha;
         this.phoneVerification = phoneVerification;
@@ -75,34 +72,33 @@ public class AuthService {
         return new OtpCheckResponse(verification.token(), verification.expiresIn().toSeconds());
     }
 
+    /** Public sign-up always creates a RIDER. */
     public AuthResponse register(RegisterRequest request) {
-        String phone = normalizedPhone(request.phone());
-        String phoneHash = phones.hash(phone);
+        return register(new NewAccount(request.phone(), request.fullName(), request.password(), request.cityId()),
+                request.verificationToken(), Role.RIDER, user -> { });
+    }
+
+    /**
+     * Opens an account for a phone number the caller has proven to own, and logs in.
+     *
+     * @param role    chosen by the calling code, never read from the request
+     * @param profile what else belongs to the account; saved in the same transaction
+     */
+    public AuthResponse register(NewAccount request, String verificationToken, Role role, Consumer<UserEntity> profile) {
+        String phoneHash = phones.hash(normalizedPhone(request.phone()));
         // Ownership first: only someone who received the code learns whether the
         // number already has an account (409), so sign-up cannot list accounts.
-        if (!phoneVerification.consumeVerification(phoneHash, request.verificationToken())) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "PHONE_NOT_VERIFIED",
-                    "Verify the phone number first (POST /api/v1/auth/otp/request, then /otp/verify)");
+        if (!phoneVerification.isVerified(phoneHash, verificationToken)) {
+            throw phoneNotVerified();
         }
-        if (users.existsByPhoneHashAndDeletedAtIsNull(phoneHash)) {
-            throw new ApiException(HttpStatus.CONFLICT, "ACCOUNT_ALREADY_EXISTS", "An account with this phone number already exists");
-        }
-
-        String passwordHash = passwords.hash(request.password());
-        UUID id = UuidV7.next();
-        bloom.add(id);   // before the INSERT: a failed INSERT only leaves a harmless "maybe" in the filter
-        UserEntity user = UserEntity.newRider(id, phoneHash, pii.encrypt(phone, id), PiiCipher.KEY_VERSION,
-                request.fullName().strip(), passwordHash, request.cityId().toUpperCase(Locale.ROOT));
-        try {
-            users.saveAndFlush(user);
-        } catch (DataIntegrityViolationException e) {
-            // Two sign-ups for one phone at the same moment: the unique index decides.
-            if (String.valueOf(e.getMostSpecificCause().getMessage()).contains("uq_users_phone_hash_live")) {
-                throw new ApiException(HttpStatus.CONFLICT, "ACCOUNT_ALREADY_EXISTS", "An account with this phone number already exists");
+        UserEntity user = accounts.create(request, role, () -> {
+            // Used up only now, after everything that may answer "try again" (503
+            // when many people sign up at once): the retry needs the token.
+            if (!phoneVerification.consumeVerification(phoneHash, verificationToken)) {
+                throw phoneNotVerified();   // a second request with the same token was faster
             }
-            throw e;
-        }
-        log.atInfo().addKeyValue("user_id", id).log("user_registered");
+        }, profile);
+        log.atInfo().addKeyValue("user_id", user.getId()).addKeyValue("role", role).log("user_registered");
         return startSession(user);
     }
 
@@ -178,8 +174,12 @@ public class AuthService {
     }
 
     private static String normalizedPhone(String input) {
-        return PhoneNumbers.normalize(input).orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST,
-                "INVALID_PHONE", "Phone must be in international format with a leading +, e.g. +919876543210"));
+        return Accounts.normalizedPhone(input);
+    }
+
+    private static ApiException phoneNotVerified() {
+        return new ApiException(HttpStatus.BAD_REQUEST, "PHONE_NOT_VERIFIED",
+                "Verify the phone number first (POST /api/v1/auth/otp/request, then /otp/verify)");
     }
 
     private static ApiException invalidRefreshToken() {

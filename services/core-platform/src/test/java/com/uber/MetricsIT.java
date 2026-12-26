@@ -32,7 +32,9 @@ class MetricsIT extends IntegrationTest {
         assertThat(metrics).contains(
                 "hikaricp_connections_pending{", "hikaricp_connections_active{", "hikaricp_connections_max{",
                 "jvm_memory_used_bytes{", "jvm_gc_pause_seconds", "process_cpu_usage", "redis_circuit_state",
-                "auth_password_busy_total", "jvm_threads_virtual_pinned_seconds");
+                "auth_password_busy_total", "jvm_threads_virtual_pinned_seconds",
+                "osrm_circuit_state", "route_lookups_seconds_count{result=\"timeout\"}", "route_lookups_seconds_bucket{result=\"road\",le=\"0.25\"}",
+                "driver_presence_renewed_seconds");
         assertThat(requestLines(metrics)).as("time buckets for p95/p99, up to the 3 s limit")
                 .anyMatch(line -> line.startsWith("http_server_requests_seconds_bucket{")
                         && line.contains("uri=\"/__it/thread\"") && line.contains("le=\"3.0\""));

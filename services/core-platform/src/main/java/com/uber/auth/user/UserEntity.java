@@ -15,7 +15,7 @@ import java.util.UUID;
  * A row of the V1 {@code users} table. Hibernate only validates the mapping
  * (ddl-auto: validate); Flyway owns the table.
  *
- * <p>No setters: a user is created through {@link #newRider} and changed only by
+ * <p>No setters: a user is created through {@link Accounts} and changed only by
  * methods that mean something. created_at is filled by the database and
  * updated_at by its trigger, so neither is written from here.
  */
@@ -66,12 +66,12 @@ public class UserEntity {
         // for Hibernate
     }
 
-    /** Public sign-up always creates a RIDER: the role never comes from the request. */
-    public static UserEntity newRider(UUID id, String phoneHash, byte[] phoneEncrypted, short piiKeyVersion,
-                                      String fullName, String passwordHash, String cityId) {
+    /** The role is decided by the code that calls this, never by a request. */
+    static UserEntity create(UUID id, Role role, String phoneHash, byte[] phoneEncrypted, short piiKeyVersion,
+                             String fullName, String passwordHash, String cityId) {
         UserEntity user = new UserEntity();
         user.id = id;
-        user.role = Role.RIDER;
+        user.role = role;
         user.phoneHash = phoneHash;
         user.phoneEncrypted = phoneEncrypted;
         user.piiKeyVersion = piiKeyVersion;
