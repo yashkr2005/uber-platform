@@ -46,4 +46,7 @@ add GATEWAY_GRPC_TOKEN "$(openssl rand -hex 32)"
 # Day 18: signs prices, so that riders cannot change them.
 add QUOTE_SIGNING_KEY "$(openssl rand -base64 32)"
 
+# Day 20: the ride PINs are calculated with it.
+add RIDE_PIN_KEY "$(openssl rand -base64 32)"
+
 chmod 600 "$ENV_FILE"

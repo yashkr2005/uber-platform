@@ -49,6 +49,12 @@ public final class TestApi {
         return send(path, token, HttpRequest.newBuilder().POST(json(body)));
     }
 
+    public Answer post(String path, String token, Map<String, ?> body, Map<String, String> headers) {
+        HttpRequest.Builder request = HttpRequest.newBuilder().POST(json(body));
+        headers.forEach(request::header);
+        return send(path, token, request);
+    }
+
     public Answer put(String path, String token, Map<String, ?> body) {
         return send(path, token, HttpRequest.newBuilder().PUT(json(body)));
     }

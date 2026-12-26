@@ -24,9 +24,9 @@ import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 /**
  * Base for integration tests: the whole service against the production topology,
@@ -36,8 +36,9 @@ import java.util.UUID;
  *   app queries ──► PgBouncer (infra/pgbouncer.ini, transaction pooling) ──► PostgreSQL 16
  *   Flyway      ─────────────────────────────────────────────────────────► PostgreSQL 16
  *   app         ──► Redis (with its Bloom filter)
- *   app         ──► Kafka (topic driver.location with 12 partitions, never created by accident)
+ *   app         ──► Kafka (the topics of the stack with 12 partitions, never created by accident)
  *   app         ──► FakeTurnstile (stands in for Cloudflare)
+ *   app         ──► FakeGateway (stands in for location-gateway, over real gRPC)
  * </pre>
  */
 @SpringBootTest(
@@ -48,9 +49,10 @@ import java.util.UUID;
                 "management.prometheus.metrics.export.enabled=true",
                 "spring.jpa.properties.hibernate.generate_statistics=true",
                 "uber.auth.captcha.timeout=500ms",
+                "uber.dispatch.offer-time=2s", "uber.dispatch.offer-grace=500ms", "uber.dispatch.retry=300ms",   // nobody waits 15 s here
                 "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })
-@Import(IntegrationTest.TestEndpoints.class)
+@Import({IntegrationTest.TestEndpoints.class, Road.class})
 public abstract class IntegrationTest {
 
     protected static final String DB = "uber_core";
@@ -87,16 +89,19 @@ public abstract class IntegrationTest {
      * quarter of the memory, up in a second.
      */
     protected static final KafkaContainer KAFKA = new KafkaContainer(StackImages.of("apache/kafka").replace("kafka:", "kafka-native:"))
-            .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
+            .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
+            .withStartupAttempts(3);   // once in many runs its start script is still being written: "text file busy"
 
     protected static final FakeTurnstile TURNSTILE = FakeTurnstile.start();
+    protected static final FakeGateway GATEWAY = FakeGateway.start();
     protected static final TestKeys KEYS = TestKeys.generate();
 
     static {
         // Started once for the whole run; Testcontainers removes them when the JVM exits.
         Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA).join();
         try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            admin.createTopics(List.of(new NewTopic("driver.location", 12, (short) 1))).all().toCompletionStage().toCompletableFuture().join();
+            admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT")
+                    .map(topic -> new NewTopic(topic, 12, (short) 1)).toList()).all().toCompletionStage().toCompletableFuture().join();
         }
     }
 
@@ -112,6 +117,9 @@ public abstract class IntegrationTest {
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         registry.add("uber.pricing.quote.signing-key", KEYS::quoteKey);
+        registry.add("uber.trips.pin-key", KEYS::pinKey);
+        registry.add("uber.gateway.grpc-token", () -> FakeGateway.TOKEN);
+        registry.add("uber.gateway.address", GATEWAY::address);
         registry.add("uber.auth.jwt-private-key", KEYS::signingKeyPkcs8);
         registry.add("uber.auth.phone-pepper", KEYS::phonePepper);
         registry.add("uber.auth.pii-key", KEYS::piiKey);

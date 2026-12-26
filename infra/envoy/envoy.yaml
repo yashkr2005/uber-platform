@@ -268,8 +268,9 @@ static_resources:
                                     "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
                               host_selection_retry_max_attempts: 10   # see safe_retries below
 
-                        # IDs in /api/v1/trips/{id}/..., /api/v1/drivers/{id}/... and
-                        # /api/v1/users/{id}/... must be UUIDs. A valid one goes on like any /api/ call;
+                        # IDs in /api/v1/trips/{id}/..., /api/v1/drivers/{id}/...,
+                        # /api/v1/users/{id}/... and /api/v1/driver/offers/{id}/... must
+                        # be UUIDs. A valid one goes on like any /api/ call;
                         # anything else (abc123, 1' OR 1=1, made-up IDs from a
                         # scraper) gets 400 from Envoy, so it never costs a Redis
                         # or database lookup. Checked by RE2 route matching, not a
@@ -278,7 +279,7 @@ static_resources:
                         # resource, add it to both patterns.
                         - match:
                             safe_regex:
-                              regex: "^/api/v1/(trips|drivers|users)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(/.*)?$"
+                              regex: "^/api/v1/(trips|drivers|users|driver/offers)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(/.*)?$"
                           # &core_api names this route action so /api/ below reuses
                           # it unchanged (*core_api), instead of a copy that could drift.
                           route: &core_api
@@ -322,7 +323,7 @@ static_resources:
                                         key: envoy.filters.http.jwt_authn
                                         path: [{ key: jwt_payload }, { key: sub }]
                         - match:
-                            safe_regex: { regex: "^/api/v1/(trips|drivers|users)/[^/]+(/.*)?$" }
+                            safe_regex: { regex: "^/api/v1/(trips|drivers|users|driver/offers)/[^/]+(/.*)?$" }
                           direct_response:
                             status: 400
                             body:

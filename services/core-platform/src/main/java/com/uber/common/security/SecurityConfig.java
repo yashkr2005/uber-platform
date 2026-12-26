@@ -68,7 +68,9 @@ public class SecurityConfig {
                         // The role in the token. For admins the account is checked as well: see AdminAccess.
                         .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
                         .requestMatchers("/api/v1/driver/**").hasRole("DRIVER")
-                        .requestMatchers("/api/v1/quotes").hasRole("RIDER")
+                        .requestMatchers("/api/v1/quotes", "/api/v1/trips", "/api/v1/trips/*/pin").hasRole("RIDER")
+                        .requestMatchers("/api/v1/trips/*/arrive", "/api/v1/trips/*/start", "/api/v1/trips/*/complete").hasRole("DRIVER")
+                        // Every other trip call: the rider or the driver of that very trip (Trips checks it).
                         .anyRequest().authenticated())
                 .oauth2ResourceServer(resourceServer -> resourceServer
                         .jwt(jwt -> jwt.decoder(jwtDecoder).jwtAuthenticationConverter(roleFromClaim()))

@@ -144,7 +144,7 @@ class SurgeIT extends IntegrationTest {
         assertThat(meters.get("surge.active").tag("city", CITY).gauge().value()).isEqualTo(1);
         assertThat(meters.get("surge.max").tag("city", CITY).gauge().value()).isEqualTo(1.6);
         assertThat(meters.get("surge.hexagons").tag("city", CITY).gauge().value()).isGreaterThan(1);
-        assertThat(quotes.redeem(before.token(), early, VehicleTier.MINI, UUID.randomUUID()).amounts()).isEqualTo(before.quote().amounts());
+        assertThat(quotes.check(before.token(), early, VehicleTier.MINI).amounts()).isEqualTo(before.quote().amounts());
 
         TestApi api = new TestApi(port, redis);
         Answer answer = api.post("/api/v1/quotes", api.rider().token(), Map.of("pickupLat", STADIUM.lat(), "pickupLng", STADIUM.lng(),

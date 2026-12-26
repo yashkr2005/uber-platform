@@ -1,6 +1,8 @@
 package com.uber.pricing;
 
 import com.uber.common.web.ApiException;
+import com.uber.pricing.surge.CalmCity;
+import com.uber.pricing.surge.Surge;
 import com.uber.routing.GeoPoint;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
@@ -23,9 +25,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -44,6 +43,8 @@ class QuoteApiIT extends IntegrationTest {
     JsonMapper json;
     @Autowired
     StringRedisTemplate redis;
+    @Autowired
+    Surge surge;
     @Value("${local.server.port}")
     int port;
 
@@ -52,6 +53,7 @@ class QuoteApiIT extends IntegrationTest {
     @BeforeEach
     void setUp() {
         api = new TestApi(port, redis);
+        CalmCity.everythingAtTheNormalPrice(redis, surge);
     }
 
     @Test
@@ -75,11 +77,11 @@ class QuoteApiIT extends IntegrationTest {
         assertThat(tiers).containsExactly("AUTO", "MINI", "SEDAN", "XL", "PREMIER");
         assertThat(amounts).isSorted().allMatch(a -> a % 100 == 0 && a > 30_000 && a < 200_000);
 
-        Quote redeemed = quotes.redeem(q.path("quoteToken").asString(), rider.id(), VehicleTier.MINI, UUID.randomUUID());
-        assertThat(redeemed.amounts()).containsEntry(VehicleTier.MINI, amounts.get(1)).hasSize(5);
-        assertThat(redeemed.riderId()).isEqualTo(rider.id());
-        assertThat(redeemed.pickup()).isEqualTo(MG_ROAD);
-        assertThat(redeemed.cityId()).isEqualTo("BLR");
+        Quote checked = quotes.check(q.path("quoteToken").asString(), rider.id(), VehicleTier.MINI);
+        assertThat(checked.amounts()).containsEntry(VehicleTier.MINI, amounts.get(1)).hasSize(5);
+        assertThat(checked.riderId()).isEqualTo(rider.id());
+        assertThat(checked.pickup()).isEqualTo(MG_ROAD);
+        assertThat(checked.cityId()).isEqualTo("BLR");
     }
 
     /** Whoever asks, the city and the price come from us. */
@@ -89,8 +91,7 @@ class QuoteApiIT extends IntegrationTest {
         Map<String, Object> body = body();
         body.putAll(Map.of("cityId", "DEL", "riderId", UUID.randomUUID().toString(), "surge", 0.1, "amount", 1, "currency", "IDR",
                 "surgePercent", 10, "expiresAtMs", Long.MAX_VALUE));
-        Quote quote = quotes.redeem(ask(rider.token(), body).body().path("quoteToken").asString(), rider.id(), VehicleTier.AUTO,
-                UUID.randomUUID());
+        Quote quote = quotes.check(ask(rider.token(), body).body().path("quoteToken").asString(), rider.id(), VehicleTier.AUTO);
         assertThat(quote.cityId()).isEqualTo("BLR");
         assertThat(quote.currency()).isEqualTo("INR");
         assertThat(quote.surgePercent()).isEqualTo(100);
@@ -138,10 +139,10 @@ class QuoteApiIT extends IntegrationTest {
         String cheaper = new String(Base64.getUrlDecoder().decode(parts[1]))
                 .replace("\"AUTO\":" + signed.quote().amounts().get(VehicleTier.AUTO), "\"AUTO\":100");
         String forged = "v1." + Base64.getUrlEncoder().withoutPadding().encodeToString(cheaper.getBytes()) + "." + parts[2];
-        refused("QUOTE_INVALID", 400, forged, rider, VehicleTier.AUTO, UUID.randomUUID());
-        refused("QUOTE_INVALID", 400, signed.token(), UUID.randomUUID(), VehicleTier.AUTO, UUID.randomUUID());
-        refused("QUOTE_INVALID", 400, null, rider, VehicleTier.AUTO, UUID.randomUUID());
-        assertThat(quotes.redeem(signed.token(), rider, VehicleTier.AUTO, UUID.randomUUID())).as("none of it used it up").isEqualTo(signed.quote());
+        refused("QUOTE_INVALID", 400, forged, rider, VehicleTier.AUTO);
+        refused("QUOTE_INVALID", 400, signed.token(), UUID.randomUUID(), VehicleTier.AUTO);
+        refused("QUOTE_INVALID", 400, null, rider, VehicleTier.AUTO);
+        assertThat(quotes.check(signed.token(), rider, VehicleTier.AUTO)).as("none of it used it up").isEqualTo(signed.quote());
     }
 
     @Test
@@ -149,10 +150,10 @@ class QuoteApiIT extends IntegrationTest {
         UUID rider = UUID.randomUUID();
         QuoteTokens ours = new QuoteTokens(pricing.quote().signingKey(), json);
         long now = System.currentTimeMillis();
-        refused("QUOTE_EXPIRED", 409, ours.sign(quote(rider, now - 1)), rider, VehicleTier.MINI, UUID.randomUUID());
+        refused("QUOTE_EXPIRED", 409, ours.sign(quote(rider, now - 1)), rider, VehicleTier.MINI);
         String valid = ours.sign(quote(rider, now + 60_000));
-        refused("TIER_NOT_OFFERED", 400, valid, rider, VehicleTier.PREMIER, UUID.randomUUID());
-        assertThat(quotes.redeem(valid, rider, VehicleTier.MINI, UUID.randomUUID()).amounts()).containsEntry(VehicleTier.MINI, 10_000L);
+        refused("TIER_NOT_OFFERED", 400, valid, rider, VehicleTier.PREMIER);
+        assertThat(quotes.check(valid, rider, VehicleTier.MINI).amounts()).containsEntry(VehicleTier.MINI, 10_000L);
     }
 
     private static Quote quote(UUID rider, long expiresAtMs) {
@@ -160,47 +161,11 @@ class QuoteApiIT extends IntegrationTest {
                 new EnumMap<>(Map.of(VehicleTier.MINI, 10_000L)), 100, 1000, 100, false, expiresAtMs);
     }
 
-    /** Fifty phones with one screenshot: one booking. That booking may ask again when its answer got lost. */
+    /** A price needs no Redis, and neither does the check when it comes back with a booking. */
     @Test
-    void aQuoteWorksForOneBooking() throws Exception {
-        UUID rider = UUID.randomUUID();
-        String token = quotes.create(rider, MG_ROAD, AIRPORT).token();
-        List<Future<UUID>> tries = new ArrayList<>();
-        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            for (int i = 0; i < 50; i++) {
-                tries.add(pool.submit(() -> {
-                    UUID booking = UUID.randomUUID();
-                    try {
-                        quotes.redeem(token, rider, VehicleTier.MINI, booking);
-                        return booking;
-                    } catch (ApiException e) {
-                        assertThat(e.code()).isEqualTo("QUOTE_ALREADY_USED");
-                        return null;
-                    }
-                }));
-            }
-        }
-        List<UUID> booked = new ArrayList<>();
-        for (Future<UUID> t : tries) {
-            if (t.get() != null) {
-                booked.add(t.get());
-            }
-        }
-        assertThat(booked).hasSize(1);
-        assertThat(quotes.redeem(token, rider, VehicleTier.MINI, booked.getFirst())).isNotNull();
-        refused("QUOTE_ALREADY_USED", 409, token, rider, VehicleTier.MINI, UUID.randomUUID());
-
-        String key = redis.keys("quote:used:*").stream().filter(k -> booked.getFirst().toString().equals(redis.opsForValue().get(k)))
-                .findFirst().orElseThrow();
-        assertThat(redis.getExpire(key)).as("remembered longer than the quote lives").isBetween(200L, 240L);
-    }
-
-    /** A price needs no Redis. Using one up does: without it nobody knows whether it was used before. */
-    @Test
-    void whileRedisIsFrozenPricesComeAndBookingsWait() {
+    void whileRedisIsFrozenPricesStillCome() {
         Account rider = api.rider();
         String token = quotes.create(rider.id(), MG_ROAD, AIRPORT).token();
-        UUID booking = UUID.randomUUID();
         REDIS.getDockerClient().pauseContainerCmd(REDIS.getContainerId()).exec();
         try {
             for (int i = 0; i < 8; i++) {
@@ -210,15 +175,11 @@ class QuoteApiIT extends IntegrationTest {
                 assertThat(ask(rider.token(), body).status()).isEqualTo(200);
                 assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(1));
             }
-            assertThatThrownBy(() -> quotes.redeem(token, rider.id(), VehicleTier.MINI, booking))
-                    .as("503, see ApiExceptionHandler").isInstanceOf(DataAccessException.class);
+            assertThat(quotes.check(token, rider.id(), VehicleTier.MINI)).isNotNull();
         } finally {
             REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
         }
         awaitRedis();
-        // Redis had received the call and carried it out after waking up, so the quote may be used: by this booking.
-        assertThat(quotes.redeem(token, rider.id(), VehicleTier.MINI, booking)).as("the same booking tries again").isNotNull();
-        refused("QUOTE_ALREADY_USED", 409, token, rider.id(), VehicleTier.MINI, UUID.randomUUID());
     }
 
     private void awaitRedis() {
@@ -240,8 +201,8 @@ class QuoteApiIT extends IntegrationTest {
         }
     }
 
-    private void refused(String code, int status, String token, UUID rider, VehicleTier tier, UUID booking) {
-        assertThatThrownBy(() -> quotes.redeem(token, rider, tier, booking)).isInstanceOfSatisfying(ApiException.class, e -> {
+    private void refused(String code, int status, String token, UUID rider, VehicleTier tier) {
+        assertThatThrownBy(() -> quotes.check(token, rider, tier)).isInstanceOfSatisfying(ApiException.class, e -> {
             assertThat(e.code()).isEqualTo(code);
             assertThat(e.status().value()).isEqualTo(status);
         });

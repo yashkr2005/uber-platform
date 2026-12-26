@@ -152,6 +152,7 @@ func checkTraffic() {
 		"/api/v1/trips/" + uuid7,
 		"/api/v1/trips/" + strings.ToUpper(uuid7),
 		"/api/v1/trips/" + uuid7 + "/cancel",
+		"/api/v1/driver/offers/" + uuid7 + "/accept",
 		"/api/v1/drivers/" + uuid7 + "?expand=vehicle",
 		"/api/v1/users/" + uuid7,
 		"/api/v1/trips",
@@ -161,6 +162,7 @@ func checkTraffic() {
 	}
 	for _, path := range []string{
 		"/api/v1/trips/not-a-uuid",
+		"/api/v1/driver/offers/not-a-uuid/accept",
 		"/api/v1/trips/1%27%20OR%201=1",
 		"/api/v1/drivers/abc123",
 		"/api/v1/users/42",

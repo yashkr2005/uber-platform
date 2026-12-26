@@ -19,13 +19,14 @@ import java.util.Base64;
  * plus a way to sign tokens with any claims: expired, wrong audience, or signed
  * by a key the app does not trust.
  */
-public record TestKeys(KeyPair signing, KeyPair stranger, String phonePepper, String piiKey, String quoteKey) {
+public record TestKeys(KeyPair signing, KeyPair stranger, String phonePepper, String piiKey, String quoteKey, String pinKey) {
 
     public static TestKeys generate() {
         try {
             KeyPairGenerator rsa = KeyPairGenerator.getInstance("RSA");
             rsa.initialize(2048);
-            return new TestKeys(rsa.generateKeyPair(), rsa.generateKeyPair(), randomBase64(32), randomBase64(32), randomBase64(32));
+            return new TestKeys(rsa.generateKeyPair(), rsa.generateKeyPair(), randomBase64(32), randomBase64(32), randomBase64(32),
+                    randomBase64(32));
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }

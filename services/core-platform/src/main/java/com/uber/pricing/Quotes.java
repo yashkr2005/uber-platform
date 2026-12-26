@@ -11,12 +11,10 @@ import com.uber.routing.Route;
 import com.uber.routing.Routes;
 import com.uber.routing.RoutingProperties;
 import io.micrometer.core.instrument.MeterRegistry;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.time.Duration;
 import java.util.EnumMap;
 import java.util.Map;
 import java.util.UUID;
@@ -27,13 +25,10 @@ import java.util.UUID;
  * neither the rider nor a surge that changes meanwhile can alter it.
  *
  * <p>Needs neither Redis nor Kafka nor the map service: without them the surge is
- * 1.0x and the distance an estimate. Only {@link #redeem} needs Redis.
+ * 1.0x and the distance an estimate.
  */
 @Service
 public class Quotes {
-
-    /** The mark "used" outlives the quote, in case the clocks of two pods differ. */
-    private static final Duration CLOCK_MARGIN = Duration.ofMinutes(1);
 
     private final PricingProperties properties;
     private final Routes routes;
@@ -41,11 +36,10 @@ public class Quotes {
     private final Surge surge;
     private final RiderDemand demand;
     private final QuoteTokens tokens;
-    private final StringRedisTemplate redis;
     private final MeterRegistry meters;
 
     public Quotes(PricingProperties properties, RoutingProperties routing, Routes routes, Hexagons hexagons, Surge surge,
-                  RiderDemand demand, JsonMapper json, StringRedisTemplate redis, MeterRegistry meters) {
+                  RiderDemand demand, JsonMapper json, MeterRegistry meters) {
         if (!properties.cities().containsKey(routing.city())) {
             throw new IllegalStateException("uber.pricing.cities has no fares for " + routing.city() + ", the city of the map");
         }
@@ -55,10 +49,9 @@ public class Quotes {
         this.surge = surge;
         this.demand = demand;
         this.tokens = new QuoteTokens(properties.quote().signingKey(), json);
-        this.redis = redis;
         this.meters = meters;
-        for (String result : new String[]{"ok", "expired", "used", "invalid"}) {
-            meters.counter("pricing.quotes.redeemed", "result", result);
+        for (String result : new String[]{"ok", "expired", "invalid"}) {
+            meters.counter("pricing.quotes.checked", "result", result);
         }
         meters.counter("pricing.quotes", "surge", "yes");
         meters.counter("pricing.quotes", "surge", "no");
@@ -87,18 +80,14 @@ public class Quotes {
     }
 
     /**
-     * Checks a token that came back with a booking and uses it up. The same
-     * booking may do this again (a retry after a lost answer), any other may not.
-     *
-     * <p>Without Redis this fails with 503: nobody could tell whether the quote
-     * was used already. After a 503 it may be used, by this booking: Redis can
-     * carry out a call whose answer came too late. So a retry has to bring the
-     * same booking ID.
+     * Checks a token that came back with a booking. That a quote is used only once
+     * is checked by the booking itself, with a unique column in Postgres: a mark in
+     * Redis would be forgotten with every restart of Redis.
      *
      * @throws ApiException 400 QUOTE_INVALID (changed, made up, or another rider's), 409 QUOTE_EXPIRED,
-     *                      400 TIER_NOT_OFFERED, 409 QUOTE_ALREADY_USED
+     *                      400 TIER_NOT_OFFERED
      */
-    public Quote redeem(String token, UUID riderId, VehicleTier tier, UUID bookingId) {
+    public Quote check(String token, UUID riderId, VehicleTier tier) {
         Quote quote;
         try {
             quote = tokens.read(token);
@@ -106,30 +95,21 @@ public class Quotes {
                 throw QuoteTokens.invalid();   // the same answer: it does not confirm that somebody else has this quote
             }
         } catch (ApiException e) {
-            redeemed("invalid");
+            checked("invalid");
             throw e;
         }
-        long remaining = quote.expiresAtMs() - System.currentTimeMillis();
-        if (remaining <= 0) {
-            redeemed("expired");
+        if (quote.expiresAtMs() <= System.currentTimeMillis()) {
+            checked("expired");
             throw new ApiException(HttpStatus.CONFLICT, "QUOTE_EXPIRED", "This price has expired; ask for a new one");
         }
         if (!quote.amounts().containsKey(tier)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "TIER_NOT_OFFERED", "This price does not cover that kind of car");
         }
-        String key = "quote:used:" + quote.id();
-        String booking = bookingId.toString();
-        boolean first = Boolean.TRUE.equals(redis.opsForValue()
-                .setIfAbsent(key, booking, Duration.ofMillis(remaining).plus(CLOCK_MARGIN)));
-        if (!first && !booking.equals(redis.opsForValue().get(key))) {
-            redeemed("used");
-            throw new ApiException(HttpStatus.CONFLICT, "QUOTE_ALREADY_USED", "This price was used for another booking; ask for a new one");
-        }
-        redeemed("ok");
+        checked("ok");
         return quote;
     }
 
-    private void redeemed(String result) {
-        meters.counter("pricing.quotes.redeemed", "result", result).increment();
+    private void checked(String result) {
+        meters.counter("pricing.quotes.checked", "result", result).increment();
     }
 }

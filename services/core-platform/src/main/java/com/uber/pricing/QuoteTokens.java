@@ -1,14 +1,12 @@
 package com.uber.pricing;
 
+import com.uber.common.crypto.HmacKey;
 import com.uber.common.web.ApiException;
 import org.springframework.http.HttpStatus;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.Base64;
 
@@ -29,26 +27,17 @@ final class QuoteTokens {
     private static final Base64.Encoder ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder DECODER = Base64.getUrlDecoder();
 
-    private final SecretKeySpec key;
+    private final HmacKey key;
     private final JsonMapper json;
 
     QuoteTokens(String signingKey, JsonMapper json) {
-        byte[] bytes;
-        try {
-            bytes = Base64.getDecoder().decode(signingKey);
-        } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("uber.pricing.quote.signing-key is not base64");   // never the value itself
-        }
-        if (bytes.length < 32) {
-            throw new IllegalArgumentException("uber.pricing.quote.signing-key must be at least 32 bytes (openssl rand -base64 32)");
-        }
-        this.key = new SecretKeySpec(bytes, "HmacSHA256");
+        this.key = new HmacKey(signingKey, "uber.pricing.quote.signing-key");
         this.json = json;
     }
 
     String sign(Quote quote) {
         String signed = PREFIX + ENCODER.encodeToString(json.writeValueAsBytes(quote));
-        return signed + '.' + ENCODER.encodeToString(hmac(signed));
+        return signed + '.' + ENCODER.encodeToString(key.sign(signed));
     }
 
     /**
@@ -65,7 +54,7 @@ final class QuoteTokens {
         }
         String signed = token.substring(0, dot);
         // Our signature as text, not theirs as bytes: base64 has several spellings of the same bytes.
-        byte[] ours = ENCODER.encode(hmac(signed));
+        byte[] ours = ENCODER.encode(key.sign(signed));
         if (!MessageDigest.isEqual(ours, token.substring(dot + 1).getBytes(StandardCharsets.UTF_8))) {
             throw invalid();
         }
@@ -78,15 +67,5 @@ final class QuoteTokens {
 
     static ApiException invalid() {
         return new ApiException(HttpStatus.BAD_REQUEST, "QUOTE_INVALID", "This price is not valid; ask for a new one");
-    }
-
-    private byte[] hmac(String text) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(key);
-            return mac.doFinal(text.getBytes(StandardCharsets.UTF_8));
-        } catch (GeneralSecurityException e) {
-            throw new IllegalStateException(e);   // every JDK has HMAC-SHA256
-        }
     }
 }
