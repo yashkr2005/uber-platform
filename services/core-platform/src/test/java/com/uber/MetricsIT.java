@@ -36,9 +36,15 @@ class MetricsIT extends IntegrationTest {
                 "osrm_circuit_state", "route_lookups_seconds_count{result=\"timeout\"}", "route_lookups_seconds_bucket{result=\"road\",le=\"0.25\"}",
                 "driver_presence_renewed_seconds",
                 "route_cache_total{result=\"memory\"}", "route_cache_total{result=\"miss\"}",
-                "pricing_quotes_total{surge=\"yes\"}", "pricing_quotes_redeemed_total{result=\"used\"}",
+                "pricing_quotes_total{surge=\"yes\"}", "pricing_quotes_checked_total{result=\"invalid\"}",
                 "surge_active{city=\"BLR\"}", "surge_hexagons{city=\"BLR\"}", "surge_max{city=\"BLR\"}",
-                "surge_positions_total{result=\"stored\"}", "kafka_consumer_fetch_manager_records_lag_max");
+                "surge_positions_total{result=\"stored\"}",
+                "trips_bookings_total{result=\"repeated\"}", "trips_changes_total{reason=\"no_driver_found\",status=\"cancelled\"}",
+                "trips_pin_entries_total{result=\"locked\"}", "trips_time_to_driver_seconds_bucket{le=\"60.0\"}",
+                "trips_searching", "trips_riding", "trips_old", "dispatch_overdue_seconds", "dispatch_offers_total{result=\"expired\"}",
+                "dispatch_steps_seconds_count{result=\"nobody\"}", "outbox_oldest_waiting_seconds", "outbox_events_total{result=\"failed\"}",
+                "trip_pushes_total{result=\"delivered\"}", "driver_silent_offline_total",
+                "gateway_calls_seconds_count{method=\"offer\",result=\"failed\"}", "kafka_consumer_fetch_manager_records_lag_max");
         assertThat(requestLines(metrics)).as("time buckets for p95/p99, up to the 3 s limit")
                 .anyMatch(line -> line.startsWith("http_server_requests_seconds_bucket{")
                         && line.contains("uri=\"/__it/thread\"") && line.contains("le=\"3.0\""));

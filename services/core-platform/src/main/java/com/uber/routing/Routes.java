@@ -14,11 +14,14 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Distance and time between two points, always within about 200 ms: 150 for the
@@ -119,10 +122,8 @@ public class Routes {
         GeoPoint from = exactFrom.rounded();
         GeoPoint to = exactTo.rounded();
         Lookup lookup = cache.get(from, to, () -> {
-            long started = System.nanoTime();
-            Lookup asked = ask(from, to);
-            timers.get(asked.result()).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
-            return asked;
+            Asked<Optional<Route>> asked = ask(() -> osrm.route(from, to), route -> route.isPresent() ? Result.ROAD : Result.NO_ROUTE);
+            return new Lookup(asked.result(), asked.answer() == null ? null : asked.answer().orElse(null));
         });
         return switch (lookup.result()) {
             case ROAD -> lookup.route();
@@ -139,23 +140,53 @@ public class Routes {
         }
     }
 
-    private Lookup ask(GeoPoint from, GeoPoint to) {
+    /**
+     * How long each of several cars needs to one place, in seconds; null for one that
+     * cannot get there. Not cached: the cars move. Estimates when OSRM does not
+     * answer, from the straight line like those of {@link #between}.
+     */
+    public List<Long> durationsTo(GeoPoint to, List<GeoPoint> from) {
+        if (from.isEmpty()) {
+            return List.of();
+        }
+        List<Long> answer = ask(() -> osrm.durations(from, to), any -> Result.ROAD).answer();
+        return answer != null ? answer : from.stream().map(p -> StraightLine.estimate(p, to).durationSeconds()).toList();
+    }
+
+    /** The distance as the crow flies: to choose who is worth asking the map about. */
+    public static double meters(GeoPoint a, GeoPoint b) {
+        return StraightLine.meters(a, b);
+    }
+
+    /** answer: null when it has to be estimated. */
+    private record Asked<T>(Result result, T answer) {
+    }
+
+    /** One call to OSRM: not too many at once, not while it is down, and counted. */
+    private <T> Asked<T> ask(Supplier<T> call, Function<T, Result> resultOf) {
+        long started = System.nanoTime();
+        Asked<T> asked = askIfPossible(call, resultOf);
+        timers.get(asked.result()).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        return asked;
+    }
+
+    private <T> Asked<T> askIfPossible(Supplier<T> call, Function<T, Result> resultOf) {
         if (!slots.tryAcquire()) {
-            return new Lookup(Result.BUSY, null);
+            return new Asked<>(Result.BUSY, null);
         }
         try {
             if (!breaker.tryAcquirePermission()) {
-                return new Lookup(Result.CIRCUIT_OPEN, null);
+                return new Asked<>(Result.CIRCUIT_OPEN, null);
             }
             long started = System.nanoTime();
             try {
-                Optional<Route> route = osrm.route(from, to);
+                T answer = call.get();
                 breaker.onSuccess(System.nanoTime() - started, TimeUnit.NANOSECONDS);
-                return route.map(r -> new Lookup(Result.ROAD, r)).orElseGet(() -> new Lookup(Result.NO_ROUTE, null));
+                return new Asked<>(resultOf.apply(answer), answer);
             } catch (RuntimeException e) {
                 breaker.onError(System.nanoTime() - started, TimeUnit.NANOSECONDS, e);
                 if (e instanceof OsrmClient.Unavailable unavailable) {
-                    return new Lookup(unavailable.timedOut ? Result.TIMEOUT : Result.ERROR, null);
+                    return new Asked<>(unavailable.timedOut ? Result.TIMEOUT : Result.ERROR, null);
                 }
                 throw e;   // a bug of ours: 500 and a stack trace, not a silent estimate
             }

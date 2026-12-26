@@ -14,6 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +64,19 @@ class OsrmIT {
         assertThatThrownBy(() -> routes.between(new GeoPoint(SOUTH, WEST), new GeoPoint(12.75, 77.80)))
                 .as("20 km from any road; without radiuses OSRM would answer \"Ok\"")
                 .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo("NO_ROUTE"));
+    }
+
+    /** The nearest driver in a straight line is not always the first one there. */
+    @Test
+    void theRealMapServiceComparesSeveralCars() {
+        GeoPoint pickup = new GeoPoint(SOUTH, WEST);
+        List<Long> seconds = routes().durationsTo(pickup, List.of(new GeoPoint(SOUTH, WEST + STEP), new GeoPoint(SOUTH + 3 * STEP, WEST + 4 * STEP),
+                new GeoPoint(13.20, 77.70), pickup));
+        assertThat(seconds).hasSize(4);
+        assertThat(seconds.get(0)).isBetween(20L, 200L);
+        assertThat(seconds.get(1)).isGreaterThan(3 * seconds.get(0));
+        assertThat(seconds.get(2)).as("on a road nothing leads to").isNull();
+        assertThat(seconds.get(3)).isZero();
     }
 
     @Test

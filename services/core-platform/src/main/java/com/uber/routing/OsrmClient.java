@@ -9,6 +9,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -17,6 +18,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Asks OSRM, the map service, for the fastest way by car.
@@ -27,7 +31,7 @@ import java.util.concurrent.TimeoutException;
  */
 class OsrmClient {
 
-    /** An answer has about 400 bytes; whatever is much longer is not OSRM. */
+    /** A route has about 400 bytes, a table for ten drivers 2,000; whatever is much longer is not OSRM. */
     private static final int MAX_ANSWER_BYTES = 16 * 1024;
 
     private final URI base;
@@ -65,6 +69,9 @@ class OsrmClient {
     private record Leg(Double distance, Double duration) {
     }
 
+    private record Table(String code, List<List<Double>> durations) {
+    }
+
     /**
      * The fastest route, or empty when OSRM is sure that there is none: no road
      * within the snap distance of one of the points (NoSegment), or no way
@@ -76,10 +83,48 @@ class OsrmClient {
         URI uri = base.resolve(String.format(Locale.ROOT, "/route/v1/driving/%.6f,%.6f;%.6f,%.6f"
                         + "?overview=false&steps=false&generate_hints=false&radiuses=%d;%d",
                 from.lng(), from.lat(), to.lng(), to.lat(), snapMeters, snapMeters));
+        HttpResponse<byte[]> response = get(uri);
+        Answer answer = parse(response, Answer.class);
+        String code = answer == null || answer.code() == null ? "" : answer.code();
+        if (code.equals("NoRoute") || code.equals("NoSegment")) {
+            return Optional.empty();
+        }
+        if (response.statusCode() != 200 || !code.equals("Ok") || answer.routes() == null || answer.routes().isEmpty()
+                || !valid(answer.routes().getFirst())) {
+            throw new Unavailable("HTTP " + response.statusCode() + ", code " + code, false);
+        }
+        Leg best = answer.routes().getFirst();
+        return Optional.of(new Route(Math.round(best.distance()), Math.round(best.duration()), false));
+    }
+
+    /**
+     * The driving time from each of several places to one, in seconds, asked in one
+     * call. null: there is no way from there. The places may be any distance from a
+     * road (a driver in a large car park), the destination as in {@link #route}.
+     */
+    List<Long> durations(List<GeoPoint> from, GeoPoint to) {
+        String places = Stream.concat(from.stream(), Stream.of(to))
+                .map(p -> String.format(Locale.ROOT, "%.6f,%.6f", p.lng(), p.lat())).collect(Collectors.joining(";"));
+        String sources = IntStream.range(0, from.size()).mapToObj(Integer::toString).collect(Collectors.joining(";"));
+        URI uri = base.resolve("/table/v1/driving/" + places + "?sources=" + sources + "&destinations=" + from.size()
+                + "&annotations=duration&generate_hints=false&radiuses=" + "unlimited;".repeat(from.size()) + snapMeters);
+        HttpResponse<byte[]> response = get(uri);
+        Table table = parse(response, Table.class);
+        String code = table == null || table.code() == null ? "" : table.code();
+        if (response.statusCode() != 200 || !code.equals("Ok") || table.durations() == null || table.durations().size() != from.size()
+                || table.durations().stream().anyMatch(row -> row == null || row.size() != 1)) {
+            throw new Unavailable("HTTP " + response.statusCode() + ", code " + code, false);
+        }
+        List<Long> seconds = new ArrayList<>();   // not List.of: it takes no null
+        table.durations().forEach(row -> seconds.add(row.getFirst() == null ? null : Math.round(row.getFirst())));
+        return seconds;
+    }
+
+    private HttpResponse<byte[]> get(URI uri) {
         CompletableFuture<HttpResponse<byte[]>> call = http.sendAsync(HttpRequest.newBuilder(uri).build(),
                 BodyHandlers.limiting(BodyHandlers.ofByteArray(), MAX_ANSWER_BYTES));
         try {
-            return read(call.get(timeout.toNanos(), TimeUnit.NANOSECONDS));
+            return call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {
             call.cancel(true);   // also closes the connection
             throw new Unavailable("no answer within " + timeout.toMillis() + " ms", true);
@@ -92,23 +137,12 @@ class OsrmClient {
         }
     }
 
-    private Optional<Route> read(HttpResponse<byte[]> response) {
-        Answer answer;
+    private <T> T parse(HttpResponse<byte[]> response, Class<T> type) {
         try {
-            answer = json.readValue(response.body(), Answer.class);
+            return json.readValue(response.body(), type);
         } catch (JacksonException e) {
             throw new Unavailable("HTTP " + response.statusCode() + " without a JSON answer", false);
         }
-        String code = answer == null || answer.code() == null ? "" : answer.code();
-        if (code.equals("NoRoute") || code.equals("NoSegment")) {
-            return Optional.empty();
-        }
-        if (response.statusCode() != 200 || !code.equals("Ok") || answer.routes() == null || answer.routes().isEmpty()
-                || !valid(answer.routes().getFirst())) {
-            throw new Unavailable("HTTP " + response.statusCode() + ", code " + code, false);
-        }
-        Leg best = answer.routes().getFirst();
-        return Optional.of(new Route(Math.round(best.distance()), Math.round(best.duration()), false));
     }
 
     private static boolean valid(Leg leg) {

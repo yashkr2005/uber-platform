@@ -221,6 +221,36 @@ class RoutesTest {
                 .isBetween(20_015_000.0, 20_016_000.0);
     }
 
+    // --- driving times of several cars to one place ---
+
+    private static final List<GeoPoint> CARS = List.of(new GeoPoint(12.95, 77.60), new GeoPoint(12.99, 77.61), new GeoPoint(12.98, 77.58));
+
+    @Test
+    void severalCarsAreAskedInOneCall() {
+        osrm.answer = http(200, "{\"code\":\"Ok\",\"durations\":[[301.6],[null],[95]],\"sources\":[],\"destinations\":[]}");
+        assertThat(routes(64).durationsTo(MG_ROAD, CARS)).as("the second one cannot get there").containsExactly(302L, null, 95L);
+        assertThat(osrm.requests).containsExactly("GET /table/v1/driving/77.600000,12.950000;77.610000,12.990000;77.580000,12.980000;"
+                + "77.594600,12.971600?sources=0;1;2&destinations=3&annotations=duration&generate_hints=false"
+                + "&radiuses=unlimited;unlimited;unlimited;1000 HTTP/1.1");
+        assertThat(count("road")).isEqualTo(1);
+        assertThat(routes(64).durationsTo(MG_ROAD, List.of())).isEmpty();
+        assertThat(osrm.requests).as("nobody to ask about").hasSize(1);
+    }
+
+    @Test
+    void withoutAUsableTableTheTimesAreEstimated() {
+        List<Long> estimates = CARS.stream().map(car -> StraightLine.estimate(car, MG_ROAD).durationSeconds()).toList();
+        List<String> answers = List.of(FakeOsrm.SILENT, http(500, ""), http(200, "{\"code\":\"Ok\"}"), http(400, "{\"code\":\"TooBig\"}"),
+                http(200, "{\"code\":\"Ok\",\"durations\":[[1],[2]]}"), http(200, "{\"code\":\"Ok\",\"durations\":[[1],[2],[]]}"),
+                http(200, "{\"code\":\"Ok\",\"durations\":[[1],[2],null]}"));
+        for (String answer : answers) {
+            osrm.answer = answer;
+            assertThat(routes(64).durationsTo(MG_ROAD, CARS)).as(answer).isEqualTo(estimates);
+        }
+        assertThat(count("timeout")).isEqualTo(1);
+        assertThat(count("error")).isEqualTo(answers.size() - 1);
+    }
+
     /** Without a memory, so that every call reaches the map service. */
     private Routes routes(int maxConcurrent) {
         FakeRedis redis = new FakeRedis();
