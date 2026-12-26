@@ -22,8 +22,9 @@ A ride-hailing backend built step by step as a learning project: riders request 
      │        (trip.events, driver.location,  (live driver
      ▼         safety.alerts, trip.events.DLT) positions, socket registry,
                                                Bloom filters)
- PostgreSQL 16
- (users, drivers, trips, ledger, outbox)
+ PostgreSQL 16                                 OSRM: roads of Bengaluru,
+ (users, drivers, trips, ledger, outbox,       asked by core-platform
+  audit log)
 
  Jaeger collects traces from both services (OTLP).
  Prometheus collects metrics from every box above; Grafana draws them and
@@ -35,7 +36,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
 - **PgBouncer** (transaction pooling, SCRAM-SHA-256) sits in front of Postgres so thousands of app connections share a small pool. Flyway and admin tools connect to Postgres directly.
 - **Kafka** carries events. Topics are created explicitly at startup; auto-create is off, so a typo in a topic name fails instead of creating a new topic.
 - **Transactional outbox**: a trip update and its event are written in the same database transaction (`outbox_events`), then a relay publishes them to Kafka, so an event is never lost or sent for a rolled-back change.
-- **Redis** holds fast-changing data that does not belong in Postgres: driver locations, sessions, and which gateway pod holds each user's socket.
+- **Redis** holds fast-changing data that does not belong in Postgres: driver locations, sessions, and which gateway pod holds each user's socket. It keeps nothing on disk (`--save ""`): after a crash an old snapshot would bring back what was deleted since, such as a signed-out session or a suspended driver on the map. So after a Redis restart everyone signs in again; drivers on duty, their positions and the filter of known users come back by themselves.
 - **gRPC** connects the two services: core-platform calls location-gateway to push ride offers and trip updates to phones connected to it. The contract is `api/proto/dispatch/v1/dispatch.proto`.
 
 ## Data model highlights
@@ -43,7 +44,8 @@ A ride-hailing backend built step by step as a learning project: riders request 
 | Table | Purpose | Notable guardrails |
 |---|---|---|
 | `users` | Riders, drivers and admins | Phone stored as HMAC hash (lookup) + AES-GCM ciphertext (display); unique only among non-deleted rows; optimistic locking via `version` |
-| `drivers` | Driver profile, vehicle, KYC | Composite FK to `users(id, role)` so only a `DRIVER` user can have a driver row; cannot go online before KYC approval |
+| `drivers` | Driver profile, vehicle, KYC | Composite FK to `users(id, role)` so only a `DRIVER` user can have a driver row; cannot go online before KYC approval; a refusal needs a reason; a plate or licence belongs to one driver at a time, except refused ones |
+| `admin_audit_log` | Every decision of an admin | Append-only: a trigger refuses UPDATE, DELETE and TRUNCATE; written in the same transaction as the change |
 | `trips` | Trip lifecycle | Partitioned by month; per-status CHECKs (e.g. a completed trip must have a fare and timestamps); indexes for rider/driver history and active trips |
 | `ledger_transactions` / `ledger_entries` | Money movement | Double-entry: every transaction must balance (deferred constraint trigger); rows are immutable; idempotency key prevents double charges |
 | `outbox_events` | Events waiting to be published | Partial index on pending rows only; `published_at` required exactly when published |
@@ -55,12 +57,14 @@ IDs are UUIDv7 (time-ordered), which keeps B-tree inserts fast and lets a trip I
 Requirements: Docker Desktop and `make`. Java, Maven and Go are not needed on your machine: everything builds and runs inside the `maven:3.9.16-eclipse-temurin-25` and `golang:1.27.5-trixie` images.
 
 ```bash
+make osrm-map    # once, optional: builds the road map (546 MB download, about 7 minutes); without it routes are estimates
 make up          # creates infra/.env with a random password, starts the stack, waits until healthy
 make check       # verifies every service: logins, auth, topics, ports
 make db-verify   # runs all migrations + guardrail tests in a transaction that is rolled back
 make edge-verify # tests infra/envoy/envoy.yaml in a real Envoy against stub backends
 make core-test   # builds core-platform, runs unit tests + integration tests (real Postgres + PgBouncer)
 make core-run    # runs core-platform on the stack: API on :8080, health on :8081 (Ctrl+C stops it)
+make admin-create PHONE=+91... NAME="Asha Rao" CITY=BLR  # creates an ops account; asks for its password
 make sms-code PHONE=+91...  # shows the last code the local app "texted" to that number
 make proto-lint      # checks the .proto contracts against Buf's style rules
 make proto-breaking  # fails if a .proto change would break services still on the last commit
@@ -91,6 +95,8 @@ curl -s -X POST http://localhost:8000/api/v1/auth/register -H 'Content-Type: app
 curl -s -X POST http://localhost:8000/api/v1/auth/login -H 'Content-Type: application/json' \
   -d '{"phone":"+919876543210","password":"correct horse battery staple"}'
 curl -i http://localhost:8000/api/v1/users/<userId> -H 'Authorization: Bearer <accessToken>'   # 401 without a token
+curl 'http://localhost:8000/api/v1/routes?fromLat=12.9716&fromLng=77.5946&toLat=13.1989&toLng=77.7066' \
+  -H 'Authorization: Bearer <accessToken>'     # {"distanceMeters":34416,"durationSeconds":2207,"estimated":false}
 curl http://localhost:8081/actuator/health                                # {"status":"UP", "components":{"db":..., "redis":...}}
 docker logs uber-envoy 2>/dev/null | tail -1                              # Envoy's JSON line for the last request (written every 10 s)
 ```
@@ -112,6 +118,7 @@ All ports are bound to `127.0.0.1` only:
 | location-gateway WebSockets (direct, bypassing Envoy) | 8090 |
 | location-gateway health / probes | 8091 |
 | location-gateway gRPC (core-platform's calls) | 9090, inside the Docker network only |
+| OSRM (routes) | 5000, inside the Docker network only |
 | Grafana (dashboards) | 3000 |
 | Prometheus | 9090 |
 | Alertmanager | 9093 |
@@ -132,32 +139,73 @@ All ports are bound to `127.0.0.1` only:
 - **Health** is on a separate port (8081) that is never routed publicly. `/actuator/health/liveness` does not check the database, so a DB outage does not restart every pod; `/actuator/health/readiness` does, so traffic stops going to a pod that has lost its DB.
 - **Metrics** for Prometheus are at `/actuator/prometheus` on the same port: request times per URL pattern (never the ID in it) as histogram buckets, so p95/p99 can be computed over all pods, the database pool, heap and garbage collection, stuck virtual threads, password hashing and the Redis circuit breaker.
 - **Shutdown** is graceful: on SIGTERM it waits up to 30 s for in-flight requests.
+- **A new pod warms up first:** before it reports ready it opens its connections to Redis, OSRM and Cloudflare, each with up to three tries. The first call of a new JVM is slow (over 1.5 s to Cloudflare in one of two starts measured here), and without this the first people after a deploy were told to complete a CAPTCHA they had just completed.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
 - **Config** has no secrets: `DB_PASSWORD` and the auth secrets come from the environment (the app refuses to start without them). The `local` profile reads `infra/.env`.
 
 ## Accounts and tokens (`com.uber.auth`)
 
 - **Phone verification** (`POST /api/v1/auth/otp/request`, then `/otp/verify`): sign-up needs proof that the caller owns the number, else 400 `PHONE_NOT_VERIFIED`. This also hides who has an account: only the number's owner can see that it is taken. A code is 6 random digits, valid 5 minutes, 5 tries (then 429 `TOO_MANY_ATTEMPTS` and a new code is needed); Redis stores only an HMAC of it. A correct code returns a verification token (10 minutes, single use, only its SHA-256 stored). Every code request needs a CAPTCHA token, and texts cost money, so limits stop "SMS pumping" fraud: only allowed country codes (`+91` for now, else 400 `UNSUPPORTED_COUNTRY`), 3 codes per number per 10 minutes and 10 per day (429 `OTP_RATE_LIMITED`), and 300 a minute across all numbers (503 `OTP_UNAVAILABLE`). The answer is 202 whether or not the number has an account. Locally the text goes to a dev outbox in Redis (`make sms-code`); a real SMS provider is plugged in behind `SmsSender` when one is chosen.
-- **Sign-up** (`POST /api/v1/auth/register`): the phone number is normalized (`+91 98765-43210` → `+919876543210`), stored as an HMAC-SHA256 with a secret pepper (`phone_hash`, for lookups) and as AES-256-GCM ciphertext bound to the user's ID (`phone_encrypted`, for later SMS/calls); never in plain text. Passwords are Argon2id (19 MiB, 2 passes, OWASP), on their own threads and on at most half the CPUs at a time (a login that waits over 1 s for a turn gets 503 `AUTH_BUSY`), so a login flood can neither exhaust memory nor freeze the requests of users who are already logged in. Public sign-up always creates a RIDER: request bodies are records, so extra fields such as `role` are ignored.
+- **Sign-up** (`POST /api/v1/auth/register`): the phone number is normalized (`+91 98765-43210` → `+919876543210`), stored as an HMAC-SHA256 with a secret pepper (`phone_hash`, for lookups) and as AES-256-GCM ciphertext bound to the user's ID (`phone_encrypted`, for later SMS/calls); never in plain text. Passwords are Argon2id (19 MiB, 2 passes, OWASP), on their own threads and on at most half the CPUs at a time (a login that waits over 1 s for a turn gets 503 `AUTH_BUSY`), so a login flood can neither exhaust memory nor freeze the requests of users who are already logged in. This sign-up always creates a RIDER ([drivers](#drivers-comuberdriver-comuberadmin) have their own): request bodies are records, so extra fields such as `role` are ignored. The verification token is used up only at the end, so a 503 `AUTH_BUSY` costs nobody a second SMS.
 - **Login** (`POST /api/v1/auth/login`): an unknown phone, a wrong password and a disabled account get the same 401 after the same Argon2id work, so neither the answer nor its timing reveals who has an account. After 3 failures for one phone (15 min) or 10 from one client address (10 min), the next login needs a Cloudflare Turnstile token in `X-Captcha-Token` (403 `CAPTCHA_REQUIRED` otherwise); the check times out after 1.5 s and then refuses. The client address is the real one: Envoy appends it to `X-Forwarded-For`, which Tomcat trusts from private-network proxies only.
 - **Access tokens**: RS256 JWTs valid for 15 minutes (`iss`, `aud`, `sub`, `role`, `city_id`), signed with a key from the environment and named by `kid`. The public key is at `GET /.well-known/jwks.json`: Envoy uses it to check tokens at the edge (since Day 9), the Go gateway will too. Every other endpoint requires a valid token: right key, issuer, audience, not expired.
 - **Refresh tokens** (`POST /api/v1/auth/refresh`, `/logout`): opaque, valid for 7 days of inactivity, swapped on every use. Redis keeps only a hash of the current token per session; presenting an older token of the session (a stolen copy) ends the whole session, thief included. The check-and-swap is one Lua script, so two refreshes at once cannot both swap. **Parallel refreshes:** an app waking up often refreshes two or three times at once with the same token. For 10 s after a swap, the previous token gets the *same* new token instead of counting as theft; an older token, or the previous one after 10 s, still ends the session. Redis keeps that new token only encrypted, with a key that only the previous token produces, so a copy of Redis is still useless. Apps should still refresh one at a time.
 - **Cache-penetration shield** (`GET /api/v1/users/{id}`): a RedisBloom filter of live user IDs answers "no such user" for made-up IDs without touching the cache or PostgreSQL; a "NULL" marker (60 s) absorbs the filter's rare false positives. If Redis loses the filter, lookups go to PostgreSQL and the filter is rebuilt from it in the background (one pod at a time). Counted in the metric `user.profile.lookups`, not logged.
 - **Errors** are `application/problem+json` with a stable `code` and the `request_id`; validation errors list the fields, never the rejected values.
-- **Outages:** logins and refreshes need Redis (sessions, risk counters) and stop while it is down, with a 503 `DEPENDENCY_UNAVAILABLE` and `Retry-After: 5`. A **circuit breaker** (Resilience4j) wraps every Redis command: the first calls each wait for Redis' 500 ms command timeout, and once half of the last 10 calls (at least 5) failed it opens, so for the next 5 s every call fails in a few milliseconds without touching Redis, and request threads do not pile up waiting. Then 3 trial calls decide whether it closes again. Only connection failures and timeouts count, never a script or data error. Its state is logged (`redis_circuit_breaker_state_changed`) and exported as the metric `redis.circuit.state`. A refresh never answers 401 because of an outage, so apps keep their tokens. Requests with a valid access token keep working. The database down gives the same 503 (within Hikari's 2 s). A bug gives a plain 500 `INTERNAL_ERROR` with no detail; the full stack trace is in the log under the same `request_id`.
+- **Outages:** logins and refreshes need Redis (sessions, risk counters) and stop while it is down, with a 503 `DEPENDENCY_UNAVAILABLE` and `Retry-After: 5`. A **circuit breaker** (Resilience4j) wraps every Redis command: the first calls each wait for Redis' 500 ms command timeout, and once half of the last 10 calls (at least 5) failed it opens, so for the next 5 s every call fails in a few milliseconds without touching Redis, and request threads do not pile up waiting. Then 3 trial calls decide whether it closes again. Only connection failures and timeouts count, never a script or data error. Its state is logged (`redis_circuit_breaker_state_changed`) and exported as the metric `redis.circuit.state`. A refresh never answers 401 because of an outage, so apps keep their tokens. Requests with a valid access token keep working. The database down gives the same 503 within about 2 s, also when it is frozen and answers nothing at all; only requests that are in the middle of a query at that moment end in Envoy's 504. A bug gives a plain 500 `INTERNAL_ERROR` with no detail; the full stack trace is in the log under the same `request_id`.
 - **Logs** carry user IDs only: never phone numbers, codes, names, passwords or tokens (an integration test checks the log output).
 - **Development shortcuts cannot reach production:** Cloudflare's three public test CAPTCHA secrets and the dev SMS outbox stop the app at startup unless `uber.auth.dev-integrations-allowed` is true, which only the `local` profile and the tests set.
+
+## Routes (`com.uber.routing`, OSRM)
+
+`GET /api/v1/routes` answers with the road distance and the driving time between two points, for any logged-in user. [OSRM](https://project-osrm.org) knows the roads. Its map covers Bengaluru (longitude 77.30–77.90, latitude 12.70–13.35), cut from OpenStreetMap by `infra/osrm/setup-osrm.sh`.
+
+- **Always an answer within 150 ms,** plus a few milliseconds of our own. One time limit covers the whole call: connecting, waiting, reading. (A read timeout starts again with every byte; against a server that sends one byte now and then, a limit of 200 ms became 18.8 s in our test.)
+- **Without OSRM the answer is an estimate,** marked `"estimated": true`: a rider still gets a price. Distance = 1.3 × the straight line + 900 m (at most 1.8 ×), time = 90 s + that distance at 55 km/h. The numbers are fitted to about 7,400 real routes of this map.
+- **Circuit breaker:** after half of the recent calls failed, OSRM is left alone for a while and estimates come at once. At most 64 calls wait at the same time; more get an estimate.
+- **"There is no way" is not an outage.** A point more than 1 km from any road, or two points without a connection, is 422 `NO_ROUTE`; a point outside the map 422 `OUTSIDE_SERVICE_AREA`. Without the 1 km limit OSRM moves *any* point to its nearest road: Delhi to Bengaluru airport was "Ok, 46 km".
+- **Times are for empty roads:** the map knows speed limits, not traffic.
+- **Not reachable from outside:** OSRM has no published port and no login; it runs without root rights on a read-only file system.
+- **Where people go is in no log,** only the results are counted (`route_lookups_seconds`). OSRM would write the start and end of every trip into its own log; that is switched off, and `make check` verifies it.
+- **Measured** on this Mac: 1,074 routes/s, 12 ms (median) and 73 ms (p99), with 280 MB of memory.
+
+## Drivers (`com.uber.driver`, `com.uber.admin`)
+
+```
+sign-up ─► PENDING ─► UNDER_REVIEW ─► APPROVED ─► online / offline
+              ▲            │             │  ▲
+   corrected  │            ▼     suspend ▼  │ reinstate
+              └──────── REJECTED      SUSPENDED
+```
+
+| Who | Request | |
+|---|---|---|
+| anyone | `POST /api/v1/auth/register/driver` | as for riders, plus vehicle and licence number |
+| driver | `GET /api/v1/driver` | own profile, with the reason of a refusal |
+| driver | `PUT /api/v1/driver/application` | corrects an application that waits or was refused |
+| driver | `PUT /api/v1/driver/availability` | `{"online": true}`: start or end of the shift |
+| admin | `GET /api/v1/admin/drivers?city=BLR&status=PENDING` | the review queue, oldest first, page by page |
+| admin | `GET /api/v1/admin/drivers/{id}` | one driver and every decision about them |
+| admin | `POST /api/v1/admin/drivers/{id}/decisions` | `START_REVIEW`, `APPROVE`, `REJECT`, `SUSPEND`, `REINSTATE` |
+
+- **Drivers act on themselves only:** no driver request contains a driver ID; it comes from the token.
+- **The licence number is stored as an HMAC only.** To approve, the admin types the number from the document they looked at; it must match. Uploading the document itself is not built: it arrives outside this system.
+- **Decisions carry the `version` the admin saw.** If somebody else decided first, the answer is 409 `DRIVER_CHANGED`, not a silent overwrite. A driver with a rider in the car cannot be suspended (409 `DRIVER_ON_TRIP`).
+- **Who is on duty** is decided in Postgres. Redis holds a copy for the gateway: `driver:online:{BLR}:<driver id>` = vehicle tier, valid 5 minutes, renewed every minute by one pod at a time. After every change the copy is written and compared with Postgres again, so "online" and "suspended" at the same moment end with the suspension, whichever arrives last.
+- **Without that key a position is not used:** the gateway answers `NOT_ONLINE`, and the driver is in no hexagon. Going offline and a suspension take the driver off the map before the request is answered.
+- **A suspended driver's socket stays open,** so the app can show the reason; it can do nothing with it. Ending tokens and sockets at once comes with account security (Day 21).
+- **Admins** are created only by a command on the server (`make admin-create`), never by a request. Every admin request also looks the account up in the database, so a disabled admin is out at once, not when the token expires. Every decision is a row in `admin_audit_log`, written in the same transaction.
 
 ## location-gateway (Go 1.27)
 
 `services/location-gateway`, module `github.com/yashkr2005/uber-platform/services/location-gateway`. Holds the apps' WebSockets: drivers stream their GPS position up, and ride offers, trip updates and the driver's live position come down. Seven libraries besides Go's own: `golang-jwt/jwt` v5 (token checks), `gobwas/ws` (WebSocket frames), `redis/go-redis` v9 (socket registry, driver locations), `twmb/franz-go` (Kafka, pure Go), `uber/h3-go` v4 (hexagons; pure Go since 4.6, so no C compiler is needed), `google.golang.org/grpc` (calls from core-platform) and `prometheus/client_golang` (metrics); tests also use `alicebob/miniredis` and franz-go's `kfake`, a Redis and a Kafka that run inside the test.
 
-- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod), `REDIS_ADDR` (`redis:6379`), `KAFKA_BROKERS` (`kafka:29092`, comma-separated), `GRPC_PORT` (9090), `GATEWAY_GRPC_TOKEN` (required, at least 32 characters: what core-platform must present), `GRPC_ADVERTISE_ADDR` (where other services reach this pod, written into the socket registry; in Kubernetes `$(POD_IP):9090`), `WS_REGISTRY_TTL` (60 s, from 3 s to 10 min). Every value is checked at startup and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
+- **Config** (`internal/config`) comes from environment variables only: `WS_PORT` (8090), `ADMIN_PORT` (8091), `LOG_LEVEL`, `POD_NAME`, `DRAIN_DELAY` (5 s), `SHUTDOWN_TIMEOUT` (30 s), `JWKS_URL` (core-platform's public keys), `JWT_ISSUER` (`uber-platform`), `JWT_AUDIENCE` (`uber-apps`), `WS_MAX_CONNECTIONS` (20,000 per pod), `WS_RECONNECTS_PER_SECOND` (1,000: how fast a stopping pod sends its apps to other pods), `REDIS_ADDR` (`redis:6379`), `KAFKA_BROKERS` (`kafka:29092`, comma-separated), `GRPC_PORT` (9090), `GATEWAY_GRPC_TOKEN` (required, at least 32 characters: what core-platform must present), `GRPC_ADVERTISE_ADDR` (where other services reach this pod, written into the socket registry; in Kubernetes `$(POD_IP):9090`), `WS_REGISTRY_TTL` (60 s, from 3 s to 10 min). Every value is checked at startup, also whether a full pod can be emptied within `SHUTDOWN_TIMEOUT`, and all mistakes are reported together; a bad value exits with code 2 and a JSON `config_invalid` line instead of silently using a default.
 - **Logs** (`internal/logging`) are JSON lines in the same shape as core-platform's (Elastic Common Schema, nested: `log.level`, `service.name`, `service.node.name`, `error.message`), so one query covers both services. Secrets are kept out in two layers: the types `Secret`, `PhoneNumber` and `RidePIN` print as `[REDACTED…]` everywhere (slog, JSON, `fmt`), with `.Reveal()` as the only way to the value; and every string, error and struct written is scanned for JWTs, `Bearer` credentials, `token=` query parameters and phone numbers as a last line of defence.
 - **Requests** (`internal/httpx`): the `X-Request-Id` from Envoy is kept if it follows the shared rule, otherwise replaced by a random UUID, and returned. One `http_request_completed` line per request (method, path without the query string, status, `duration_ms`). A panic becomes a detail-free 500 `INTERNAL_ERROR` with the stack trace in the log. Errors use core-platform's `application/problem+json` format. The response wrapper keeps `Hijack`, which the WebSocket upgrade needs.
 - **Three ports**: the public port (8090) only serves the apps through Envoy; `/healthz` (liveness, never checks other services), `/readyz` and `/metrics` are on the admin port (8091), and core-platform's gRPC calls come in on 9090. Envoy never routes to the last two. The public server cuts off slow clients (5 s for headers, 10 s per request), caps headers at 32 KB, and keeps idle connections 75 s, longer than Envoy's 60 s, so Envoy always closes first.
 - **Metrics** (`internal/metrics`) at `/metrics` on the admin port, for Prometheus: open sockets and the cap, handshakes, messages and closed sockets by result, rate-limited frames, sockets closed because a slow phone stopped reading (`BUFFER_FULL`), registry errors, how long storing a location takes, positions sent to Kafka and how far Kafka is behind, positions passed on to riders, core-platform's calls by method and result, whether signing keys are loaded, plus Go's and the process's own. Labels come from fixed lists only (an app's own close code counts as `other`), so no client can create new time series and no user ID ever becomes one; every counter starts at 0, so the first failure is already visible to an alert.
-- **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. At the same time every open socket gets close code 1001 ("going away"), so the apps reconnect, through Envoy, to another pod; new sockets get 503 `SHUTTING_DOWN`. The gRPC port closes after the sockets, so core-platform hears `OFFLINE` for a user who just left instead of getting no answer. The admin port closes last, so the liveness probe passes until the end. Last of all, positions still waiting for Kafka get 3 s to leave. A second Ctrl+C stops at once.
+- **Shutdown** on SIGTERM: `/readyz` turns 503 at once, the pod keeps serving for `DRAIN_DELAY` while load balancers notice, then stops accepting and gives requests in flight up to `SHUTDOWN_TIMEOUT` before cutting them off. Meanwhile the apps move to other pods one after the other (see [A pod stops](#a-pod-stops)); new sockets get 503 `SHUTTING_DOWN`, and Envoy takes them to another pod. The gRPC port closes after the sockets, so core-platform hears `OFFLINE` for a user who just left instead of getting no answer. The admin port closes last, so the liveness probe passes until the end. Last of all, positions still waiting for Kafka get 3 s to leave. A second Ctrl+C stops at once.
 - **Token check** (`internal/auth`): the gateway checks every access token itself, although Envoy already did: it must know who is on each socket (user ID and role come from the verified token, never from a header a client could fake), and a request that skips Envoy must not get in. Same rules as Envoy and core-platform: RS256 only (`none`, HS256 signed with the public key, RS512 and PS256 are refused), a known key ID, issuer, audience, expiry, a UUID user ID, a known role and a city code (it becomes part of Redis keys); tokens over 4 KB are refused unread. Keys come from `JWKS_URL` (only RSA signing keys of 2,048 to 8,192 bits are kept, the set may be at most 64 KB) and are refreshed every 5 minutes; a token signed with a new key triggers one refresh at once, so a key rotation works on first use. All fetches, including failed ones, are at least 30 s apart, so made-up key IDs cannot turn into a flood of requests to core-platform, and a check never waits for a fetch in progress. `/readyz` stays 503 until keys are loaded, and until then the gateway retries every 30 s, also when other fetches got in first.
 
 ### WebSockets (`internal/socket`, `GET /ws/connect`)
@@ -170,16 +218,17 @@ Messages are JSON text, one object per message; the gateway's answer repeats the
 app → gateway   {"type":"location","seq":7,"lat":12.9716,"lng":77.5946,"heading":90,"speed_mps":8.3,"accuracy_m":5}
 gateway → app   {"type":"ack","seq":7}
 gateway → app   {"type":"error","seq":7,"code":"INVALID_LOCATION","message":"lat must be between -90 and 90"}
+gateway → app   {"type":"reconnect","in_ms":7300}
 ```
 
-Only drivers send locations (a rider gets `FORBIDDEN`). A location must be a real place: latitude and longitude in range, not 0,0 (an unready GPS), heading 0–360, speed at most 90 m/s, accuracy at most 10 km; the gateway stamps the time it received it (phone clocks are not trusted). Other errors: `BAD_JSON`, `UNKNOWN_TYPE`, `RATE_LIMITED`, `IMPOSSIBLE_MOVE` (too far from the last position, see [Driver locations](#driver-locations-internallocation)) and `UNAVAILABLE` (Redis did not confirm, send the next one). An `ack` means the position is stored. Positions and tokens never appear in the logs.
+Only drivers send locations (a rider gets `FORBIDDEN`). A location must be a real place: latitude and longitude in range, not 0,0 (an unready GPS), heading 0–360, speed at most 90 m/s, accuracy at most 10 km; the gateway stamps the time it received it (phone clocks are not trusted). Other errors: `BAD_JSON`, `UNKNOWN_TYPE`, `RATE_LIMITED`, `IMPOSSIBLE_MOVE` (too far from the last position, see [Driver locations](#driver-locations-internallocation)), `NOT_ONLINE` (the shift has not started, or the driver was suspended: the app asks `PUT /api/v1/driver/availability` or shows the reason) and `UNAVAILABLE` (Redis did not confirm, send the next one). An `ack` means the position is stored. Positions and tokens never appear in the logs.
 
 Rules on every socket, and the close code the app gets when it breaks one:
 
 | Rule | Close code |
 |---|---|
 | The app closed the socket | its own code, echoed |
-| Server restarting (shutdown) | 1001: reconnect |
+| Server restarting, 5 s after the app's turn to move | 1001: reconnect |
 | Broken framing: unmasked frame, reserved bits, a control frame split or over 125 bytes, a continuation with no start, an invalid close code | 1002 |
 | Binary message (only JSON text is spoken) | 1003 |
 | Text that is not valid UTF-8 | 1007 |
@@ -195,6 +244,17 @@ Rules on every socket, and the close code the app gets when it breaks one:
 - **Clean close:** when the gateway closes because of the app's own frame, the app may still be sending. Closing the TCP connection over unread bytes makes the kernel reset it, and the app would see "connection reset" instead of the close code. So the gateway sends its close frame, stops sending (FIN), and drops what still arrives until the app hangs up, 2 s pass or 64 KB arrived.
 - **Bytes sent with the handshake** (an app may send its first frame right behind the upgrade request) are kept, not lost when the connection is taken over from the HTTP server, and the HTTP server's 10 s timeouts do not apply to sockets.
 - **One goroutine pair per socket, not an event loop (deliberate):** measured by `TestMemoryPerIdleSocket` with 2,000 sockets, an idle socket costs about 14 KB and exactly 2 goroutines, so the 20,000-socket cap is about 280 MB per pod (a driver who sends positions costs more: about 40 KB with 3,000 of them, the Redis and Kafka clients included, so at most 800 MB if all 20,000 are drivers). Go already waits on all sockets with epoll (kqueue on macOS) inside its runtime; a goroutine blocked on a read is parked, not an OS thread. A hand-written epoll loop would save memory only at hundreds of thousands of sockets per pod, at the price of code that can never block and is much harder to get right. The gateway caps each pod instead and adds pods; Envoy sends each new socket to the less busy of two pods.
+
+#### A pod stops
+
+Closing every socket at once would make up to 20,000 apps reconnect in the same second, on pods that are busy with their own. So each app gets its own turn, 1,000 apps a second:
+
+- `{"type":"reconnect","in_ms":7300}` means: in 7.3 s open a new socket, use this one until then. The old socket keeps working until the new one has replaced it, so no position, no ride offer and no car on the map is missed. The app closes the old one itself as soon as the new one is open. It is a duration, not a time of day: phone clocks are often wrong.
+- Five seconds after its turn an app that did not move gets 1001 and reconnects then, spread out just the same.
+- If the time left is too short for that speed, the turns come closer together. No socket is cut off without a word.
+- **Measured:** one of two gateways with 3,000 sockets stopped, through the real Envoy: all 3,000 were back on the other pod within about 8 s, none refused, and every position sent on the way was acknowledged. Opening a new socket took 0.05 s (median); when everybody moved at once, 2.4 s. The 2,700 apps that knew the message always had a socket; 300 that did not were without one for at most 0.4 s.
+
+**What an app must do when the connection is lost without a message** (tunnel, crashed pod): wait a random time between 0 and 1 s and try again; after each failure double the limit, up to 30 s. The randomness matters: without it all apps of a crashed pod come back in the same second, again and again. After `4001` get a new access token first; after `4002` do not reconnect.
 
 ### Calls from core-platform (`internal/rpc`, gRPC on 9090)
 
@@ -245,9 +305,10 @@ gateway → app   {"type":"driver_location","trip_id":"01a26b92-…","lat":12.97
 | `driver:loc:{BLR}:<driver id>` | hash: `lat`, `lng`, `h3`, `seen_ms` and, when the phone knows them, `heading`, `speed_mps`, `accuracy_m` | 30 s after the last ping |
 | `h3:drivers:{BLR}:<cell>` | sorted set of the drivers in one hexagon; score = when the entry expires (unix ms) | 30 s after the last ping in it |
 | `driver:last:{BLR}:<driver id>` | last accepted position, for the speed check | 15 min after it |
+| `driver:online:{BLR}:<driver id>` | vehicle tier; written by core-platform while the driver is on duty (see [Drivers](#drivers-comuberdriver-comuberadmin)) | 5 min, renewed every minute |
 
 - **How to read it:** `ZRANGEBYSCORE h3:drivers:{BLR}:<cell> (<now in ms> +inf`. A driver whose phone died stays in the set until the next ping in that hexagon sweeps it out, so readers must ask for entries that have not expired. Read the seven hexagons in one `MULTI` or script; otherwise a driver who crosses a border between two reads is missed or found twice.
-- **One Lua script per ping** checks the speed, removes the driver from the old hexagon, adds them to the new one and stores the position. Redis runs a script without interruption, so at no moment is a driver in two hexagons or in none.
+- **One Lua script per ping** checks that the driver is on duty (else `NOT_ONLINE`) and the speed, removes the driver from the old hexagon, adds them to the new one and stores the position. Redis runs a script without interruption, so at no moment is a driver in two hexagons or in none.
 - **Speed check:** a driver may have moved as far as 200 km/h allows since the last accepted position, plus up to 500 m left over from earlier pings. The 500 m cover GPS jumps between tall buildings, and pings held back in a tunnel that arrive together. Waiting saves up nothing beyond them. Anything farther gets `IMPOSSIBLE_MOVE` and changes nothing in Redis; the socket stays open.
 - **It cannot be reset by reconnecting:** the last position is in Redis, not in the socket's memory, so a new socket, another pod or two sockets at once are checked against the same one. All times come from Redis' clock. The phone's time is not used: a cheat could set it so that any jump looks slow.
 - **After 15 minutes** without an accepted position any place is accepted. Otherwise a phone whose first fix was wrong would be locked out for hours, and nobody could take a plane. So this check makes a fake jump cost 15 minutes without rides; it does not catch a fake route driven at a normal speed.
@@ -309,7 +370,8 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Circuit breaker:** at most 256 requests in flight to core-platform (HIGH 192 + DEFAULT 64, see priorities); the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown.
 - **Outlier detection:** a pod that cannot be reached (5 refused, reset or timed-out connections in a row) is ejected for 30 s, never more than half the pods. A pod that *answers* with errors is not: when Redis or the database is down, every pod answers 503 at once, and ejecting them would take the whole service down for 30 s after the dependency recovers. Whether a pod can serve is its readiness probe's job.
 - **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform's own DB wait is shorter (2 s), so it normally answers first. Envoy closes idle backend connections after 60 s, before Tomcat and the Go gateway (75 s each), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
-- **Retries:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
+- **WebSocket handshakes are retried** up to twice on other pods when a gateway pod is gone, full or stopping (503), so a deploy is not visible to an app. Safe, because an attempt that did not become a socket did nothing. With one of three pods stopping and one gone, half of the handshakes failed before; now none.
+- **Retries of API calls:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
 - **Untrusted clients:** every client is treated as external: its `x-envoy-*` headers (e.g. a longer timeout) are stripped and a faked `X-Forwarded-For` is ignored. Paths are cleaned before routing (`/api/../actuator` → 404), header names with underscores are refused, headers must arrive within 10 s, and open connections are capped at 60,000.
 - **Request IDs:** the app's `X-Request-Id` is kept if it is 1–64 letters, digits or `. _ : -` (the same rule as core-platform), refused with 400 otherwise, and created as a UUID when missing. It is returned on every answer, so Envoy's and core-platform's log lines always share one `request_id`.
 - **Access log:** one JSON line per request with the same field names as core-platform, plus `upstream_cluster`, `upstream_host`, `upstream_attempts`, `response_flags` (`RL` rate limited, `UO` overflow, `UT` timeout, `UH` no healthy backend, `NR` no route) and `edge_rejected` (which edge rule refused the request). Never the query string, headers or body.
@@ -354,7 +416,7 @@ ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"     
 ```
 
 - **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
-- **Alerts:** 26 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Alerts:** 28 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
 - **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
 - **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; three metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
 - **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
@@ -368,7 +430,7 @@ docs/ROADMAP.md            what is still to come, day by day
 infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus
                            (rules and their tests), Alertmanager, Grafana dashboards, OSRM
 scripts/db/                migration + guardrail test runner
-scripts/dev/               stack health checks
+scripts/dev/               stack health checks, restart of containers whose configuration changed
 scripts/monitoring/        dashboard generator, checks for monitoring configuration and queries
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
@@ -398,7 +460,7 @@ api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.ya
 | 14 | Driver locations: H3 hexagons in Redis, one Lua script per ping that moves the driver and refuses impossible moves (also after a reconnect), two alerts | Done |
 | 15 | Driver positions to Kafka: a ring in memory that loses only the oldest, in order and once per driver, LZ4, unharmed by Kafka outages; positions kept 2 h; two alerts | Done |
 | 16 | gRPC server for core-platform (ride offers, trip updates; shared token) and live tracking: the rider sees the driver from any pod, only during the trip; three alerts | Done |
-| 17 | Clean deploys, maps, drivers: staggered reconnects, OSRM with circuit breaker and fallback, driver sign-up, KYC, going online, audit log | Planned |
+| 17 | Clean deploys, maps, drivers: apps move one after the other from a stopping pod, OSRM with circuit breaker and fallback, driver sign-up, KYC, going online, suspension, admins, audit log; two alerts | Done |
 | 18 | Prices, surge, caches, CI: signed quotes used once, demand and supply per hexagon, one computation per key, scans on every push | Planned |
 | 19 | Booking, trips, events: trip state machine, access per user, transactional outbox relay, dead-letter topics | Planned |
 | 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, trip state after a reconnect | Planned |

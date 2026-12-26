@@ -1,12 +1,12 @@
 # Roadmap: Days 17–25
 
-Days 1–16 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–17 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
 | Day | Topic | Needs |
 |---|---|---|
-| [17](#day-17-clean-deploys-maps-drivers) | Clean deploys, maps, drivers | – |
+| [17](#day-17-clean-deploys-maps-drivers) | Clean deploys, maps, drivers (done) | – |
 | [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI | routes and online drivers (17) |
 | [19](#day-19-booking-trips-events) | Booking, trips, events | quotes (18) |
 | [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state | trips (19), drivers and routes (17) |
@@ -32,19 +32,21 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 17: Clean deploys, maps, drivers
 
+**Done** on 26 December 2026. How it works is in the README: [a pod stops](../README.md#a-pod-stops), [routes](../README.md#routes-comuberrouting-osrm), [drivers](../README.md#drivers-comuberdriver-comuberadmin).
+
 **Built**
-- **Staggered reconnects:** when a gateway pod stops, it tells each app to reconnect after its own random delay, spread over the shutdown time. Apps that lose the connection without a message wait with growing, random delays.
+- **Staggered reconnects:** when a gateway pod stops, it gives each app its own turn to move, 1,000 a second, or faster when the shutdown time is short. The old socket stays open until the new one is. Apps that lose the connection without a message wait with growing, random delays.
 - **OSRM** with a map of Bengaluru, cut from a pinned OpenStreetMap extract (algorithm MLD), reachable only inside the Docker network. The port published today goes away.
-- **Route client** in core-platform: 200 ms limit, circuit breaker, a cap on calls at the same time. Without OSRM it answers with the straight line times a detour factor, marked as an estimate.
+- **Route client** in core-platform: 150 ms limit, circuit breaker, a cap on calls at the same time. Without OSRM it answers with the straight line times a detour factor, marked as an estimate.
 - **Drivers:** driver sign-up with vehicle and licence, KYC queue and decisions for ops, going online and offline, suspension.
-- **Ops access:** admin endpoints only for the role ADMIN; the first admin is created by a command on the server, never through the API. Every admin action goes into an append-only audit log.
+- **Ops access:** admin endpoints only for the role ADMIN; the first admin is created by a command on the server, never through the API. Every decision of an admin goes into an append-only audit log.
 
 **Protects against:** all apps reconnecting in the same second; a slow map service holding up requests; an unapproved or suspended driver getting rides; admin actions nobody can trace.
 
 **Done when**
 - One of two gateway pods with 3,000 sockets is stopped: every app is back on the other pod, spread over the planned time, none refused.
 - With OSRM frozen, a route answers within 250 ms.
-- A suspended driver is offline, has no socket and is in no hexagon.
+- A suspended driver is offline and in no hexagon before the admin gets the answer, and cannot go online again. The socket stays open on purpose: the app shows the reason, and nothing else works on it. Ending tokens and sockets at once needs its own mechanism, which Day 21 builds for every kind of ban.
 
 ## Day 18: Prices, surge, caches, CI
 
@@ -87,6 +89,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 - **Two guards against double booking:** the lock in Redis and, because a lock can expire or be lost, a version check on driver and trip in Postgres. The second one decides.
 - **Ride PIN:** 4 random digits, stored only as HMAC, 5 attempts, used once. Shown to the rider only. If Redis loses it, the rider gets a new one, so a trip can always start.
 - **Live tracking** (Day 16) is switched on at assignment and off at the end; the stop is repeated until it is acknowledged, and running trips are started again after a Redis restart.
+- **Silent drivers:** a driver whose phone has sent nothing for 15 minutes goes offline by itself. The rule must first check that Redis has been up all that time: otherwise a Redis restart would send every driver home.
 - **Reconnect state:** an app that comes back gets its current trip and status in one answer, so nothing missed on the way matters.
 
 **Protects against:** one driver on two trips; two drivers for one rider; offers to phones that are gone; the wrong passenger; PIN guessing; an app showing an old state after a tunnel.
