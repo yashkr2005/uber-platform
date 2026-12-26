@@ -364,6 +364,12 @@ class AuthApiIT extends IntegrationTest {
 
     // --- Step-up CAPTCHA ---------------------------------------------------------
 
+    /** The fake answers the first call too late, as Cloudflare does to a new JVM. */
+    @Test
+    void aNewPodConnectsToCloudflareBeforeItIsReady() {
+        assertThat(TURNSTILE.warmUps()).as("asked again after the slow first call").isGreaterThanOrEqualTo(2);
+    }
+
     @Test
     void threeWrongPasswordsRequireACaptchaFirst() throws Exception {
         String phone = newPhone();

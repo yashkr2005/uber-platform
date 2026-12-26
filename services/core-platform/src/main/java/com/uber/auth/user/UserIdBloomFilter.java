@@ -112,14 +112,21 @@ public class UserIdBloomFilter {
         }
     }
 
+    /**
+     * Also opens the connection to Redis before the pod gets requests. Several
+     * tries: the first call of a new JVM can take longer than the timeout.
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void rebuildIfMissing() {
-        try {
-            if (!Boolean.TRUE.equals(redis.hasKey(KEY))) {
-                rebuildInBackground();
+        for (int i = 0; i < 3; i++) {
+            try {
+                if (!Boolean.TRUE.equals(redis.hasKey(KEY))) {
+                    rebuildInBackground();
+                }
+                return;
+            } catch (DataAccessException e) {
+                log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("user_bloom_check_failed");
             }
-        } catch (DataAccessException e) {
-            log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("user_bloom_check_failed");
         }
     }
 

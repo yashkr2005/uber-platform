@@ -24,6 +24,7 @@ public final class FakeTurnstile {
     private final HttpServer server;
     private final AtomicReference<String> lastRemoteIp = new AtomicReference<>();
     private final AtomicInteger calls = new AtomicInteger();
+    private final AtomicInteger warmUps = new AtomicInteger();
 
     private FakeTurnstile(HttpServer server) {
         this.server = server;
@@ -35,9 +36,12 @@ public final class FakeTurnstile {
             FakeTurnstile fake = new FakeTurnstile(server);
             server.createContext("/siteverify", exchange -> {
                 Map<String, String> form = parse(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                String token = form.getOrDefault("response", "");
                 fake.calls.incrementAndGet();
                 fake.lastRemoteIp.set(form.get("remoteip"));
-                String token = form.getOrDefault("response", "");
+                if ("warm-up".equals(token) && fake.warmUps.incrementAndGet() == 1) {
+                    sleep(3_000);   // like the first call of a new JVM: too slow, the app must ask again
+                }
                 if ("slow".equals(token)) {
                     sleep(3_000);
                 }
@@ -62,6 +66,10 @@ public final class FakeTurnstile {
 
     public String lastRemoteIp() {
         return lastRemoteIp.get();
+    }
+
+    public int warmUps() {
+        return warmUps.get();
     }
 
     public int calls() {
