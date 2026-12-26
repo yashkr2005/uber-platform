@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http"
@@ -22,6 +23,12 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 )
 
 type syncBuffer struct {
@@ -44,6 +51,7 @@ func (b *syncBuffer) String() string {
 type startedLine struct {
 	WS    string `json:"ws_addr"`
 	Admin string `json:"admin_addr"`
+	GRPC  string `json:"grpc_addr"`
 }
 
 // waitForStart reads the addresses from the gateway_started log line.
@@ -121,10 +129,11 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	exit := make(chan int, 1)
 	go func() {
 		exit <- run(ctx, func(key string) string {
-			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test",
-				"JWKS_URL":      "http://127.0.0.1:1/jwks", // nothing listens there: no keys, not ready
-				"REDIS_ADDR":    "127.0.0.1:1",             // nor here: Redis being down must not stop the gateway
-				"KAFKA_BROKERS": "127.0.0.1:1",             // nor Kafka
+			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test",
+				"GATEWAY_GRPC_TOKEN": serviceToken,
+				"JWKS_URL":           "http://127.0.0.1:1/jwks", // nothing listens there: no keys, not ready
+				"REDIS_ADDR":         "127.0.0.1:1",             // nor here: Redis being down must not stop the gateway
+				"KAFKA_BROKERS":      "127.0.0.1:1",             // nor Kafka
 			}[key]
 		}, &out)
 	}()
@@ -152,10 +161,12 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	}
 }
 
-// The whole gateway, wired as in production: real RS256 token, real key
-// set over HTTP, a socket through /ws/connect, its entry and the driver's
-// position in Redis, then SIGTERM (which deletes the entry).
-func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
+const serviceToken = "0123456789abcdef0123456789abcdef"
+
+// tokens stands in for core-platform: it returns the URL of a key set and a
+// function that signs access tokens with that key.
+func tokens(t *testing.T) (jwksURL string, sign func(userID, role string) string) {
+	t.Helper()
 	key, _ := rsa.GenerateKey(rand.Reader, 2048)
 	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
@@ -164,12 +175,23 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 			"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
 		}}})
 	}))
-	defer jwks.Close()
-	token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": "uber-platform", "aud": []string{"uber-apps"},
-		"sub": "0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e", "role": "DRIVER", "city_id": "BLR",
-		"iat": time.Now().Unix(), "exp": time.Now().Add(15 * time.Minute).Unix()})
-	token.Header["kid"] = "k1"
-	signed, _ := token.SignedString(key)
+	t.Cleanup(jwks.Close)
+	return jwks.URL, func(userID, role string) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{"iss": "uber-platform", "aud": []string{"uber-apps"},
+			"sub": userID, "role": role, "city_id": "BLR",
+			"iat": time.Now().Unix(), "exp": time.Now().Add(15 * time.Minute).Unix()})
+		token.Header["kid"] = "k1"
+		signed, _ := token.SignedString(key)
+		return signed
+	}
+}
+
+// The whole gateway, wired as in production: real RS256 token, real key
+// set over HTTP, a socket through /ws/connect, its entry and the driver's
+// position in Redis, then SIGTERM (which deletes the entry).
+func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
+	jwksURL, sign := tokens(t)
+	signed := sign("0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e", "DRIVER")
 
 	redis := miniredis.RunT(t)
 	broker, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(12, "driver.location"))
@@ -184,8 +206,9 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	exit := make(chan int, 1)
 	go func() {
 		exit <- run(ctx, func(k string) string {
-			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwks.URL,
-				"REDIS_ADDR": redis.Addr(), "KAFKA_BROKERS": strings.Join(broker.ListenAddrs(), ","),
+			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwksURL,
+				"GATEWAY_GRPC_TOKEN": serviceToken,
+				"REDIS_ADDR":         redis.Addr(), "KAFKA_BROKERS": strings.Join(broker.ListenAddrs(), ","),
 				"GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "3s"}[k]
 		}, &out)
 	}()
@@ -301,5 +324,142 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	}
 	if strings.Contains(out.String(), signed) {
 		t.Fatal("the token reached the logs")
+	}
+}
+
+// gateway is one running pod.
+type gateway struct {
+	startedLine
+	out  *syncBuffer
+	grpc dispatchv1.LocationGatewayServiceClient
+}
+
+func startGateway(t *testing.T, name, jwksURL, redisAddr string) *gateway {
+	t.Helper()
+	g := &gateway{out: &syncBuffer{}}
+	ctx, sigterm := context.WithCancel(context.Background())
+	exit := make(chan int, 1)
+	go func() {
+		exit <- run(ctx, func(k string) string {
+			return map[string]string{"POD_NAME": name, "WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0", "DRAIN_DELAY": "0s",
+				"SHUTDOWN_TIMEOUT": "5s", "JWKS_URL": jwksURL, "REDIS_ADDR": redisAddr, "KAFKA_BROKERS": "127.0.0.1:1",
+				"GRPC_ADVERTISE_ADDR": name + ":9090", "GATEWAY_GRPC_TOKEN": serviceToken}[k]
+		}, g.out)
+	}()
+	t.Cleanup(func() { sigterm(); <-exit })
+	g.startedLine = waitForStart(t, g.out)
+	for deadline := time.Now().Add(5 * time.Second); statusOf(t, g.Admin, "/readyz") != 200; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s is never ready", name)
+		}
+	}
+	conn, err := grpc.NewClient(local(g.GRPC), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	g.grpc = dispatchv1.NewLocationGatewayServiceClient(conn)
+	return g
+}
+
+// app is one phone.
+type app struct {
+	t    *testing.T
+	conn io.ReadWriteCloser
+	r    io.Reader
+}
+
+func (g *gateway) connect(t *testing.T, token string) *app {
+	t.Helper()
+	conn, br, _, err := ws.Dialer{Header: ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + token}})}.
+		Dial(context.Background(), "ws://"+local(g.WS)+"/ws/connect")
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	a := &app{t: t, conn: conn, r: conn}
+	if br != nil {
+		a.r = io.MultiReader(br, conn)
+	}
+	a.say(`{"type":"hello"}`) // answered once the registry knows the socket
+	a.hear("UNKNOWN_TYPE")
+	return a
+}
+
+func (a *app) say(text string) { _ = wsutil.WriteClientText(a.conn, []byte(text)) }
+
+// hear returns the next message, which must contain want.
+func (a *app) hear(want string) string {
+	a.t.Helper()
+	f, err := ws.ReadFrame(a.r)
+	if err != nil || !strings.Contains(string(f.Payload), want) {
+		a.t.Fatalf("got %v %q %v, want %s", f.Header.OpCode, f.Payload, err, want)
+	}
+	return string(f.Payload)
+}
+
+// A trip on two pods: core-platform offers it to the driver on pod 1 and tells
+// the rider on pod 2, who then follows the driver until the trip ends.
+func TestATripAcrossTwoPods(t *testing.T) {
+	const (
+		driver = "0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e"
+		rider  = "0193f4b2-7c1e-7d3a-9f00-000000000001"
+		trip   = "0193f4b2-7c1e-7d3a-9f00-0000000000aa"
+		event  = "0193f4b2-7c1e-7d3a-9f00-0000000000bb"
+	)
+	jwksURL, sign := tokens(t)
+	redis := miniredis.RunT(t)
+	pod1, pod2 := startGateway(t, "gw-1", jwksURL, redis.Addr()), startGateway(t, "gw-2", jwksURL, redis.Addr())
+	driverApp, riderApp := pod1.connect(t, sign(driver, "DRIVER")), pod2.connect(t, sign(rider, "RIDER"))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+serviceToken)
+
+	offer := &dispatchv1.PushRideOfferRequest{OfferId: event, TripId: trip, DriverId: driver, PickupLat: 12.97, PickupLng: 77.59,
+		DropLat: 13.19, DropLng: 77.7, EstimatedFareMinorUnits: 24500, Currency: "INR", ExpiresAt: timestamppb.New(time.Now().Add(15 * time.Second))}
+	if resp, err := pod2.grpc.PushRideOffer(ctx, offer); err != nil || resp.GetStatus() != dispatchv1.DeliveryStatus_DELIVERY_STATUS_OFFLINE {
+		t.Fatalf("the pod without the driver: %v %v", resp, err)
+	}
+	if resp, err := pod1.grpc.PushRideOffer(ctx, offer); err != nil || resp.GetStatus() != dispatchv1.DeliveryStatus_DELIVERY_STATUS_DELIVERED {
+		t.Fatalf("offer: %v %v", resp, err)
+	}
+	driverApp.hear(`"type":"ride_offer"`)
+	if resp, err := pod2.grpc.PushTripEvent(ctx, &dispatchv1.PushTripEventRequest{EventId: event, TripId: trip, TargetUserId: rider,
+		Event: &dispatchv1.PushTripEventRequest_DriverAssigned{DriverAssigned: &dispatchv1.DriverAssigned{DriverId: driver, RidePin: "4821"}}}); err != nil ||
+		resp.GetStatus() != dispatchv1.DeliveryStatus_DELIVERY_STATUS_DELIVERED {
+		t.Fatalf("event: %v %v", resp, err)
+	}
+	riderApp.hear(`"ride_pin":"4821"`)
+
+	ping := func(seq int) {
+		driverApp.say(fmt.Sprintf(`{"type":"location","seq":%d,"lat":12.97,"lng":77.59}`, seq))
+		driverApp.hear(fmt.Sprintf(`{"type":"ack","seq":%d}`, seq))
+	}
+	sync := &dispatchv1.SyncTripTrackingRequest{TripId: trip, DriverId: driver, RiderId: rider, Active: true}
+	if resp, err := pod2.grpc.SyncTripTracking(ctx, sync); err != nil || !resp.GetAcknowledged() { // not the driver's pod
+		t.Fatalf("start: %v %v", resp, err)
+	}
+	ping(1)
+	riderApp.hear(`{"type":"driver_location","trip_id":"` + trip + `","lat":12.97,"lng":77.59,`)
+
+	sync.Active = false
+	if resp, err := pod2.grpc.SyncTripTracking(ctx, sync); err != nil || !resp.GetAcknowledged() {
+		t.Fatalf("stop: %v %v", resp, err)
+	}
+	ping(2)
+	time.Sleep(300 * time.Millisecond) // longer than a position takes to the rider
+	riderApp.say(`{"type":"hello","seq":9}`)
+	riderApp.hear(`"seq":9`) // the next message is this answer, not a position
+
+	wantMetrics(t, bodyOf(t, pod1.Admin, "/metrics"), `gateway_tracking_positions_total{result="other_pod"} 1`,
+		`gateway_grpc_calls_total{method="PushRideOffer",result="DELIVERED"} 1`)
+	wantMetrics(t, bodyOf(t, pod2.Admin, "/metrics"), `gateway_grpc_calls_total{method="SyncTripTracking",result="OK"} 2`)
+	for _, g := range []*gateway{pod1, pod2} {
+		for _, secret := range []string{"4821", "12.97", serviceToken} {
+			if strings.Contains(g.out.String(), secret) {
+				t.Fatalf("%q reached the logs", secret)
+			}
+		}
 	}
 }

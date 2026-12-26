@@ -34,7 +34,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Checks that the Java code generated from api/proto/dispatch/v1/dispatch.proto works
- * over a real gRPC call, before Core calls the real gateway (Day 9). The server and
+ * over a real gRPC call, before Core calls the real gateway (Day 26). The server and
  * channel are in-process: same gRPC and protobuf code path as the network, no port.
  */
 class LocationGatewayContractTest {

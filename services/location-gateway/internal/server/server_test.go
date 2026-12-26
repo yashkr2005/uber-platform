@@ -331,3 +331,86 @@ func TestOnShutdownRunsAfterTheDrainWithinTheTimeout(t *testing.T) {
 		t.Fatalf("a hook that runs out of time: %v", err)
 	}
 }
+
+// fakeGRPC records when it was asked to stop.
+type fakeGRPC struct {
+	stopped chan struct{}
+	onStop  func(ctx context.Context) error
+	fail    error
+}
+
+func (f *fakeGRPC) Serve(ln net.Listener) error {
+	defer ln.Close()
+	if f.fail != nil {
+		return f.fail
+	}
+	<-f.stopped
+	return nil
+}
+
+func (f *fakeGRPC) Shutdown(ctx context.Context) error {
+	defer close(f.stopped)
+	if f.onStop != nil {
+		return f.onStop(ctx)
+	}
+	return nil
+}
+
+// While the sockets close, core-platform must still hear "offline" for them.
+// So gRPC stops after them, within the same time limit.
+func TestGRPCStopsAfterTheSockets(t *testing.T) {
+	var socketsClosed, early atomic.Bool
+	g := &fakeGRPC{stopped: make(chan struct{}), onStop: func(ctx context.Context) error {
+		if _, limited := ctx.Deadline(); !limited || !socketsClosed.Load() {
+			early.Store(true)
+		}
+		return nil
+	}}
+	s, _, stop := start(t, testConfig(0, 2*time.Second), Options{GRPC: g, OnShutdown: func(context.Context) error {
+		time.Sleep(200 * time.Millisecond)
+		socketsClosed.Store(true)
+		return nil
+	}})
+	if s.GRPCAddr() == "" {
+		t.Fatal("no gRPC port")
+	}
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if early.Load() {
+		t.Fatal("gRPC stopped before the sockets, or without a time limit")
+	}
+
+	g = &fakeGRPC{stopped: make(chan struct{}), onStop: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
+	_, _, stop = start(t, testConfig(0, 200*time.Millisecond), Options{GRPC: g})
+	if err := stop(); !errors.Is(err, ErrShutdownTimeout) {
+		t.Fatalf("a call that runs out of time: %v", err)
+	}
+}
+
+// A gateway without its gRPC port would look healthy and get no offers.
+func TestAFailingGRPCServerStopsTheGateway(t *testing.T) {
+	g := &fakeGRPC{stopped: make(chan struct{}), fail: errors.New("accept: too many open files")}
+	s := New(testConfig(0, time.Second), logging.New(io.Discard, "gw", "pod", slog.LevelInfo), Options{GRPC: g})
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Run(context.Background()) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "too many open files") {
+			t.Fatalf("got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the gateway kept running")
+	}
+
+	taken, _ := net.Listen("tcp", ":0")
+	defer taken.Close()
+	cfg := testConfig(0, time.Second)
+	cfg.GRPCPort = taken.Addr().(*net.TCPAddr).Port
+	if err := New(cfg, logging.New(io.Discard, "gw", "pod", slog.LevelInfo), Options{GRPC: g}).Listen(); err == nil || !strings.Contains(err.Error(), "gRPC port") {
+		t.Fatalf("a taken port: %v", err)
+	}
+}

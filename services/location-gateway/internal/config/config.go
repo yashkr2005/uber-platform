@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
 // Config holds every setting. Fields are added on the day that uses them.
@@ -55,9 +57,14 @@ type Config struct {
 	// KafkaBrokers are the brokers to ask first (host:port, comma-separated);
 	// they name all the others.
 	KafkaBrokers []string
-	// AdvertiseAddr is where other services reach this pod (host:port),
-	// written into the socket registry; core-platform calls it over gRPC
-	// from Day 18. In Kubernetes: GRPC_ADVERTISE_ADDR=$(POD_IP):9090.
+	// GRPCPort serves core-platform's calls (internal/rpc). Envoy never routes
+	// to it.
+	GRPCPort int
+	// GRPCToken is the secret core-platform presents on every call.
+	GRPCToken logging.Secret
+	// AdvertiseAddr is where other services reach GRPCPort on this pod
+	// (host:port), written into the socket registry.
+	// In Kubernetes: GRPC_ADVERTISE_ADDR=$(POD_IP):9090.
 	AdvertiseAddr string
 	// RegistryTTL is how long a socket's registry entry outlives its pod's
 	// last renewal (renewed every third of it): how long a crashed pod's
@@ -83,11 +90,20 @@ func Load(getenv func(string) string) (Config, error) {
 		MaxConnections:  r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
 		RedisAddr:       r.hostPort("REDIS_ADDR", "redis:6379"),
 		KafkaBrokers:    r.hostPorts("KAFKA_BROKERS", "kafka:29092"),
+		GRPCPort:        r.port("GRPC_PORT", 9090),
+		GRPCToken:       r.secret("GATEWAY_GRPC_TOKEN"),
 		AdvertiseAddr:   r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
 		RegistryTTL:     r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
 	}
-	if cfg.WSPort != 0 && cfg.WSPort == cfg.AdminPort {
-		r.fail("WS_PORT and ADMIN_PORT must differ (both %d)", cfg.WSPort)
+	ports := map[int]string{}
+	for _, p := range []struct {
+		name string
+		port int
+	}{{"WS_PORT", cfg.WSPort}, {"ADMIN_PORT", cfg.AdminPort}, {"GRPC_PORT", cfg.GRPCPort}} {
+		if other, taken := ports[p.port]; taken && p.port != 0 {
+			r.fail("%s and %s must differ (both %d)", other, p.name, p.port)
+		}
+		ports[p.port] = p.name
 	}
 	return cfg, errors.Join(r.errs...)
 }
@@ -115,6 +131,18 @@ func (r *reader) str(key, fallback string) string {
 	}
 	return fallback
 }
+
+// secret has no default: a service that starts without one is open to anybody.
+// The message never shows the value.
+func (r *reader) secret(key string) logging.Secret {
+	v := strings.TrimSpace(r.getenv(key))
+	if len(v) < minSecretLength {
+		r.fail("%s must have at least %d characters (locally: make env creates it)", key, minSecretLength)
+	}
+	return logging.Secret(v)
+}
+
+const minSecretLength = 32
 
 // port accepts 0 (any free port, used by tests) to 65535.
 func (r *reader) port(key string, fallback int) int {

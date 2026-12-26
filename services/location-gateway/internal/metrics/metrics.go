@@ -30,6 +30,10 @@ var (
 	closeCodes   = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
 	registryOps  = []string{"write", "renew", "delete"}
 	kafkaResults = []string{"sent", "dropped", "failed"}
+	liveResults  = []string{"same_pod", "other_pod", "rider_offline", "failed"}
+	grpcMethods  = []string{"PushRideOffer", "PushTripEvent", "SyncTripTracking"}
+	grpcResults  = []string{"DELIVERED", "OFFLINE", "BUFFER_FULL", "EXPIRED", "OK", "REFUSED", "UNAUTHENTICATED",
+		"INVALID_ARGUMENT", "FAILED_PRECONDITION", "DEADLINE_EXCEEDED", "CANCELLED", "UNAVAILABLE", "INTERNAL"}
 )
 
 // Metrics is one gateway process's set of metrics.
@@ -40,6 +44,8 @@ type Metrics struct {
 	closes     *counter
 	registry   *counter
 	kafka      *counter
+	live       *counter
+	grpc       map[string]*counter // by method
 	limited    prometheus.Counter
 	bufferFull prometheus.Counter
 	stores     prometheus.Histogram
@@ -63,6 +69,10 @@ func New() *Metrics {
 		kafka: newCounter(reg, "gateway_kafka_positions_total",
 			"Driver positions for Kafka, by result (sent; dropped: the oldest, when the buffer was full; failed: refused by Kafka, or the pod stopped first).",
 			"result", kafkaResults),
+		live: newCounter(reg, "gateway_tracking_positions_total",
+			"Positions of drivers on a trip, by how they reached the rider (same_pod, other_pod; rider_offline; failed: Redis did not answer or the rider's pod does not listen).",
+			"result", liveResults),
+		grpc: make(map[string]*counter, len(grpcMethods)),
 		limited: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_frames_rate_limited_total",
 			Help: "Frames dropped because the app sent more than its rate limit."}),
 		bufferFull: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_buffer_full_total",
@@ -72,6 +82,11 @@ func New() *Metrics {
 			Buckets: []float64{.00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5}}),
 	}
 	reg.MustRegister(m.limited, m.bufferFull, m.stores)
+	for _, method := range grpcMethods {
+		m.grpc[method] = newCounter(prometheus.WrapRegistererWith(prometheus.Labels{"method": method}, reg), "gateway_grpc_calls_total",
+			"Calls from core-platform, by method and result (the delivery status, OK or REFUSED for tracking, or the gRPC error).",
+			"result", grpcResults)
+	}
 	return m
 }
 
@@ -101,6 +116,18 @@ func (m *Metrics) LocationStored(took time.Duration) { m.stores.Observe(took.Sec
 // KafkaPositions counts n positions under what became of them.
 func (m *Metrics) KafkaPositions(result string, n int) { m.kafka.add(result, n) }
 
+// Tracked counts n positions of drivers on a trip under how they reached the
+// rider.
+func (m *Metrics) Tracked(result string, n int) { m.live.add(result, n) }
+
+// GRPCCall counts one call from core-platform. gRPC only passes on methods of
+// the contract, so an unknown one is a method missing in the list above.
+func (m *Metrics) GRPCCall(method, result string) {
+	if c := m.grpc[method]; c != nil {
+		c.inc(result)
+	}
+}
+
 // RegistryError counts one failed Redis operation (write, renew, delete).
 func (m *Metrics) RegistryError(operation string) { m.registry.inc(operation) }
 
@@ -115,7 +142,7 @@ type counter struct {
 	known map[string]bool
 }
 
-func newCounter(reg *prometheus.Registry, name, help, label string, values []string) *counter {
+func newCounter(reg prometheus.Registerer, name, help, label string, values []string) *counter {
 	c := &counter{vec: prometheus.NewCounterVec(prometheus.CounterOpts{Name: name, Help: help}, []string{label}),
 		known: make(map[string]bool, len(values))}
 	reg.MustRegister(c.vec)

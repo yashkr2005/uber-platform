@@ -45,14 +45,24 @@ const (
 //
 // Every call must carry a deadline (e.g. 150 ms). If a gateway pod stalls, the
 // caller gives up and falls back: the next driver, or a mobile push.
+//
+// Every call must also carry the metadata "authorization: Bearer <token>" with
+// the services' shared token (GATEWAY_GRPC_TOKEN), or it is refused with
+// UNAUTHENTICATED: these calls can show a user anything and decide who sees a
+// driver's position.
 type LocationGatewayServiceClient interface {
 	// Shows a ride offer card to one driver. core-platform finds the gateway pod
 	// holding that driver's socket in Redis (ws:conn:{driver_id}) and calls it.
+	// Answers once the offer has left for the phone. When the deadline or
+	// expires_at comes first, an offer still waiting on the pod is dropped.
 	PushRideOffer(ctx context.Context, in *PushRideOfferRequest, opts ...grpc.CallOption) (*PushRideOfferResponse, error)
 	// Sends one trip update (driver assigned, arrived, started, completed,
 	// cancelled, safety check) to one rider's or driver's socket.
 	PushTripEvent(ctx context.Context, in *PushTripEventRequest, opts ...grpc.CallOption) (*PushTripEventResponse, error)
-	// Starts or stops forwarding the driver's live location to the rider.
+	// Starts or stops forwarding the driver's live location to the rider. Any
+	// gateway pod can take this call, whoever holds the two sockets: the state is
+	// in Redis and counts for all pods at once. If a pod does not answer, ask
+	// another; repeat a stop until it is acknowledged.
 	SyncTripTracking(ctx context.Context, in *SyncTripTrackingRequest, opts ...grpc.CallOption) (*SyncTripTrackingResponse, error)
 }
 
@@ -103,14 +113,24 @@ func (c *locationGatewayServiceClient) SyncTripTracking(ctx context.Context, in 
 //
 // Every call must carry a deadline (e.g. 150 ms). If a gateway pod stalls, the
 // caller gives up and falls back: the next driver, or a mobile push.
+//
+// Every call must also carry the metadata "authorization: Bearer <token>" with
+// the services' shared token (GATEWAY_GRPC_TOKEN), or it is refused with
+// UNAUTHENTICATED: these calls can show a user anything and decide who sees a
+// driver's position.
 type LocationGatewayServiceServer interface {
 	// Shows a ride offer card to one driver. core-platform finds the gateway pod
 	// holding that driver's socket in Redis (ws:conn:{driver_id}) and calls it.
+	// Answers once the offer has left for the phone. When the deadline or
+	// expires_at comes first, an offer still waiting on the pod is dropped.
 	PushRideOffer(context.Context, *PushRideOfferRequest) (*PushRideOfferResponse, error)
 	// Sends one trip update (driver assigned, arrived, started, completed,
 	// cancelled, safety check) to one rider's or driver's socket.
 	PushTripEvent(context.Context, *PushTripEventRequest) (*PushTripEventResponse, error)
-	// Starts or stops forwarding the driver's live location to the rider.
+	// Starts or stops forwarding the driver's live location to the rider. Any
+	// gateway pod can take this call, whoever holds the two sockets: the state is
+	// in Redis and counts for all pods at once. If a pod does not answer, ask
+	// another; repeat a stop until it is acknowledged.
 	SyncTripTracking(context.Context, *SyncTripTrackingRequest) (*SyncTripTrackingResponse, error)
 	mustEmbedUnimplementedLocationGatewayServiceServer()
 }

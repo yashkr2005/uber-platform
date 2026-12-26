@@ -25,16 +25,26 @@ option java_package = "com.uber.grpc.dispatch.v1";
 //
 // Every call must carry a deadline (e.g. 150 ms). If a gateway pod stalls, the
 // caller gives up and falls back: the next driver, or a mobile push.
+//
+// Every call must also carry the metadata "authorization: Bearer <token>" with
+// the services' shared token (GATEWAY_GRPC_TOKEN), or it is refused with
+// UNAUTHENTICATED: these calls can show a user anything and decide who sees a
+// driver's position.
 service LocationGatewayService {
   // Shows a ride offer card to one driver. core-platform finds the gateway pod
   // holding that driver's socket in Redis (ws:conn:{driver_id}) and calls it.
+  // Answers once the offer has left for the phone. When the deadline or
+  // expires_at comes first, an offer still waiting on the pod is dropped.
   rpc PushRideOffer(PushRideOfferRequest) returns (PushRideOfferResponse);
 
   // Sends one trip update (driver assigned, arrived, started, completed,
   // cancelled, safety check) to one rider's or driver's socket.
   rpc PushTripEvent(PushTripEventRequest) returns (PushTripEventResponse);
 
-  // Starts or stops forwarding the driver's live location to the rider.
+  // Starts or stops forwarding the driver's live location to the rider. Any
+  // gateway pod can take this call, whoever holds the two sockets: the state is
+  // in Redis and counts for all pods at once. If a pod does not answer, ask
+  // another; repeat a stop until it is acknowledged.
   rpc SyncTripTracking(SyncTripTrackingRequest) returns (SyncTripTrackingResponse);
 }
 
@@ -44,12 +54,14 @@ enum DeliveryStatus {
   // 0 is what a reader sees when the field was never set. It must not mean
   // success, so a bug that forgets to set the status is never read as DELIVERED.
   DELIVERY_STATUS_UNSPECIFIED = 0;
-  // Written to the user's WebSocket send buffer.
+  // A ride offer: written to the driver's socket. A trip event: in the user's
+  // send buffer. The phone may still lose it: only the app knows what it showed.
   DELIVERY_STATUS_DELIVERED = 1;
   // This pod has no socket for the user (they disconnected or moved pods).
   DELIVERY_STATUS_OFFLINE = 2;
   // The user's connection is too slow and its send buffer is full. The frame
-  // was dropped instead of blocking the gateway.
+  // was dropped instead of blocking the gateway, and the socket is closed; the
+  // app reconnects.
   DELIVERY_STATUS_BUFFER_FULL = 3;
   // The offer arrived after expires_at; it was not shown.
   DELIVERY_STATUS_EXPIRED = 4;
@@ -58,7 +70,8 @@ enum DeliveryStatus {
 // --- PushRideOffer -----------------------------------------------------------
 
 message PushRideOfferRequest {
-  // UUIDv7. A retry sends the same offer_id; the gateway shows it only once.
+  // UUIDv7. A retry sends the same offer_id; the gateway shows it only once
+  // per socket (after a reconnect the app may have lost it, so it is sent again).
   string offer_id = 1;
   string trip_id = 2;
   string driver_id = 3;
@@ -79,9 +92,9 @@ message PushRideOfferRequest {
   // Driving time to the pickup, from OSRM.
   int32 pickup_eta_seconds = 12;
 
-  // When the offer ends (the driver's 15 s Redis lock expires). The gateway
-  // drops an offer that arrives later (DELIVERY_STATUS_EXPIRED), and the
-  // driver app uses it for the countdown.
+  // Required. When the offer ends (the driver's 15 s Redis lock expires). The
+  // gateway drops an offer that arrives later (DELIVERY_STATUS_EXPIRED), and
+  // tells the driver app how much time is left, for the countdown.
   google.protobuf.Timestamp expires_at = 13;
 }
 
@@ -119,7 +132,8 @@ message PushTripEventResponse {
   string pod_id = 2;
 }
 
-// Sent to the rider when a driver accepts.
+// Sent to the rider when a driver accepts. The gateway refuses to send it to
+// that driver, because of the PIN.
 message DriverAssigned {
   string driver_id = 1;
   string driver_name = 2;
@@ -183,10 +197,17 @@ message SyncTripTrackingRequest {
   // true: start forwarding the driver's location pings to the rider (when a
   // driver is assigned). false: stop at once (trip completed or cancelled), so
   // the rider can never follow the driver after the trip.
+  //
+  // A stop is final for its trip: a start that arrives later (a retry that was
+  // overtaken) is refused. A stop never ends another trip of the same driver.
+  // A stop that never comes is replaced by a time limit, 6 h after the last
+  // start; for a longer ride, send the start again.
   bool active = 4;
 }
 
 message SyncTripTrackingResponse {
+  // false: this trip was already stopped, so the start was refused. A call that
+  // could not be saved fails with UNAVAILABLE instead; repeat it.
   bool acknowledged = 1;
   string pod_id = 2;
 }

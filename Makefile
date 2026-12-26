@@ -6,7 +6,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run edge-verify monitoring-verify dashboards grafana-password
+.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -24,6 +24,7 @@ BUF        := github.com/bufbuild/buf/cmd/buf@v1.76.0
 GEN_GO     := google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 GEN_GO_GRPC:= google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
 GOVULNCHECK:= golang.org/x/vuln/cmd/govulncheck@v1.11.0
+GRPCURL    := fullstorydev/grpcurl:v1.9.3
 GO_DOCKER  := docker run --rm -v "$(CURDIR)":/repo -w /repo -v uber-go:/go -e GOCACHE=/go/.cache/go-build \
                 -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
 GO_RUN     := $(GO_DOCKER) $(GO_IMAGE)
@@ -120,20 +121,31 @@ gateway-test: ## Format check, vet and test location-gateway (Go), with the race
 
 gateway-it: ## Test location-gateway against the stack's real Redis and Kafka (make up first)
 	$(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 -e KAFKA_TEST_BROKERS=kafka:29092 $(GO_IMAGE) \
-	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/ ./internal/kafka/'
+	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/ ./internal/kafka/ ./internal/tracking/'
 
 gateway-vuln: ## Check location-gateway's dependencies and Go version for known vulnerabilities
 	$(GO_RUN) sh -c 'cd $(GATEWAY_DIR) && go run $(GOVULNCHECK) ./...'
 
-gateway-run: ## Run location-gateway on the local stack (WebSockets :8090 via Envoy, health :8091)
+gateway-run: env ## Run location-gateway on the local stack (WebSockets :8090 via Envoy, health :8091)
 	@# Built, then exec'd, so the gateway itself receives Ctrl+C / docker stop
 	@# (under `go run` the go tool would). --stop-timeout 45 covers its
 	@# DRAIN_DELAY (5 s) + SHUTDOWN_TIMEOUT (30 s) + the last send to Kafka (3 s). --network-alias: Envoy
 	@# finds it by this name, like a Kubernetes Service. GRPC_ADVERTISE_ADDR is
-	@# what its ws:conn entries in Redis name (a pod IP in Kubernetes).
-	$(GO_DOCKER) -i $$([ -t 0 ] && echo -t) --name uber-location-gateway --network $(STACK_NET) --network-alias location-gateway \
+	@# what its ws:conn entries in Redis name (a pod IP in Kubernetes). The
+	@# gRPC port is not published: only containers on the stack's network reach
+	@# it. Of infra/.env the gateway gets its token only, not the other secrets.
+	GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" $(GO_DOCKER) -e GATEWAY_GRPC_TOKEN \
+	  -i $$([ -t 0 ] && echo -t) --name uber-location-gateway --network $(STACK_NET) --network-alias location-gateway \
 	  -p 127.0.0.1:8090:8090 -p 127.0.0.1:8091:8091 --stop-timeout 45 -e GRPC_ADVERTISE_ADDR=location-gateway:9090 \
 	  $(GO_IMAGE) sh -c 'cd $(GATEWAY_DIR) && go build -o /tmp/gateway ./cmd/gateway && exec /tmp/gateway'
+
+gateway-call: ## Call the gateway like core-platform does: RPC=SyncTripTracking DATA='{"trip_id":"..."}'
+	@# RPC and DATA reach the shell as variables (make exports them), so quotes
+	@# in the JSON are safe. grpcurl reads the token from its environment.
+	@GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" docker run --rm --network $(STACK_NET) \
+	  -e GATEWAY_GRPC_TOKEN -v "$(CURDIR)/api/proto":/proto:ro $(GRPCURL) -plaintext -max-time 3 -expand-headers \
+	  -H 'authorization: Bearer $${GATEWAY_GRPC_TOKEN}' -import-path /proto -proto dispatch/v1/dispatch.proto \
+	  -d "$$DATA" location-gateway:9090 "dispatch.v1.LocationGatewayService/$$RPC"
 
 reset: ## DELETE all local Postgres and Kafka data, then start fresh
 	@read -p "Delete ALL local Postgres and Kafka data? [y/N] " a; [ "$$a" = y ] || { echo "Cancelled."; exit 1; }

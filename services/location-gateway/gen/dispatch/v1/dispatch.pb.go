@@ -42,12 +42,14 @@ const (
 	// 0 is what a reader sees when the field was never set. It must not mean
 	// success, so a bug that forgets to set the status is never read as DELIVERED.
 	DeliveryStatus_DELIVERY_STATUS_UNSPECIFIED DeliveryStatus = 0
-	// Written to the user's WebSocket send buffer.
+	// A ride offer: written to the driver's socket. A trip event: in the user's
+	// send buffer. The phone may still lose it: only the app knows what it showed.
 	DeliveryStatus_DELIVERY_STATUS_DELIVERED DeliveryStatus = 1
 	// This pod has no socket for the user (they disconnected or moved pods).
 	DeliveryStatus_DELIVERY_STATUS_OFFLINE DeliveryStatus = 2
 	// The user's connection is too slow and its send buffer is full. The frame
-	// was dropped instead of blocking the gateway.
+	// was dropped instead of blocking the gateway, and the socket is closed; the
+	// app reconnects.
 	DeliveryStatus_DELIVERY_STATUS_BUFFER_FULL DeliveryStatus = 3
 	// The offer arrived after expires_at; it was not shown.
 	DeliveryStatus_DELIVERY_STATUS_EXPIRED DeliveryStatus = 4
@@ -204,7 +206,8 @@ func (RideCheckReason) EnumDescriptor() ([]byte, []int) {
 
 type PushRideOfferRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UUIDv7. A retry sends the same offer_id; the gateway shows it only once.
+	// UUIDv7. A retry sends the same offer_id; the gateway shows it only once
+	// per socket (after a reconnect the app may have lost it, so it is sent again).
 	OfferId  string `protobuf:"bytes,1,opt,name=offer_id,json=offerId,proto3" json:"offer_id,omitempty"`
 	TripId   string `protobuf:"bytes,2,opt,name=trip_id,json=tripId,proto3" json:"trip_id,omitempty"`
 	DriverId string `protobuf:"bytes,3,opt,name=driver_id,json=driverId,proto3" json:"driver_id,omitempty"`
@@ -221,9 +224,9 @@ type PushRideOfferRequest struct {
 	Currency                string `protobuf:"bytes,11,opt,name=currency,proto3" json:"currency,omitempty"`
 	// Driving time to the pickup, from OSRM.
 	PickupEtaSeconds int32 `protobuf:"varint,12,opt,name=pickup_eta_seconds,json=pickupEtaSeconds,proto3" json:"pickup_eta_seconds,omitempty"`
-	// When the offer ends (the driver's 15 s Redis lock expires). The gateway
-	// drops an offer that arrives later (DELIVERY_STATUS_EXPIRED), and the
-	// driver app uses it for the countdown.
+	// Required. When the offer ends (the driver's 15 s Redis lock expires). The
+	// gateway drops an offer that arrives later (DELIVERY_STATUS_EXPIRED), and
+	// tells the driver app how much time is left, for the countdown.
 	ExpiresAt     *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=expires_at,json=expiresAt,proto3" json:"expires_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -639,7 +642,8 @@ func (x *PushTripEventResponse) GetPodId() string {
 	return ""
 }
 
-// Sent to the rider when a driver accepts.
+// Sent to the rider when a driver accepts. The gateway refuses to send it to
+// that driver, because of the PIN.
 type DriverAssigned struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	DriverId         string                 `protobuf:"bytes,1,opt,name=driver_id,json=driverId,proto3" json:"driver_id,omitempty"`
@@ -975,6 +979,11 @@ type SyncTripTrackingRequest struct {
 	// true: start forwarding the driver's location pings to the rider (when a
 	// driver is assigned). false: stop at once (trip completed or cancelled), so
 	// the rider can never follow the driver after the trip.
+	//
+	// A stop is final for its trip: a start that arrives later (a retry that was
+	// overtaken) is refused. A stop never ends another trip of the same driver.
+	// A stop that never comes is replaced by a time limit, 6 h after the last
+	// start; for a longer ride, send the start again.
 	Active        bool `protobuf:"varint,4,opt,name=active,proto3" json:"active,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1039,9 +1048,11 @@ func (x *SyncTripTrackingRequest) GetActive() bool {
 }
 
 type SyncTripTrackingResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Acknowledged  bool                   `protobuf:"varint,1,opt,name=acknowledged,proto3" json:"acknowledged,omitempty"`
-	PodId         string                 `protobuf:"bytes,2,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// false: this trip was already stopped, so the start was refused. A call that
+	// could not be saved fails with UNAVAILABLE instead; repeat it.
+	Acknowledged  bool   `protobuf:"varint,1,opt,name=acknowledged,proto3" json:"acknowledged,omitempty"`
+	PodId         string `protobuf:"bytes,2,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

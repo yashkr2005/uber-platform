@@ -1,9 +1,10 @@
-// Package server runs the gateway's two HTTP servers and stops them cleanly.
+// Package server runs the gateway's servers and stops them cleanly.
 //
 //   - public (WS_PORT, 8090): the apps' WebSockets, reached through Envoy only.
 //   - admin (ADMIN_PORT, 8091): /healthz and /readyz for Kubernetes,
 //     /metrics for Prometheus. Envoy never routes to it, so nobody outside
 //     the cluster sees pod state.
+//   - gRPC (GRPC_PORT, 9090): core-platform's calls; not for the apps either.
 //
 // On SIGTERM (a deploy, a scale-down) the pod does not just die: Kubernetes
 // keeps sending new connections for a few seconds after it decides to stop a
@@ -14,6 +15,8 @@
 //  3. Stop accepting, let in-flight requests finish within SHUTDOWN_TIMEOUT.
 //     At the same time OnShutdown runs: WebSockets are not requests (they
 //     were taken over from net/http), so the socket hub closes them itself.
+//     The gRPC port stays open meanwhile: core-platform hears that a user is
+//     gone instead of getting no answer.
 //  4. Exit. Anything still running after the timeout is cut off.
 package server
 
@@ -49,9 +52,18 @@ type Options struct {
 	OnShutdown func(ctx context.Context) error
 	// Metrics serves /metrics on the admin port, for Prometheus.
 	Metrics http.Handler
+	// GRPC answers core-platform's calls (nil: no gRPC port).
+	GRPC GRPCServer
 }
 
-// Server holds both HTTP servers. Create it with New, bind with Listen, then Run.
+// GRPCServer is rpc.Server.
+type GRPCServer interface {
+	Serve(net.Listener) error
+	// Shutdown lets running calls finish until ctx ends; Serve then returns nil.
+	Shutdown(ctx context.Context) error
+}
+
+// Server holds the servers. Create it with New, bind with Listen, then Run.
 type Server struct {
 	cfg      config.Config
 	opts     Options
@@ -60,10 +72,11 @@ type Server struct {
 	admin    *http.Server
 	publicLn net.Listener
 	adminLn  net.Listener
+	grpcLn   net.Listener
 	ready    atomic.Bool
 }
 
-// New builds both servers. Paths not added by opts.Routes answer 404
+// New builds the HTTP servers. Paths not added by opts.Routes answer 404
 // problem+json.
 func New(cfg config.Config, log *slog.Logger, opts Options) *Server {
 	s := &Server{cfg: cfg, opts: opts, log: log}
@@ -127,7 +140,7 @@ func probe(w http.ResponseWriter, status int, state string) {
 	_, _ = w.Write(body)
 }
 
-// Listen binds both ports (0 = any free port, for tests). It is separate
+// Listen binds the ports (0 = any free port, for tests). It is separate
 // from Run so a port already in use fails the start right away.
 func (s *Server) Listen() error {
 	var err error
@@ -138,21 +151,37 @@ func (s *Server) Listen() error {
 		_ = s.publicLn.Close()
 		return fmt.Errorf("admin port %d: %w", s.cfg.AdminPort, err)
 	}
+	if s.opts.GRPC != nil {
+		if s.grpcLn, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.GRPCPort)); err != nil {
+			_ = s.publicLn.Close()
+			_ = s.adminLn.Close()
+			return fmt.Errorf("gRPC port %d: %w", s.cfg.GRPCPort, err)
+		}
+	}
 	return nil
 }
 
-// PublicAddr and AdminAddr are the bound addresses (after Listen).
+// PublicAddr, AdminAddr and GRPCAddr are the bound addresses (after Listen).
 func (s *Server) PublicAddr() string { return s.publicLn.Addr().String() }
 func (s *Server) AdminAddr() string  { return s.adminLn.Addr().String() }
+func (s *Server) GRPCAddr() string {
+	if s.grpcLn == nil {
+		return ""
+	}
+	return s.grpcLn.Addr().String()
+}
 
 // Run serves until ctx is cancelled (SIGTERM), then drains and stops. It
 // returns early with an error if a server fails on its own.
 func (s *Server) Run(ctx context.Context) error {
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	go func() { errc <- serve(s.public, s.publicLn) }()
 	go func() { errc <- serve(s.admin, s.adminLn) }()
+	if s.opts.GRPC != nil {
+		go func() { errc <- s.opts.GRPC.Serve(s.grpcLn) }()
+	}
 	s.ready.Store(true)
-	s.log.Info("gateway_started", "ws_addr", s.PublicAddr(), "admin_addr", s.AdminAddr())
+	s.log.Info("gateway_started", "ws_addr", s.PublicAddr(), "admin_addr", s.AdminAddr(), "grpc_addr", s.GRPCAddr())
 
 	select {
 	case err := <-errc:
@@ -160,6 +189,11 @@ func (s *Server) Run(ctx context.Context) error {
 		s.ready.Store(false)
 		_ = s.public.Close()
 		_ = s.admin.Close()
+		if s.opts.GRPC != nil {
+			now, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = s.opts.GRPC.Shutdown(now)
+		}
 		return fmt.Errorf("server stopped unexpectedly: %w", err)
 	case <-ctx.Done():
 	}
@@ -181,7 +215,11 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = s.public.Close()
 	}
 	hook.Wait()
-	if err != nil || hookErr != nil {
+	var grpcErr error
+	if s.opts.GRPC != nil {
+		grpcErr = s.opts.GRPC.Shutdown(stopCtx)
+	}
+	if err != nil || hookErr != nil || grpcErr != nil {
 		err = ErrShutdownTimeout
 		s.log.Warn("shutdown_timed_out", "shutdown_timeout_ms", s.cfg.ShutdownTimeout.Milliseconds())
 	}

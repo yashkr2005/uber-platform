@@ -10,8 +10,16 @@ import (
 	"time"
 )
 
+const token = "0123456789abcdef0123456789abcdef"
+
+// env is an environment with these values, and the token the gateway needs.
 func env(values map[string]string) func(string) string {
-	return func(key string) string { return values[key] }
+	return func(key string) string {
+		if v, set := values[key]; set || key != "GATEWAY_GRPC_TOKEN" {
+			return v
+		}
+		return token
+	}
 }
 
 func TestDefaults(t *testing.T) {
@@ -24,7 +32,8 @@ func TestDefaults(t *testing.T) {
 		LogLevel: slog.LevelInfo, DrainDelay: 5 * time.Second, ShutdownTimeout: 30 * time.Second,
 		JWKSURL: "http://core-platform:8080/.well-known/jwks.json", JWTIssuer: "uber-platform",
 		JWTAudience: "uber-apps", MaxConnections: 20000,
-		RedisAddr: "redis:6379", KafkaBrokers: []string{"kafka:29092"}, AdvertiseAddr: net.JoinHostPort(hostname(), "9090"), RegistryTTL: time.Minute,
+		RedisAddr: "redis:6379", KafkaBrokers: []string{"kafka:29092"}, RegistryTTL: time.Minute,
+		GRPCPort: 9090, GRPCToken: token, AdvertiseAddr: net.JoinHostPort(hostname(), "9090"),
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v, want %+v", cfg, want)
@@ -47,7 +56,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		"LOG_LEVEL": "debug", "DRAIN_DELAY": "0s", "SHUTDOWN_TIMEOUT": "2m",
 		"JWKS_URL": "https://auth.example/jwks", "JWT_ISSUER": "iss", "JWT_AUDIENCE": "aud", "WS_MAX_CONNECTIONS": "500",
 		"REDIS_ADDR": "10.0.0.5:6380", "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "30s",
-		"KAFKA_BROKERS": "k1:9092, k2:9093",
+		"KAFKA_BROKERS": "k1:9092, k2:9093", "GRPC_PORT": "9091", "GATEWAY_GRPC_TOKEN": strings.Repeat("k", 32),
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +65,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		cfg.DrainDelay != 0 || cfg.ShutdownTimeout != 2*time.Minute || cfg.JWKSURL != "https://auth.example/jwks" ||
 		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 ||
 		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second ||
+		cfg.GRPCPort != 9091 || cfg.GRPCToken.Reveal() != strings.Repeat("k", 32) ||
 		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) {
 		t.Fatalf("got %+v", cfg)
 	}
@@ -65,15 +75,18 @@ func TestEveryValueCanBeSet(t *testing.T) {
 func TestEveryBadValueIsReportedTogether(t *testing.T) {
 	_, err := Load(env(map[string]string{
 		"WS_PORT": "80800", "ADMIN_PORT": "http", "LOG_LEVEL": "inf",
-		"DRAIN_DELAY": "5", "SHUTDOWN_TIMEOUT": "1h",
+		"DRAIN_DELAY": "5", "SHUTDOWN_TIMEOUT": "1h", "GATEWAY_GRPC_TOKEN": "hunter2",
 	}))
 	if err == nil {
 		t.Fatal("bad values were accepted")
 	}
-	for _, key := range []string{"WS_PORT", "ADMIN_PORT", "LOG_LEVEL", "DRAIN_DELAY", "SHUTDOWN_TIMEOUT"} {
+	for _, key := range []string{"WS_PORT", "ADMIN_PORT", "LOG_LEVEL", "DRAIN_DELAY", "SHUTDOWN_TIMEOUT", "GATEWAY_GRPC_TOKEN"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error does not name %s: %v", key, err)
 		}
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Error("the error shows the token")
 	}
 }
 
@@ -84,6 +97,10 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 		"negative drain":          {"DRAIN_DELAY": "-1s"},
 		"shutdown under a second": {"SHUTDOWN_TIMEOUT": "10ms"},
 		"same port twice":         {"WS_PORT": "9000", "ADMIN_PORT": "9000"},
+		"gRPC on the admin port":  {"GRPC_PORT": "8091"},
+		"gRPC on the WS port":     {"GRPC_PORT": "8090"},
+		"no gRPC token":           {"GATEWAY_GRPC_TOKEN": ""},
+		"gRPC token too short":    {"GATEWAY_GRPC_TOKEN": token[1:]},
 		"JWKS not a URL":          {"JWKS_URL": "core-platform/jwks"},
 		"JWKS over ftp":           {"JWKS_URL": "ftp://core-platform/jwks"},
 		"no socket allowed":       {"WS_MAX_CONNECTIONS": "0"},
@@ -103,8 +120,8 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 	}
 }
 
-func TestBothPortsMayBeZeroInTests(t *testing.T) {
-	if _, err := Load(env(map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0"})); err != nil {
+func TestAllPortsMayBeZeroInTests(t *testing.T) {
+	if _, err := Load(env(map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0"})); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,7 +1,7 @@
 // Package contract checks that the Go code generated from
-// api/proto/dispatch/v1/dispatch.proto works over a real gRPC connection, before
-// the gateway itself is written (Day 9). The connection is in memory (bufconn):
-// same HTTP/2 and protobuf code path as the network, no port needed.
+// api/proto/dispatch/v1/dispatch.proto works over a real gRPC connection. The
+// gateway's own server is tested in internal/rpc. The connection is in memory
+// (bufconn): same HTTP/2 and protobuf code path as the network, no port needed.
 package contract
 
 import (

@@ -1,5 +1,6 @@
 // Command gateway is location-gateway: it holds the apps' WebSockets
-// (/ws/connect) and streams driver locations into Redis and Kafka.
+// (/ws/connect), streams driver locations into Redis, Kafka and the rider's
+// app, and pushes core-platform's ride offers and trip updates (gRPC).
 //
 // Exit codes: 0 after a clean shutdown, 1 when it cannot start or stop
 // cleanly, 2 when the configuration is invalid (fix the environment, a
@@ -23,8 +24,10 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/rpc"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/server"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracking"
 )
 
 // lastSend is how long the positions of the last moments get to reach Kafka
@@ -60,8 +63,12 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	// Redis is not needed to start or to be ready: sockets work without it,
 	// and the registry writes its entries back once Redis answers again.
 	registry.UseLogger(log)
+	rpc.UseLogger(log)
 	rdb := registry.NewClient(cfg.RedisAddr)
 	defer rdb.Close() // deferred first, so it runs last: after the background work below stops
+	// Its own connections: a burst of locations must not hold up the registry.
+	locationRDB := registry.NewClient(cfg.RedisAddr)
+	defer locationRDB.Close()
 
 	// Signing keys and registry entries keep being renewed during the
 	// drain, until run returns.
@@ -72,10 +79,6 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	sockets := registry.New(rdb, registry.Options{Pod: cfg.AdvertiseAddr, Log: log, TTL: cfg.RegistryTTL,
 		OnError: stats.RegistryError})
 	go sockets.Run(background)
-
-	// Its own connections: a burst of locations must not hold up the registry.
-	locationRDB := registry.NewClient(cfg.RedisAddr)
-	defer locationRDB.Close()
 
 	// Kafka is not needed either: positions wait in memory until it answers.
 	positions, err := kafka.New(kafka.Options{Brokers: cfg.KafkaBrokers, Log: log, Metrics: stats})
@@ -89,14 +92,21 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		positions.Close(ctx)
 	}()
 
-	hub := socket.NewHub(socket.Options{
-		Verifier:       verifier,
-		Log:            log,
-		Sink:           location.NewStore(locationRDB, stats.LocationStored, positions.Add),
+	var hub *socket.Hub // set before the first position arrives
+	tracker := tracking.New(tracking.Options{Redis: locationRDB, Pod: cfg.AdvertiseAddr, Log: log, Count: stats.Tracked,
+		Deliver: func(riderID string, frame []byte) bool { return hub.SendLive(riderID, frame) }})
+	hub = socket.NewHub(socket.Options{
+		Verifier: verifier,
+		Log:      log,
+		Sink: location.NewStore(locationRDB, stats.LocationStored, func(p location.Position) {
+			positions.Add(p)
+			tracker.Add(p)
+		}),
 		Registry:       sockets,
 		Metrics:        stats,
 		MaxConnections: cfg.MaxConnections,
 	})
+	go tracker.Run(background)
 	stats.Gauge("gateway_ws_connections", "WebSockets open or being opened on this pod.",
 		func() float64 { return float64(hub.Count()) })
 	stats.Gauge("gateway_ws_connections_max", "WebSockets this pod accepts at most (WS_MAX_CONNECTIONS).",
@@ -117,6 +127,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer
 		Metrics:    stats.Handler(),
 		OnShutdown: hub.Shutdown, // close every socket with 1001 "going away"
+		GRPC: rpc.New(rpc.Options{Token: cfg.GRPCToken, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker,
+			Count: stats.GRPCCall}),
 	})
 	if err := srv.Listen(); err != nil {
 		log.Error("listen_failed", "error", err)

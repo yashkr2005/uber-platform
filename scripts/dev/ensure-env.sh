@@ -40,4 +40,7 @@ add TURNSTILE_SECRET "1x0000000000000000000000000000000AA"
 add MONITOR_DB_PASSWORD "$(openssl rand -hex 24)"
 add GRAFANA_ADMIN_PASSWORD "$(openssl rand -hex 12)"
 
+# Day 16: what core-platform presents to location-gateway's gRPC server.
+add GATEWAY_GRPC_TOKEN "$(openssl rand -hex 32)"
+
 chmod 600 "$ENV_FILE"

@@ -3,8 +3,11 @@ package metrics
 import (
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 )
 
 func scrape(t *testing.T, m *Metrics) string {
@@ -34,6 +37,9 @@ func TestCountersExistAtZeroBeforeAnythingHappens(t *testing.T) {
 		`gateway_registry_errors_total{operation="renew"} 0`,
 		`gateway_ws_frames_rate_limited_total 0`,
 		`gateway_ws_buffer_full_total 0`,
+		`gateway_tracking_positions_total{result="failed"} 0`,
+		`gateway_grpc_calls_total{method="PushRideOffer",result="UNAUTHENTICATED"} 0`,
+		`gateway_grpc_calls_total{method="SyncTripTracking",result="UNAVAILABLE"} 0`,
 	} {
 		has(t, body, line)
 	}
@@ -63,4 +69,31 @@ func TestAGaugeIsReadAtScrapeTime(t *testing.T) {
 	has(t, scrape(t, m), "gateway_test 1")
 	v = 7
 	has(t, scrape(t, m), "gateway_test 7")
+}
+
+func TestCallsAreCountedByMethodAndResult(t *testing.T) {
+	m := New()
+	m.GRPCCall("PushTripEvent", "OFFLINE")
+	m.GRPCCall("PushTripEvent", "Aborted") // not in the list
+	m.GRPCCall("Unknown", "OK")            // must not crash
+	body := scrape(t, m)
+	has(t, body, `gateway_grpc_calls_total{method="PushTripEvent",result="OFFLINE"} 1`)
+	has(t, body, `gateway_grpc_calls_total{method="PushTripEvent",result="other"} 1`)
+	has(t, body, `gateway_grpc_calls_total{method="PushRideOffer",result="OFFLINE"} 0`)
+}
+
+// The lists here must name everything the contract and its server can report,
+// or an alert on a result would silently look at "other".
+func TestEveryDeliveryStatusAndMethodHasItsOwnSeries(t *testing.T) {
+	service := dispatchv1.File_dispatch_v1_dispatch_proto.Services().ByName("LocationGatewayService").Methods()
+	for i := range service.Len() {
+		if name := string(service.Get(i).Name()); !slices.Contains(grpcMethods, name) {
+			t.Errorf("method %s is not counted", name)
+		}
+	}
+	for n, name := range dispatchv1.DeliveryStatus_name {
+		if short := strings.TrimPrefix(name, "DELIVERY_STATUS_"); n != 0 && !slices.Contains(grpcResults, short) {
+			t.Errorf("status %s is not counted", short)
+		}
+	}
 }
