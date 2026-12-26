@@ -23,7 +23,8 @@ RULES = pathlib.Path(__file__).resolve().parents[2] / "infra/prometheus/alerts.y
 
 # Started by hand (make core-run, make gateway-run); their metrics can only be
 # checked while they run.
-BY_HAND = {"core-platform": ("http_server_", "hikaricp_", "jvm_", "auth_", "redis_circuit_", "osrm_circuit_", "route_", "driver_", "pricing_", "surge_"),
+BY_HAND = {"core-platform": ("http_server_", "hikaricp_", "jvm_", "auth_", "redis_circuit_", "osrm_circuit_", "route_", "driver_", "pricing_", "surge_",
+                              "trips_", "trip_", "dispatch_", "outbox_", "gateway_calls_"),   # before the gateway's own gateway_*
            "location-gateway": ("gateway_", "go_", "process_")}
 # Metrics that only appear once something happened.
 APPEAR_LATER = {

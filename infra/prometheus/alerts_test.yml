@@ -335,14 +335,18 @@ tests:
         exp_alerts:
           - exp_labels: { severity: "warning" }
             exp_annotations:
-              summary: 'Global rate limits are off: the rate limit service does not answer'
+              summary: '100% of the requests pass without global rate limits: the rate limit service does not answer in time'
               action: 'make logs s=ratelimit, and check uber-redis-ratelimit'
 
-  - name: RateLimitNotEnforced stays quiet
+  - name: RateLimitNotEnforced stays quiet when a few answers in a hundred come too late
     interval: 1m
     input_series:
       - series: 'envoy_cluster_ratelimit_failure_mode_allowed{envoy_cluster_name="core_platform"}'
-        values: '7x20'
+        values: '0+4x20'
+      - series: 'envoy_cluster_ratelimit_ok{envoy_cluster_name="core_platform"}'
+        values: '0+80x20'
+      - series: 'envoy_cluster_ratelimit_over_limit{envoy_cluster_name="core_platform"}'
+        values: '0+20x20'
     alert_rule_test:
       - eval_time: 10m
         alertname: RateLimitNotEnforced
@@ -808,7 +812,7 @@ tests:
           - exp_labels: { severity: "critical" }
             exp_annotations:
               summary: 'The on-duty keys were last renewed 4m 0s ago; after 5m all drivers are off the map'
-              action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
+              action: "Look for redis_round_failed_will_retry in core-platform's log; it needs Postgres and Redis"
 
   # Two cities, two pods: one city works, in the other one pod has old data.
   - name: SurgeOff
@@ -844,3 +848,190 @@ tests:
       - eval_time: 10m
         alertname: SurgeOff
         exp_alerts: []
+
+  # --- Trips ---------------------------------------------------------------------
+  # Kafka is away for five minutes; every pod sees the same backlog.
+  - name: OutboxStuck
+    interval: 1m
+    input_series:
+      - series: 'outbox_oldest_waiting_seconds{instance="c:1"}'
+        values: '0 30 0 0 60 120 180 240 0x5'
+      - series: 'outbox_oldest_waiting_seconds{instance="c:2"}'
+        values: '0 31 0 0 61 121 181 241 0x5'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: OutboxStuck
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: OutboxStuck
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'The oldest event of the outbox has waited 2m 1s for Kafka'
+              action: "Is uber-kafka up? See outbox_events_not_published_will_retry in core-platform's log and last_error in outbox_events. Nothing is lost: it goes on by itself"
+      - eval_time: 9m
+        alertname: OutboxStuck
+        exp_alerts: []
+
+  # One bad record on one of the partitions; old ones that are already known are quiet.
+  - name: DeadLetters
+    interval: 1m
+    input_series:
+      - series: 'kafka_topic_partition_current_offset{topic="trip.events.DLT",partition="0"}'
+        values: '7x100'
+      - series: 'kafka_topic_partition_current_offset{topic="trip.events.DLT",partition="3"}'
+        values: '0x4 1x100'
+      - series: 'kafka_topic_partition_current_offset{topic="trip.events",partition="3"}'
+        values: '0+50x100'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DeadLetters
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: DeadLetters
+        exp_alerts:
+          - exp_labels: { severity: "warning", topic: "trip.events.DLT" }
+            exp_annotations:
+              summary: 'Records that nobody could process were moved to trip.events.DLT'
+              action: "The reason is in record_moved_to_dead_letter_topic in core-platform's log. Once it is fixed: make dlt-replay TOPIC=<the topic without .DLT>"
+      - eval_time: 80m
+        alertname: DeadLetters
+        exp_alerts: []
+
+  # A pod dies (12 s late, then taken over); later nobody searches any more.
+  - name: DispatchOverdue
+    interval: 1m
+    input_series:
+      - series: 'dispatch_overdue_seconds{instance="c:1"}'
+        values: '0 12 0 0 45 105 165'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DispatchOverdue
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DispatchOverdue
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'A trip has waited 1m 45s for somebody to look for a driver'
+              action: "dispatch_round_failed or dispatch_step_failed in core-platform's log. If there is neither, all slots are busy: look at the dispatch dashboard and add pods"
+
+  - name: NobodyFindsADriver fires when most searches end with nobody
+    interval: 1m
+    input_series:
+      - series: 'trips_changes_total{instance="c:1",status="requested",reason="none"}'
+        values: '0+10x30'
+      - series: 'trips_changes_total{instance="c:1",status="cancelled",reason="no_driver_found"}'
+        values: '0+4x30'
+      - series: 'trips_changes_total{instance="c:2",status="cancelled",reason="no_driver_found"}'
+        values: '0+4x30'
+      - series: 'trips_changes_total{instance="c:2",status="cancelled",reason="changed_mind"}'
+        values: '0+2x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: NobodyFindsADriver
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '80% of bookings end without a driver'
+              action: "Are drivers online (surge dashboard)? Are offers made, and what becomes of them (dispatch dashboard)?"
+
+  # Three bookings at four in the morning, and an ordinary evening.
+  - name: NobodyFindsADriver stays quiet at night and on a normal day
+    interval: 1m
+    input_series:
+      - series: 'trips_changes_total{instance="c:1",status="requested",reason="none"}'
+        values: '0 1 2 3x20 3+20x30'
+      - series: 'trips_changes_total{instance="c:1",status="cancelled",reason="no_driver_found"}'
+        values: '0 1 2 3x20 3+5x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: NobodyFindsADriver
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: NobodyFindsADriver
+        exp_alerts: []
+
+  - name: TripNeverEnds
+    interval: 1m
+    input_series:
+      - series: 'trips_old{instance="c:1"}'
+        values: '0 1x3 0 2x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: TripNeverEnds
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: TripNeverEnds
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '2 trip(s) have been going on for over six hours'
+              action: "SELECT * FROM active_trips WHERE trip_created_at < now() - interval '6 hours'; support ends one with POST /api/v1/admin/trips/{id}/end"
+
+  # Offers fail; the end of a ride is repeated every 5 s until it is confirmed.
+  - name: GatewayNotReachable
+    interval: 1m
+    input_series:
+      - series: 'gateway_calls_seconds_count{instance="c:1",method="offer",result="delivered"}'
+        values: '0+60x5 300x20'
+      - series: 'gateway_calls_seconds_count{instance="c:1",method="offer",result="failed"}'
+        values: '0+1x5 5+30x20'
+      - series: 'gateway_calls_seconds_count{instance="c:1",method="event",result="delivered"}'
+        values: '0+100x25'
+      - series: 'gateway_calls_seconds_count{instance="c:1",method="event",result="failed"}'
+        values: '0+10x25'
+      - series: 'gateway_calls_seconds_count{instance="c:1",method="tracking",result="failed"}'
+        values: '0x10 1x15'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GatewayNotReachable
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: GatewayNotReachable
+        exp_alerts:
+          - exp_labels: { severity: "critical", method: "offer" }
+            exp_annotations:
+              summary: 'core-platform does not reach location-gateway (offer): offers and news do not arrive on phones'
+              action: "gateway_call_failed in core-platform's log has the address and the code. UNAVAILABLE: is it up? DEADLINE_EXCEEDED: too slow. UNAUTHENTICATED: different GATEWAY_GRPC_TOKEN"
+
+  - name: TripNewsLate
+    interval: 1m
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="trip-push",topic="trip.events",partition="0"}'
+        values: '10 400 10 150x10'
+      - series: 'kafka_consumergroup_lag{consumergroup="trip-push",topic="trip.events",partition="1"}'
+        values: '10 10 10 100x10'
+      - series: 'kafka_consumergroup_lag{consumergroup="surge",topic="driver.location",partition="0"}'
+        values: '5000x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: TripNewsLate
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: TripNewsLate
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '250 changes of trips wait to be shown on phones'
+              action: "Is core-platform's listener trip-push running? It waits while Postgres or Redis is away; one record can hold up its partition for 7 s"
+
+  # Somebody plays with a quote; then a pod with another key gets half of the bookings.
+  - name: ManyInvalidQuotes
+    interval: 1m
+    input_series:
+      - series: 'pricing_quotes_checked_total{instance="c:1",result="invalid"}'
+        values: '0+3x20 60+30x20'
+      - series: 'pricing_quotes_checked_total{instance="c:1",result="ok"}'
+        values: '0+300x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ManyInvalidQuotes
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: ManyInvalidQuotes
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'Bookings with prices we have not signed: 0.5 per second'
+              action: "Do all pods have the same QUOTE_SIGNING_KEY? If yes, somebody tries to make up prices: see http_path /api/v1/trips with status 400 in the log"

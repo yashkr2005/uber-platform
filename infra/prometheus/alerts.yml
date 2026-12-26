@@ -124,11 +124,17 @@ groups:
 
       # Rate limiting fails open on purpose; somebody must know while it does.
       - alert: RateLimitNotEnforced
-        expr: sum(rate(envoy_cluster_ratelimit_failure_mode_allowed[5m])) > 0
+        # From 5% on: on a very busy machine a few answers in a thousand come too late,
+        # and "the limits are off" would then be wrong.
+        expr: |
+          sum(rate(envoy_cluster_ratelimit_failure_mode_allowed[5m]))
+            / (sum(rate(envoy_cluster_ratelimit_failure_mode_allowed[5m]))
+               + (sum(rate(envoy_cluster_ratelimit_ok[5m])) or vector(0))
+               + (sum(rate(envoy_cluster_ratelimit_over_limit[5m])) or vector(0))) > 0.05
         for: 1m
         labels: { severity: warning }
         annotations:
-          summary: "Global rate limits are off: the rate limit service does not answer"
+          summary: "{{ $value | humanizePercentage }} of the requests pass without global rate limits: the rate limit service does not answer in time"
           action: "make logs s=ratelimit, and check uber-redis-ratelimit"
 
   - name: core-platform
@@ -176,7 +182,7 @@ groups:
         labels: { severity: critical }
         annotations:
           summary: "The on-duty keys were last renewed {{ $value | humanizeDuration }} ago; after 5m all drivers are off the map"
-          action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
+          action: "Look for redis_round_failed_will_retry in core-platform's log; it needs Postgres and Redis"
 
       # The safe side (nobody pays too much), but drivers get no signal where
       # they are needed. min: one pod without surge would quote other prices
@@ -188,6 +194,89 @@ groups:
         annotations:
           summary: "No surge in {{ $labels.city }}: every price is the normal one, whatever the demand"
           action: "surge_supply_unknown in core-platform's log: positions do not arrive (Kafka, gateway). surge_round_failed: Postgres or Redis"
+
+  - name: trips
+    rules:
+      # Paid trips nobody hears about, and phones that are told nothing.
+      # Normally an event waits less than a second.
+      - alert: OutboxStuck
+        expr: max(outbox_oldest_waiting_seconds) > 60
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The oldest event of the outbox has waited {{ $value | humanizeDuration }} for Kafka"
+          action: "Is uber-kafka up? See outbox_events_not_published_will_retry in core-platform's log and last_error in outbox_events. Nothing is lost: it goes on by itself"
+
+      # Each of them is a change of a trip that somebody was not told.
+      - alert: DeadLetters
+        expr: sum by (topic) (increase(kafka_topic_partition_current_offset{topic=~".+[.]DLT"}[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Records that nobody could process were moved to {{ $labels.topic }}"
+          action: "The reason is in record_moved_to_dead_letter_topic in core-platform's log. Once it is fixed: make dlt-replay TOPIC=<the topic without .DLT>"
+
+      # Riders look at "searching" and nobody searches. A trip whose pod has died
+      # is taken over after 10 s, so 30 s means that nobody takes over.
+      - alert: DispatchOverdue
+        expr: max(dispatch_overdue_seconds) > 30
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "A trip has waited {{ $value | humanizeDuration }} for somebody to look for a driver"
+          action: "dispatch_round_failed or dispatch_step_failed in core-platform's log. If there is neither, all slots are busy: look at the dispatch dashboard and add pods"
+
+      # Too few drivers, or the search is blind: no positions, wrong locks, no
+      # gateway. All of that looks the same to a rider.
+      - alert: NobodyFindsADriver
+        expr: |
+          sum(increase(trips_changes_total{reason="no_driver_found"}[10m]))
+            / (sum(increase(trips_changes_total{status="requested"}[10m])) > 10) > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of bookings end without a driver"
+          action: "Are drivers online (surge dashboard)? Are offers made, and what becomes of them (dispatch dashboard)?"
+
+      # Its rider and driver can do nothing else as long as it is open.
+      - alert: TripNeverEnds
+        expr: max(trips_old) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} trip(s) have been going on for over six hours"
+          action: "SELECT * FROM active_trips WHERE trip_created_at < now() - interval '6 hours'; support ends one with POST /api/v1/admin/trips/{id}/end"
+
+      # Seen from core-platform: a gateway that cannot be reached counts nothing itself.
+      - alert: GatewayNotReachable
+        expr: |
+          sum by (method) (rate(gateway_calls_seconds_count{result="failed"}[2m])) > 0.05
+          and sum by (method) (rate(gateway_calls_seconds_count{result="failed"}[2m]))
+            / sum by (method) (rate(gateway_calls_seconds_count[2m])) > 0.2
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "core-platform does not reach location-gateway ({{ $labels.method }}): offers and news do not arrive on phones"
+          action: "gateway_call_failed in core-platform's log has the address and the code. UNAVAILABLE: is it up? DEADLINE_EXCEEDED: too slow. UNAUTHENTICATED: different GATEWAY_GRPC_TOKEN"
+
+      # Late news is worse than none: "your driver has arrived" ten minutes ago.
+      # KafkaConsumerLagHigh would only notice at 10,000.
+      - alert: TripNewsLate
+        expr: sum(kafka_consumergroup_lag{consumergroup="trip-push"}) > 200
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} changes of trips wait to be shown on phones"
+          action: "Is core-platform's listener trip-push running? It waits while Postgres or Redis is away; one record can hold up its partition for 7 s"
+
+      # A signature that does not fit. Now and then somebody tries; many at once
+      # are riders with good quotes: two pods with different keys.
+      - alert: ManyInvalidQuotes
+        expr: sum(rate(pricing_quotes_checked_total{result="invalid"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Bookings with prices we have not signed: {{ $value | printf \"%.1f\" }} per second"
+          action: "Do all pods have the same QUOTE_SIGNING_KEY? If yes, somebody tries to make up prices: see http_path /api/v1/trips with status 400 in the log"
 
   - name: location-gateway
     rules:
