@@ -38,6 +38,9 @@ env: ## Create infra/.env, or add secrets it is missing (never changes existing 
 
 up: env ## Start everything and wait until it is healthy
 	$(COMPOSE) up -d --wait
+	@# Compose does not restart a container when a file mounted into it changed;
+	@# without this, new alert rules would wait for the next restart.
+	@docker kill --signal HUP uber-prometheus uber-alertmanager >/dev/null
 	@test "$$(docker wait uber-kafka-init)" = 0 || { $(COMPOSE) logs kafka-init; echo "kafka-init failed"; exit 1; }
 	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | awk '/^Kafka topics:/ {t = ""; next} !/^WARNING/ {t = t "  " $$0 "\n"} END {printf "%s", t}'
 	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"

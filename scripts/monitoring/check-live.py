@@ -19,6 +19,7 @@ import urllib.request
 
 PROM, GRAFANA, ALERTS = "http://localhost:9090", "http://localhost:3000", "http://localhost:9093"
 DASHBOARDS = pathlib.Path(__file__).resolve().parents[2] / "infra/grafana/dashboards"
+RULES = pathlib.Path(__file__).resolve().parents[2] / "infra/prometheus/alerts.yml"
 
 # Started by hand (make core-run, make gateway-run); their metrics can only be
 # checked while they run.
@@ -87,6 +88,11 @@ def main():
 
     _, rules = get(f"{PROM}/api/v1/rules")
     rules = [r for g in rules["data"]["groups"] for r in g["rules"]]
+    in_file = set(re.findall(r"^\s*- alert: (\w+)", RULES.read_text(), re.M))
+    loaded = {r["name"] for r in rules}
+    report("Prometheus runs the rules of infra/prometheus/alerts.yml",
+           [f"not loaded: {n} (make up reloads)" for n in sorted(in_file - loaded)] +
+           [f"no longer in the file: {n}" for n in sorted(loaded - in_file)])
     report(f"all {len(rules)} alert rules are loaded and use metrics that exist",
            ([] if rules else ["no rules"]) + [p for r in rules for p in problems(r["query"])])
     _, managers = get(f"{PROM}/api/v1/alertmanagers")
