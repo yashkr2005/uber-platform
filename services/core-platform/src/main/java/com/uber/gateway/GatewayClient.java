@@ -5,6 +5,7 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.protobuf.Timestamp;
 import com.uber.grpc.dispatch.v1.DeliveryStatus;
+import com.uber.grpc.dispatch.v1.EndSessionRequest;
 import com.uber.grpc.dispatch.v1.LocationGatewayServiceGrpc;
 import com.uber.grpc.dispatch.v1.LocationGatewayServiceGrpc.LocationGatewayServiceBlockingStub;
 import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
@@ -40,7 +41,7 @@ import java.util.regex.Pattern;
 /**
  * Talks to location-gateway, which holds the phones' WebSockets: shows a driver an
  * offer, tells somebody that their trip has changed, switches the live position on
- * and off.
+ * and off, closes the socket of somebody who was logged out.
  *
  * <p>A phone is connected to one pod. Which one is in Redis ({@code ws:conn:{user}},
  * written by the gateway). Every call has a time limit, so a pod that hangs costs a
@@ -81,7 +82,7 @@ public class GatewayClient {
         this.redis = redis;
         this.meters = meters;
         token.put(AUTHORIZATION, "Bearer " + properties.grpcToken());
-        for (String method : new String[]{"offer", "event", "tracking"}) {   // all from the start: a graph shows 0, not a gap
+        for (String method : new String[]{"offer", "event", "tracking", "end_session"}) {   // all from the start: a graph shows 0, not a gap
             timer(method, "delivered");
             timer(method, "failed");
         }
@@ -114,6 +115,15 @@ public class GatewayClient {
             gateway.syncTripTracking(request);
             return Delivery.DELIVERED;
         }) == Delivery.DELIVERED;
+    }
+
+    /**
+     * Closes the user's socket if it belongs to a login that is older than this generation.
+     * If it fails, the gateway finds out by itself within 20 s.
+     */
+    public Delivery endSession(UUID userId, long generation) {
+        EndSessionRequest request = EndSessionRequest.newBuilder().setUserId(userId.toString()).setGeneration(generation).build();
+        return push("end_session", request.getUserId(), gateway -> gateway.endSession(request).getStatus());
     }
 
     public static Timestamp time(long unixMillis) {

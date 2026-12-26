@@ -48,8 +48,8 @@ public class DriverController {
     public AuthResponse register(@Valid @RequestBody DriverRegisterRequest request) {
         Application application = Application.of(request.vehicleTier(), request.vehiclePlate(), request.vehicleModel(),
                 request.licenseNumber(), hasher);
-        return auth.register(new NewAccount(request.phone(), request.fullName(), request.password(), request.cityId()),
-                request.verificationToken(), Role.DRIVER, user -> drivers.apply(user.getId(), user.getCityId(), application));
+        return auth.register(new NewAccount(request.phone(), request.email(), request.fullName(), request.password(), request.cityId()),
+                request.verificationToken(), request.emailVerificationToken(), Role.DRIVER, user -> drivers.apply(user.getId(), user.getCityId(), application));
     }
 
     @GetMapping("/api/v1/driver")

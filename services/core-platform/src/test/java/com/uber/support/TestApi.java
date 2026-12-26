@@ -25,6 +25,14 @@ public final class TestApi {
     private final HttpClient http = HttpClient.newHttpClient();
     private final String base;
     private final StringRedisTemplate redis;
+    private String captchaToken = "pass";
+
+    /** Like somebody who has not solved one. */
+    public TestApi withoutCaptcha() {
+        TestApi api = new TestApi(URI.create(base).getPort(), redis);
+        api.captchaToken = "forged";
+        return api;
+    }
 
     public TestApi(int port, StringRedisTemplate redis) {
         this.base = "http://localhost:" + port;
@@ -43,6 +51,10 @@ public final class TestApi {
 
     public Answer get(String path, String token) {
         return send(path, token, HttpRequest.newBuilder().GET());
+    }
+
+    public Answer delete(String path, String token) {
+        return send(path, token, HttpRequest.newBuilder().DELETE());
     }
 
     public Answer post(String path, String token, Map<String, ?> body) {
@@ -90,17 +102,32 @@ public final class TestApi {
         return new Account(UUID.fromString(created.body().path("userId").asString()), phone, created.body().path("accessToken").asString());
     }
 
+    /** Also for admins, who need a code from the phone after the password. */
     public String login(String phone, String password) {
+        redis.delete("dev:sms:" + phone);
         Answer answer = post("/api/v1/auth/login", null, Map.of("phone", phone, "password", password));
+        if (answer.status() == 202) {
+            answer = post("/api/v1/auth/login/code", null, Map.of("challengeToken", answer.body().path("challengeToken").asString(), "code", smsCode(phone)));
+        }
         assertThat(answer.status()).as(answer.text()).isEqualTo(200);
         return answer.body().path("accessToken").asString();
     }
 
     /** The whole SMS step: request a code, read it from the dev outbox, exchange it for a verification token. */
     public String verifiedPhone(String phone) {
+        redis.delete("dev:sms:" + phone);
         assertThat(post("/api/v1/auth/otp/request", null, Map.of("phone", phone)).status()).isEqualTo(202);
-        String code = redis.opsForValue().get("dev:sms:" + phone).substring(0, 6);
-        return post("/api/v1/auth/otp/verify", null, Map.of("phone", phone, "code", code)).body().path("verificationToken").asString();
+        return post("/api/v1/auth/otp/verify", null, Map.of("phone", phone, "code", smsCode(phone))).body().path("verificationToken").asString();
+    }
+
+    /** The code in the latest text to this number. It arrives a moment after the request was answered. */
+    public String smsCode(String phone) {
+        return sms(phone).substring(0, 6);
+    }
+
+    public String sms(String phone) {
+        Road.await("an SMS to " + phone, () -> redis.hasKey("dev:sms:" + phone));
+        return redis.opsForValue().get("dev:sms:" + phone);
     }
 
     public static String newPhone() {
@@ -118,7 +145,7 @@ public final class TestApi {
     private Answer send(String path, String token, HttpRequest.Builder request) {
         ThreadLocalRandom random = ThreadLocalRandom.current();
         request.uri(URI.create(base + path)).timeout(Duration.ofSeconds(10))
-                .header("Content-Type", "application/json").header("X-Captcha-Token", "pass")
+                .header("Content-Type", "application/json").header("X-Captcha-Token", captchaToken)
                 // A new client address every time: the login risk counters never add up.
                 .header("X-Forwarded-For", "198.51." + random.nextInt(256) + "." + random.nextInt(1, 255));
         if (token != null) {

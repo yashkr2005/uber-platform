@@ -39,6 +39,13 @@ public class UserEntity {
     @Column(name = "pii_key_version", nullable = false)
     private short piiKeyVersion;
 
+    /** Of the e-mail address; both null when none was given. */
+    @Column(name = "email_hash", length = 64)
+    private String emailHash;
+
+    @Column(name = "email_encrypted")
+    private byte[] emailEncrypted;
+
     @Column(name = "full_name", nullable = false, length = 120)
     private String fullName;
 
@@ -50,6 +57,10 @@ public class UserEntity {
 
     @Column(name = "is_active", nullable = false)
     private boolean active = true;
+
+    /** Tokens of an older one are refused (Sessions). Only ever changed there. */
+    @Column(name = "session_generation", nullable = false, updatable = false)
+    private long sessionGeneration;
 
     /** Optimistic locking. null until saved, which tells Spring Data the row is new. */
     @Version
@@ -67,13 +78,15 @@ public class UserEntity {
     }
 
     /** The role is decided by the code that calls this, never by a request. */
-    static UserEntity create(UUID id, Role role, String phoneHash, byte[] phoneEncrypted, short piiKeyVersion,
-                             String fullName, String passwordHash, String cityId) {
+    static UserEntity create(UUID id, Role role, String phoneHash, byte[] phoneEncrypted, String emailHash, byte[] emailEncrypted,
+                             short piiKeyVersion, String fullName, String passwordHash, String cityId) {
         UserEntity user = new UserEntity();
         user.id = id;
         user.role = role;
         user.phoneHash = phoneHash;
         user.phoneEncrypted = phoneEncrypted;
+        user.emailHash = emailHash;
+        user.emailEncrypted = emailEncrypted;
         user.piiKeyVersion = piiKeyVersion;
         user.fullName = fullName;
         user.passwordHash = passwordHash;
@@ -87,6 +100,22 @@ public class UserEntity {
 
     public Role getRole() {
         return role;
+    }
+
+    public String getPhoneHash() {
+        return phoneHash;
+    }
+
+    byte[] getPhoneEncrypted() {
+        return phoneEncrypted;
+    }
+
+    byte[] getEmailEncrypted() {
+        return emailEncrypted;
+    }
+
+    public long getSessionGeneration() {
+        return sessionGeneration;
     }
 
     public String getFullName() {

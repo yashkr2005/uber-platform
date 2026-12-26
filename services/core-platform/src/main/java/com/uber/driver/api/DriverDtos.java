@@ -36,6 +36,8 @@ public final class DriverDtos {
             @NotBlank @Size(min = 8, max = 128) String password,
             @NotBlank @Pattern(regexp = "[A-Za-z][A-Za-z0-9_]{1,31}", message = "must be a city code such as BLR") String cityId,
             @NotBlank @Size(max = 128) String verificationToken,
+            @Size(max = 320) String email,
+            @Size(max = 128) String emailVerificationToken,
             @NotNull @Pattern(regexp = TIER, message = TIER_MESSAGE) String vehicleTier,
             @NotBlank @Size(max = 32) @Pattern(regexp = PLATE, message = PLATE_MESSAGE) String vehiclePlate,
             @NotBlank @Size(max = 80) @Pattern(regexp = TEXT, message = TEXT_MESSAGE) String vehicleModel,

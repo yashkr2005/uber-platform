@@ -149,6 +149,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-kafka</artifactId>
         </dependency>
+        <!-- E-mail over SMTP (Day 21): codes and notices (com.uber.auth.message) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-mail</artifactId>
+        </dependency>
         <!-- Hexagons on the map (H3): the same version of Uber's C library as in
              location-gateway, so both always name the same cell -->
         <dependency>

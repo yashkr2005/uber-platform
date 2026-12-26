@@ -2,6 +2,7 @@ package com.uber.admin;
 
 import com.uber.common.web.ApiException;
 import com.uber.support.IntegrationTest;
+import com.uber.support.Road;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Account;
 import com.uber.support.TestApi.Answer;
@@ -39,6 +40,8 @@ class AdminApiIT extends IntegrationTest {
 
     private static final String ADMIN_PASSWORD = "a long admin password";
 
+    @Autowired
+    Road road;
     @Autowired
     JdbcTemplate jdbc;
     @Autowired
@@ -85,6 +88,8 @@ class AdminApiIT extends IntegrationTest {
         assertThat(redis.hasKey("driver:online:{BLR}:" + driver.id())).as("off duty for the gateway").isFalse();
         assertThat(redis.hasKey("driver:loc:{BLR}:" + driver.id())).as("off the map").isFalse();
         assertThat(redis.opsForZSet().score("h3:drivers:{BLR}:8860145b49fffff", driver.id().toString())).as("in no hexagon").isNull();
+        assertThat(api.get("/api/v1/driver", driver.token()).status()).as("logged out").isEqualTo(401);
+        driver = new Account(driver.id(), phone, api.login(phone, TestApi.PASSWORD));
         assertThat(online(driver).code()).as("and cannot come back by themselves").isEqualTo("DRIVER_NOT_APPROVED");
         JsonNode profile = api.get("/api/v1/driver", driver.token()).body();
         assertThat(profile.path("online").asBoolean()).isFalse();
@@ -225,17 +230,131 @@ class AdminApiIT extends IntegrationTest {
         assertThat(answer.code()).isEqualTo("FORBIDDEN");
     }
 
+    // --- The second factor --------------------------------------------------------------------
+
+    @Test
+    void anAdminsPasswordAloneOpensNothing() {
+        String phone = newPhone();
+        String mailbox = "ops-" + UUID.randomUUID() + "@example.com";
+        UUID id = admins.create(phone, mailbox, "Ops", ADMIN_PASSWORD, "BLR");
+        Answer first = api.post("/api/v1/auth/login", null, Map.of("phone", phone, "password", ADMIN_PASSWORD));
+        assertThat(first.status()).isEqualTo(202);
+        assertThat(first.body().path("accessToken").isMissingNode()).isTrue();
+        String challenge = first.body().path("challengeToken").asString();
+        String code = api.smsCode(phone);
+        assertThat(MAILPIT.codeFor(mailbox)).as("the same code on both ways").isEqualTo(code);
+        assertThat(MAILPIT.mailTo(mailbox).text()).contains("If that was not you, change it now.");
+
+        String wrong = code.equals("000000") ? "111111" : "000000";
+        assertThat(code(challenge, wrong).code()).isEqualTo("INVALID_CODE");
+        assertThat(code("a-made-up-challenge", code).code()).as("a code without the password").isEqualTo("LOGIN_EXPIRED");
+        Answer done = code(challenge, code);
+        assertThat(done.status()).as(done.text()).isEqualTo(200);
+        assertThat(api.get("/api/v1/admin/drivers?city=BLR", done.body().path("accessToken").asString()).status()).isEqualTo(200);
+        assertThat(code(challenge, code).code()).as("both work once").isEqualTo("LOGIN_EXPIRED");
+        assertThat(api.get("/api/v1/me", done.body().path("accessToken").asString()).body().path("userId").asString()).isEqualTo(id.toString());
+    }
+
+    @Test
+    void aCodeIsWorthNothingAfterThePasswordWasChanged() {
+        String phone = newPhone();
+        admins.create(phone, null, "Ops", ADMIN_PASSWORD, "BLR");
+        Answer thief = api.post("/api/v1/auth/login", null, Map.of("phone", phone, "password", ADMIN_PASSWORD));
+        String code = api.smsCode(phone);
+        assertThatThrownBy(() -> admins.resetPassword(phone, "elevenchars")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> admins.resetPassword(newPhone(), ADMIN_PASSWORD)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> admins.resetPassword(api.rider().phone(), ADMIN_PASSWORD)).as("only for admins").isInstanceOf(IllegalArgumentException.class);
+        UUID id = admins.resetPassword(phone, "a completely new passphrase");
+        assertThat(code(thief.body().path("challengeToken").asString(), code).code()).isEqualTo("LOGIN_EXPIRED");
+        assertThat(jdbc.queryForList("SELECT action FROM admin_audit_log WHERE target_id = ? ORDER BY audit_id", String.class, id))
+                .containsExactly("ADMIN_CREATE", "ADMIN_PASSWORD_RESET");
+    }
+
+    /** For riders, an ended login may live on for some minutes while Redis is away. For admins it may not. */
+    @Test
+    void anEndedAdminLoginIsOutEvenWhenRedisHasForgottenIt() {
+        Account admin = admin();
+        assertThat(api.get("/api/v1/admin/drivers?city=BLR", admin.token()).status()).isEqualTo(200);
+        assertThat(api.delete("/api/v1/me/sessions", admin.token()).status()).isEqualTo(204);
+        redis.delete("auth:gen:{" + admin.id() + "}");
+        assertThat(api.get("/api/v1/admin/drivers?city=BLR", admin.token()).status()).isIn(401, 403);
+    }
+
+    private Answer code(String challenge, String code) {
+        return api.post("/api/v1/auth/login/code", null, Map.of("challengeToken", challenge, "code", code));
+    }
+
+    // --- Ending somebody's access --------------------------------------------------------------
+
+    @Test
+    void aSuspendedDriverIsLoggedOutAtOnceAndMayStillReadWhy() {
+        String phone = newPhone();
+        Answer signUp = api.registerDriver(phone, newPlate(), newLicense());
+        Account driver = new Account(UUID.fromString(signUp.body().path("userId").asString()), phone, signUp.body().path("accessToken").asString());
+        jdbc.update("UPDATE drivers SET kyc_status = 'APPROVED' WHERE driver_id = ?", driver.id());
+        redis.opsForValue().set("ws:conn:{" + driver.id() + "}", GATEWAY.address() + " c1 1");
+        GATEWAY.endedSessions.clear();
+        assertThat(decide(admin(), driver, "SUSPEND", Map.of("reason", "complaints")).status()).isEqualTo(200);
+
+        assertThat(api.get("/api/v1/driver", driver.token()).status()).as("a token with 15 minutes left").isEqualTo(401);
+        assertThat(GATEWAY.endedSessions).singleElement().satisfies(call -> assertThat(call.getUserId()).isEqualTo(driver.id().toString()));
+        redis.delete("ws:conn:{" + driver.id() + "}");
+        String again = api.login(phone, TestApi.PASSWORD);
+        assertThat(api.get("/api/v1/driver", again).body().path("kycReason").asString()).isEqualTo("complaints");
+        assertThat(online(new Account(driver.id(), phone, again)).code()).isEqualTo("DRIVER_NOT_APPROVED");
+    }
+
+    @Test
+    void aBlockedRiderIsOutUntilSomebodyLetsThemInAgain() {
+        Account admin = admin();
+        Account rider = api.rider();
+        Answer found = api.post("/api/v1/admin/users/search", admin.token(), Map.of("phone", rider.phone()));
+        assertThat(found.body().path("userId").asString()).isEqualTo(rider.id().toString());
+        assertThat(found.text()).as("ops does not need the number to decide").doesNotContain(rider.phone().substring(3));
+
+        assertThat(act(admin, rider, "block", " ").code()).as("a reason is needed").isEqualTo("VALIDATION_FAILED");
+        Answer blocked = act(admin, rider, "block", "threatened a driver");
+        assertThat(blocked.body().path("active").asBoolean()).isFalse();
+        assertThat(blocked.body().path("history").path(0).path("action").asString()).isEqualTo("USER_BLOCK");
+        assertThat(act(admin, rider, "block", "again").body().path("history").size()).as("already blocked: nothing to note").isEqualTo(1);
+        assertThat(api.get("/api/v1/me", rider.token()).status()).isEqualTo(401);
+        assertThat(api.post("/api/v1/auth/login", null, Map.of("phone", rider.phone(), "password", TestApi.PASSWORD)).code()).isEqualTo("INVALID_CREDENTIALS");
+
+        assertThat(act(admin, rider, "unblock", "it was somebody else").body().path("active").asBoolean()).isTrue();
+        assertThat(api.get("/api/v1/me", rider.token()).status()).as("the old logins stay ended").isEqualTo(401);
+        assertThat(api.get("/api/v1/me", api.login(rider.phone(), TestApi.PASSWORD)).status()).isEqualTo(200);
+    }
+
+    @Test
+    void whoIsNotBlocked() {
+        Account admin = admin();
+        assertThat(act(admin, admin, "block", "x").code()).as("nobody locks themselves out").isEqualTo("OWN_ACCOUNT");
+        assertThat(act(admin, driver(newLicense()), "block", "x").code()).isEqualTo("SUSPEND_DRIVERS");
+        Account rider = api.rider();
+        road.clear(GATEWAY);
+        road.book(rider.id());
+        assertThat(act(admin, rider, "block", "x").code()).isEqualTo("TRIP_NOT_OVER");
+        assertThat(api.get("/api/v1/me", rider.token()).status()).as("nothing has changed").isEqualTo(200);
+        road.clear(GATEWAY);
+        assertThat(api.post("/api/v1/admin/users/" + UUID.randomUUID() + "/block", admin.token(), Map.of("reason", "x")).code()).isEqualTo("USER_NOT_FOUND");
+        assertThat(act(rider, rider, "unblock", "x").status()).as("a rider").isEqualTo(403);
+    }
+
+    private Answer act(Account admin, Account user, String action, String reason) {
+        return api.post("/api/v1/admin/users/" + user.id() + "/" + action, admin.token(), Map.of("reason", reason));
+    }
+
     @Test
     void adminsAreCreatedOnTheServerOnly() {
         Account rider = api.rider();
-        assertThatThrownBy(() -> admins.create(rider.phone(), "Ops", ADMIN_PASSWORD, "BLR")).as("an existing account is never promoted")
+        assertThatThrownBy(() -> admins.create(rider.phone(), null, "Ops", ADMIN_PASSWORD, "BLR")).as("an existing account is never promoted")
                 .isInstanceOfSatisfying(ApiException.class, e -> assertThat(e.code()).isEqualTo("ACCOUNT_ALREADY_EXISTS"));
         assertThat(jdbc.queryForObject("SELECT role FROM users WHERE id = ?", String.class, rider.id())).isEqualTo("RIDER");
         String phone = newPhone();
-        assertThatThrownBy(() -> admins.create(phone, "Ops", "elevenchars", "BLR")).isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> admins.create(phone, " ", ADMIN_PASSWORD, "BLR")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> admins.create(phone, null, "Ops", "elevenchars", "BLR")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> admins.create(phone, null, " ", ADMIN_PASSWORD, "BLR")).isInstanceOf(IllegalArgumentException.class);
 
-        UUID id = admins.create(phone, "Ops", ADMIN_PASSWORD, "BLR");
+        UUID id = admins.create(phone, null, "Ops", ADMIN_PASSWORD, "BLR");
         assertThat(jdbc.queryForMap("SELECT admin_id, action FROM admin_audit_log WHERE target_id = ?", id))
                 .containsEntry("admin_id", null).containsEntry("action", "ADMIN_CREATE");
         assertThat(context.getBeansOfType(CreateAdminCommand.class)).as("the command is not there in a normal start").isEmpty();
@@ -251,7 +370,7 @@ class AdminApiIT extends IntegrationTest {
 
     private Account admin() {
         String phone = newPhone();
-        UUID id = admins.create(phone, "Ops", ADMIN_PASSWORD, "BLR");
+        UUID id = admins.create(phone, null, "Ops", ADMIN_PASSWORD, "BLR");
         return new Account(id, phone, api.login(phone, ADMIN_PASSWORD));
     }
 

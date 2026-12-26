@@ -10,7 +10,8 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Component;
 
 /**
- * Creates an admin account, then ends the program: {@code make admin-create}.
+ * Creates an admin account ({@code make admin-create}) or gives an existing admin a new
+ * password ({@code make admin-password}), then ends the program.
  *
  * <p>There is no request that creates an admin. Whoever could send one, could
  * also find a way to send it uninvited; whoever can run a command on the server
@@ -23,7 +24,7 @@ class CreateAdminCommand implements ApplicationRunner {
 
     /** From the environment (UBER_CREATEADMIN_PHONE, ...): a command line is visible to every process. */
     @ConfigurationProperties("uber.create-admin")
-    record Request(String phone, String name, String password, String city) {
+    record Request(String phone, String email, String name, String password, String city, boolean onlyPassword) {
         @Override
         public String toString() {
             return "Request{}";
@@ -44,9 +45,14 @@ class CreateAdminCommand implements ApplicationRunner {
     public void run(ApplicationArguments args) {
         int exit = 0;
         try {
-            System.out.println("Admin created: " + admins.create(request.phone(), request.name(), request.password(), request.city()));
+            if (request.onlyPassword()) {
+                System.out.println("New password set, all logins ended: " + admins.resetPassword(request.phone(), request.password()));
+            } else {
+                String email = request.email() == null || request.email().isBlank() ? null : request.email();
+                System.out.println("Admin created: " + admins.create(request.phone(), email, request.name(), request.password(), request.city()));
+            }
         } catch (ApiException | IllegalArgumentException e) {
-            System.out.println("No admin created: " + e.getMessage());
+            System.out.println((request.onlyPassword() ? "No password set: " : "No admin created: ") + e.getMessage());
             exit = 1;
         }
         int code = exit;

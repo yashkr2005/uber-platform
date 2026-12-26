@@ -6,7 +6,6 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
-import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.PositiveOrZero;
 import org.hibernate.validator.constraints.time.DurationMax;
@@ -16,6 +15,7 @@ import org.springframework.validation.annotation.Validated;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Settings under {@code uber.auth} (application.yml). The secrets have no default:
@@ -42,7 +42,7 @@ public record AuthProperties(
         @Valid @NotNull Captcha captcha,
         @Valid @NotNull UserBloomFilter userBloomFilter,
         @Valid @NotNull Otp otp,
-        /* Allows test integrations (Cloudflare test secrets, dev SMS outbox). Local runs and tests only. */
+        /* Allows test integrations (Cloudflare test secrets, a chat instead of SMS, mail without TLS). Local runs and tests only. */
         boolean devIntegrationsAllowed) {
 
     /** At most {@code maxConcurrent} Argon2id hashes at once (0 = half the CPUs). */
@@ -62,16 +62,21 @@ public record AuthProperties(
     public record UserBloomFilter(@Positive long capacity, @Positive double errorRate) {
     }
 
-    /** Sign-up phone verification by SMS code. */
+    /**
+     * Codes that prove a phone number, an e-mail address or a login (otp.Codes).
+     *
+     * @param resendAfter    a second request before that sends nothing
+     * @param allowedNumbers whole numbers in E.164 form
+     */
     public record Otp(
             @NotNull @DurationMax(minutes = 10) Duration codeTtl,
             @Min(1) @Max(10) int maxAttempts,
-            @Positive int sendsPerPhone,
+            @NotNull Duration resendAfter,
+            @Positive int sendsPerAddress,
             @NotNull Duration sendWindow,
-            @Positive int sendsPerPhonePerDay,
+            @Positive int sendsPerAddressPerDay,
             @Positive int sendsPerMinute,
             @NotNull @DurationMax(minutes = 30) Duration verificationTtl,
-            @NotEmpty List<@Pattern(regexp = "\\+[1-9][0-9]{0,3}") String> allowedCountryCodes,
-            @NotBlank String smsProvider) {
+            @NotEmpty List<Pattern> allowedNumbers) {
     }
 }

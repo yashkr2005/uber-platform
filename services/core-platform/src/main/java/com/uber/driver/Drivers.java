@@ -1,5 +1,8 @@
 package com.uber.driver;
 
+import com.uber.auth.user.AccountEnd;
+import com.uber.auth.user.Role;
+import com.uber.auth.user.UserEntity;
 import com.uber.common.web.ApiException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -21,7 +24,7 @@ import java.util.function.IntSupplier;
  * CHECK chk_drivers_online_requires_kyc stands behind all of it.
  */
 @Service
-public class Drivers {
+public class Drivers implements AccountEnd {
 
     private final JdbcClient jdbc;
     private final DriverPresence presence;
@@ -128,6 +131,35 @@ public class Drivers {
         }
         presence.sync(id);
         return driver;
+    }
+
+    /**
+     * The car and the licence become free for a new account, and leave the table. Not those
+     * of a suspended driver: deleting the account must not be a way around the suspension.
+     */
+    @Override
+    public void accountEnds(UserEntity user) {
+        int changed = jdbc.sql("""
+                        UPDATE drivers
+                        SET current_status = 'OFFLINE', version = version + 1,
+                            kyc_status = CASE WHEN kyc_status = 'SUSPENDED' THEN kyc_status ELSE 'REJECTED' END,
+                            kyc_reason = CASE WHEN kyc_status = 'SUSPENDED' THEN kyc_reason ELSE 'Account deleted' END,
+                            vehicle_plate = CASE WHEN kyc_status = 'SUSPENDED' THEN vehicle_plate ELSE 'DELETED' END,
+                            vehicle_model = CASE WHEN kyc_status = 'SUSPENDED' THEN vehicle_model ELSE 'deleted' END,
+                            license_number_hash = CASE WHEN kyc_status = 'SUSPENDED' THEN license_number_hash
+                                                       ELSE encode(sha256(gen_random_uuid()::text::bytea), 'hex') END
+                        WHERE driver_id = :id AND current_status <> 'ON_TRIP'""")
+                .param("id", user.getId()).update();
+        if (changed == 0 && user.getRole() == Role.DRIVER) {   // accepted a trip a moment ago
+            throw new ApiException(HttpStatus.CONFLICT, "DRIVER_ON_TRIP", "Finish the trip first");
+        }
+    }
+
+    @Override
+    public void accountEnded(UserEntity user) {
+        if (user.getRole() == Role.DRIVER) {
+            presence.sync(user.getId());
+        }
     }
 
     /**

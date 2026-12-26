@@ -1,5 +1,6 @@
 package com.uber.support;
 
+import com.uber.auth.message.MessageQueue;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.HikariPoolMXBean;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
@@ -47,6 +48,7 @@ import java.util.stream.Stream;
  *   Flyway      ─────────────────────────────────────────────────────────► PostgreSQL 16
  *   app         ──► Redis (with its Bloom filter)
  *   app         ──► Kafka (the topics of the stack with 12 partitions, never created by accident)
+ *   app         ──► Mailpit (a real mail server that keeps what it gets)
  *   app         ──► FakeTurnstile (stands in for Cloudflare)
  *   app         ──► FakeGateway (stands in for location-gateway, over real gRPC)
  * </pre>
@@ -101,15 +103,16 @@ public abstract class IntegrationTest {
             .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
             .withStartupAttempts(3);   // once in many runs its start script is still being written: "text file busy"
 
+    protected static final Mailpit MAILPIT = new Mailpit();
     protected static final FakeTurnstile TURNSTILE = FakeTurnstile.start();
     protected static final FakeGateway GATEWAY = FakeGateway.start();
     protected static final TestKeys KEYS = TestKeys.generate();
 
     static {
         // Started once for the whole run; Testcontainers removes them when the JVM exits.
-        Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA).join();
+        Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA, MAILPIT).join();
         try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT")
+            admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT", MessageQueue.TOPIC)
                     .map(topic -> new NewTopic(topic, 12, (short) 1)).toList()).all().toCompletionStage().toCompletableFuture().join();
         }
     }
@@ -134,7 +137,12 @@ public abstract class IntegrationTest {
         registry.add("uber.auth.pii-key", KEYS::piiKey);
         registry.add("uber.auth.captcha.secret-key", () -> FakeTurnstile.SECRET);
         registry.add("uber.auth.captcha.verify-url", TURNSTILE::verifyUrl);
-        registry.add("uber.auth.dev-integrations-allowed", () -> "true");   // the dev SMS outbox
+        registry.add("uber.auth.dev-integrations-allowed", () -> "true");   // the dev SMS outbox, mail without TLS
+        registry.add("uber.messages.email[0].name", () -> "mailpit");
+        registry.add("uber.messages.email[0].host", MAILPIT::getHost);
+        registry.add("uber.messages.email[0].port", MAILPIT::smtpPort);
+        registry.add("uber.messages.email[0].tls", () -> "false");
+        registry.add("uber.messages.email[0].login", () -> "false");
         registry.add("uber.redis.circuit-breaker.wait-in-open-state", () -> "2s");   // shorter, for the outage test
     }
 

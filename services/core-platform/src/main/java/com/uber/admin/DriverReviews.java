@@ -1,6 +1,7 @@
 package com.uber.admin;
 
 import com.uber.auth.crypto.PhoneNumbers;
+import com.uber.auth.token.Sessions;
 import com.uber.common.web.ApiException;
 import com.uber.driver.Application;
 import com.uber.driver.Driver;
@@ -23,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.uber.driver.KycStatus.APPROVED;
 import static com.uber.driver.KycStatus.PENDING;
@@ -72,16 +74,18 @@ public class DriverReviews {
     private final Drivers drivers;
     private final DriverPresence presence;
     private final AuditLog audit;
+    private final Sessions sessions;
     private final PhoneNumbers hasher;
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
 
-    public DriverReviews(JdbcClient jdbc, Drivers drivers, DriverPresence presence, AuditLog audit, PhoneNumbers hasher,
-                         MeterRegistry meters, PlatformTransactionManager transactions) {
+    public DriverReviews(JdbcClient jdbc, Drivers drivers, DriverPresence presence, AuditLog audit, Sessions sessions,
+                         PhoneNumbers hasher, MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.drivers = drivers;
         this.presence = presence;
         this.audit = audit;
+        this.sessions = sessions;
         this.hasher = hasher;
         this.meters = meters;
         this.transaction = new TransactionTemplate(transactions);
@@ -99,9 +103,17 @@ public class DriverReviews {
         if (action.needsReason && (decision.reason() == null || decision.reason().isBlank())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "REASON_REQUIRED", "This decision needs a reason; the driver sees it");
         }
-        Driver after = transaction.execute(status -> change(adminId, driverId, decision));
+        AtomicReference<Sessions.Ended> ended = new AtomicReference<>();
+        Driver after = transaction.execute(status -> {
+            Driver changed = change(adminId, driverId, decision);
+            if (action == Action.SUSPEND) {
+                ended.set(sessions.end(driverId, Sessions.Why.SUSPENDED));
+            }
+            return changed;
+        });
         if (action == Action.SUSPEND) {
             presence.sync(driverId);   // off the map now, not at the next renewal
+            sessions.announce(ended.get());   // and off every phone; after logging in again, the app shows why
         }
         decisions(action).increment();
         log.atInfo().addKeyValue("admin_id", adminId).addKeyValue("driver_id", driverId).addKeyValue("action", action)

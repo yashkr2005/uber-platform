@@ -2,6 +2,7 @@ package com.uber.common.security;
 
 import com.uber.auth.AuthProperties;
 import com.uber.auth.token.AccessTokens;
+import com.uber.auth.token.Sessions;
 import com.uber.common.web.ProblemResponses;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
@@ -12,7 +13,10 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtClaimNames;
@@ -61,7 +65,8 @@ public class SecurityConfig {
                 .authorizeHttpRequests(requests -> requests
                         .requestMatchers(EndpointRequest.toAnyEndpoint()).permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/otp/request", "/api/v1/auth/otp/verify",
-                                "/api/v1/auth/register", "/api/v1/auth/register/driver", "/api/v1/auth/login",
+                                "/api/v1/auth/register", "/api/v1/auth/register/driver", "/api/v1/auth/login", "/api/v1/auth/login/code",
+                                "/api/v1/auth/password/forgot", "/api/v1/auth/password/reset",
                                 "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.GET, "/.well-known/jwks.json").permitAll()
                         .requestMatchers("/error").permitAll()
@@ -84,18 +89,27 @@ public class SecurityConfig {
 
     /**
      * Accepts only tokens signed with our key (RS256, no "none", no HMAC with the
-     * public key as secret), issued by us, for our apps, and not expired.
+     * public key as secret), issued by us, for our apps, not expired, and of a login
+     * that has not been ended since.
      */
     @Bean
-    JwtDecoder jwtDecoder(AccessTokens accessTokens, AuthProperties properties) {
+    JwtDecoder jwtDecoder(AccessTokens accessTokens, AuthProperties properties, Sessions sessions) {
         NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey(accessTokens.publicKey())
                 .signatureAlgorithm(SignatureAlgorithm.RS256)
                 .build();
         OAuth2TokenValidator<Jwt> audience = new JwtClaimValidator<List<String>>(JwtClaimNames.AUD,
                 aud -> aud != null && aud.contains(properties.audience()));
+        OAuth2TokenValidator<Jwt> loginGoesOn = token -> sessions.isOver(token.getSubject(), generation(token))
+                ? OAuth2TokenValidatorResult.failure(new OAuth2Error(OAuth2ErrorCodes.INVALID_TOKEN, "This login has been ended", null))
+                : OAuth2TokenValidatorResult.success();
         decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
-                JwtValidators.createDefaultWithIssuer(properties.issuer()), audience));
+                JwtValidators.createDefaultWithIssuer(properties.issuer()), audience, loginGoesOn));
         return decoder;
+    }
+
+    /** Of the logins of its user, see {@link Sessions}. */
+    public static long generation(Jwt token) {
+        return token.getClaim(AccessTokens.GENERATION) instanceof Number number ? number.longValue() : 0;
     }
 
     /** The "role" claim (RIDER, DRIVER, ADMIN) becomes ROLE_RIDER etc. for later authorization rules. */

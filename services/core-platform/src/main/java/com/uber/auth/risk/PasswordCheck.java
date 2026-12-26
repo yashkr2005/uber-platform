@@ -1,0 +1,52 @@
+package com.uber.auth.risk;
+
+import com.uber.auth.crypto.PasswordHasher;
+import com.uber.auth.user.UserEntity;
+import com.uber.common.web.ApiException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.util.Optional;
+
+/**
+ * Compares a password with an account, for the login and for everything that asks for the
+ * password again. All of them share one count of wrong tries: a stolen phone that is
+ * logged in would otherwise be a way to try out passwords without any limit.
+ */
+@Component
+public class PasswordCheck {
+
+    private static final Logger log = LoggerFactory.getLogger(PasswordCheck.class);
+
+    private final LoginRisk risk;
+    private final CaptchaVerifier captcha;
+    private final PasswordHasher passwords;
+
+    public PasswordCheck(LoginRisk risk, CaptchaVerifier captcha, PasswordHasher passwords) {
+        this.risk = risk;
+        this.captcha = captcha;
+        this.passwords = passwords;
+    }
+
+    /**
+     * @param user empty: no such account. It takes as long as if there were one, and counts as a wrong try.
+     * @throws ApiException after several wrong tries: 403 CAPTCHA_REQUIRED, or 503 CAPTCHA_UNAVAILABLE
+     */
+    public boolean matches(String phoneHash, Optional<UserEntity> user, String password, String captchaToken, String clientAddress) {
+        // The CAPTCHA first: it costs an attacker more than Argon2id costs us.
+        if (risk.challengeRequired(phoneHash, clientAddress)) {
+            log.atInfo().log("login_challenge_required");
+            captcha.require(captchaToken, clientAddress);
+        }
+        // Always one full Argon2id check, account or not: the reply time must not reveal which.
+        boolean right = passwords.matches(password, user.map(UserEntity::getPasswordHash).orElse(null));
+        if (right && user.isPresent() && user.get().isActive()) {
+            risk.clear(phoneHash);
+            return true;
+        }
+        risk.recordFailure(phoneHash, clientAddress);
+        log.atInfo().log("login_failed");
+        return false;
+    }
+}

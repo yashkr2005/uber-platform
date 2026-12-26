@@ -1,5 +1,6 @@
 package com.uber.auth.api;
 
+import com.uber.auth.otp.Codes;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
@@ -27,15 +28,26 @@ public final class AuthDtos {
             @NotBlank @Pattern(regexp = "[A-Za-z][A-Za-z0-9_]{1,31}", message = "must be a city code such as BLR")
             String cityId,
             /* From POST /otp/verify: proves this phone number belongs to the caller. */
-            @NotBlank @Size(max = 128) String verificationToken) {
+            @NotBlank @Size(max = 128) String verificationToken,
+            /* Optional, and then with its own token: a code sent to the phone says nothing about a mailbox. */
+            @Size(max = 320) String email,
+            @Size(max = 128) String emailVerificationToken) {
     }
 
+    /** A phone number, an e-mail address or both: one CAPTCHA is enough, and each gets a code of its own. */
     public record OtpSendRequest(
-            @NotBlank @Size(max = 32) String phone) {
+            @Size(max = 32) String phone,
+            @Size(max = 320) String email) {
     }
 
+    /** For each address that was given. */
+    public record CodesSent(Codes.Sent phone, Codes.Sent email) {
+    }
+
+    /** Either the phone number or the address, and the code that was sent there. */
     public record OtpCheckRequest(
-            @NotBlank @Size(max = 32) String phone,
+            @Size(max = 32) String phone,
+            @Size(max = 320) String email,
             @NotBlank @Pattern(regexp = "[0-9]{6}", message = "must be the 6-digit code") String code) {
     }
 
@@ -49,8 +61,32 @@ public final class AuthDtos {
             @NotBlank @Size(max = 128) String password) {
     }
 
+    /** The second step of an admin's login. */
+    public record LoginCodeRequest(
+            @NotBlank @Size(max = 128) String challengeToken,
+            @NotBlank @Pattern(regexp = "[0-9]{6}", message = "must be the 6-digit code") String code) {
+    }
+
+    public record ForgotPasswordRequest(
+            @NotBlank @Size(max = 32) String phone) {
+    }
+
+    public record ResetPasswordRequest(
+            @NotBlank @Size(max = 32) String phone,
+            @NotBlank @Pattern(regexp = "[0-9]{6}", message = "must be the 6-digit code") String code,
+            @NotBlank @Size(min = 8, max = 128) String newPassword) {
+    }
+
     public record RefreshRequest(
             @NotBlank @Size(max = 128) String refreshToken) {
+    }
+
+    /** The answer to a password that was right: tokens (200), or one more question (202). */
+    public sealed interface LoginAnswer {
+    }
+
+    /** A code is on its way to the admin's phone and mailbox; it belongs to this token. */
+    public record CodeNeeded(String challengeToken, long expiresIn, long resendAfter) implements LoginAnswer {
     }
 
     public record AuthResponse(
@@ -59,6 +95,6 @@ public final class AuthDtos {
             String tokenType,
             String accessToken,
             long expiresIn,
-            String refreshToken) {
+            String refreshToken) implements LoginAnswer {
     }
 }

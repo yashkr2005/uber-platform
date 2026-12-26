@@ -30,7 +30,8 @@ import java.util.regex.Pattern;
  *
  * <p>A login starts a <em>session</em> ("token family"). Each refresh swaps the
  * token for a new one in the same session. Redis keeps one hash per session,
- * {@code auth:session:<id>}, holding the user, the SHA-256 of the one valid
+ * {@code auth:session:<id>}, holding the user, the generation of their logins
+ * (see {@link Sessions}), the SHA-256 of the one valid
  * token ({@code current}) and, for the grace window below, the previous one.
  * Redis never holds a usable token.
  *
@@ -75,7 +76,7 @@ public class RefreshTokens {
     private static final int TAG_BITS = 128;
 
     private static final RedisScript<Long> START = RedisScript.of("""
-            redis.call('HSET', KEYS[1], 'user', ARGV[1], 'current', ARGV[2])
+            redis.call('HSET', KEYS[1], 'user', ARGV[1], 'current', ARGV[2], 'gen', ARGV[4])
             redis.call('PEXPIRE', KEYS[1], ARGV[3])
             return 1
             """, Long.class);
@@ -89,7 +90,7 @@ public class RefreshTokens {
      */
     @SuppressWarnings("rawtypes")
     private static final RedisScript<List> ROTATE = RedisScript.of("""
-            local session = redis.call('HMGET', KEYS[1], 'user', 'current', 'previous', 'rotated_at', 'sealed')
+            local session = redis.call('HMGET', KEYS[1], 'user', 'current', 'previous', 'rotated_at', 'sealed', 'gen')
             if not session[1] then
               return {'UNKNOWN'}
             end
@@ -99,10 +100,10 @@ public class RefreshTokens {
               redis.call('HSET', KEYS[1], 'current', ARGV[2], 'previous', ARGV[1],
                          'rotated_at', string.format('%d', now), 'sealed', ARGV[4])
               redis.call('PEXPIRE', KEYS[1], ARGV[3])
-              return {'ROTATED', session[1]}
+              return {'ROTATED', session[1], session[6] or '0'}
             end
             if session[3] == ARGV[1] and now - tonumber(session[4]) <= tonumber(ARGV[5]) then
-              return {'CONCURRENT', session[1], session[5]}
+              return {'CONCURRENT', session[1], session[6] or '0', session[5]}
             end
             redis.call('DEL', KEYS[1])
             return {'REUSED', session[1]}
@@ -120,11 +121,11 @@ public class RefreshTokens {
 
     public sealed interface Rotation {
         /** The token was swapped: {@code newToken} is now the only valid one. */
-        record Rotated(UUID userId, String newToken) implements Rotation {
+        record Rotated(UUID userId, long generation, String newToken) implements Rotation {
         }
 
         /** A parallel refresh swapped this token moments ago: here is the token it got. */
-        record Concurrent(UUID userId, String newToken) implements Rotation {
+        record Concurrent(UUID userId, long generation, String newToken) implements Rotation {
         }
 
         /** An old token, outside the grace window: the session has been ended. */
@@ -136,10 +137,11 @@ public class RefreshTokens {
     }
 
     /** Starts a new session for a login and returns its first token. */
-    public String start(UUID userId) {
+    public String start(UUID userId, long generation) {
         String sessionId = UUID.randomUUID().toString();
         String token = newToken(sessionId);
-        redis.execute(START, List.of(key(sessionId)), userId.toString(), sha256(token), String.valueOf(ttl.toMillis()));
+        redis.execute(START, List.of(key(sessionId)), userId.toString(), sha256(token), String.valueOf(ttl.toMillis()),
+                String.valueOf(generation));
         return token;
     }
 
@@ -157,13 +159,17 @@ public class RefreshTokens {
             return new Rotation.Unknown();
         }
         return switch (String.valueOf(result.get(0))) {
-            case "ROTATED" -> new Rotation.Rotated(UUID.fromString(String.valueOf(result.get(1))), next);
-            case "CONCURRENT" -> open(String.valueOf(result.get(2)), presented, sessionId)
-                    .<Rotation>map(token -> new Rotation.Concurrent(UUID.fromString(String.valueOf(result.get(1))), token))
+            case "ROTATED" -> new Rotation.Rotated(UUID.fromString(String.valueOf(result.get(1))), generation(result), next);
+            case "CONCURRENT" -> open(String.valueOf(result.get(3)), presented, sessionId)
+                    .<Rotation>map(token -> new Rotation.Concurrent(UUID.fromString(String.valueOf(result.get(1))), generation(result), token))
                     .orElseGet(Rotation.Unknown::new);
             case "REUSED" -> new Rotation.Reused(UUID.fromString(String.valueOf(result.get(1))));
             default -> new Rotation.Unknown();
         };
+    }
+
+    private static long generation(List<?> result) {
+        return Long.parseLong(String.valueOf(result.get(2)));
     }
 
     /** Ends the session the token belongs to (logout, or an account that is gone). */

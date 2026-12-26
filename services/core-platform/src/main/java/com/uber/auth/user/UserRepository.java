@@ -13,4 +13,7 @@ public interface UserRepository extends JpaRepository<UserEntity, UUID> {
     Optional<UserEntity> findByPhoneHashAndDeletedAtIsNull(String phoneHash);
 
     Optional<UserEntity> findByIdAndDeletedAtIsNull(UUID id);
+
+    /** Served by uq_users_email_hash_live. */
+    boolean existsByEmailHashAndDeletedAtIsNull(String emailHash);
 }

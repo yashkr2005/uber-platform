@@ -73,6 +73,15 @@ public class UserProfiles {
         return result(profile.isPresent() ? "db_found" : "db_not_found", profile);
     }
 
+    /** After a change of the account. If Redis does not answer, the old entry lives for up to five minutes. */
+    public void forget(UUID id) {
+        try {
+            redis.delete("cache:user:" + id);
+        } catch (DataAccessException ignored) {
+            // see above
+        }
+    }
+
     private static PublicProfile toProfile(UserEntity user) {
         String firstName = user.getFullName().strip().split("\\s+", 2)[0];
         return new PublicProfile(user.getId(), user.getRole().name(), firstName, user.getCityId());

@@ -49,6 +49,11 @@ public class PhoneNumbers {
         return E164.matcher(compact).matches() ? Optional.of(compact) : Optional.empty();
     }
 
+    /** +91••••••3210, for showing it to its owner or in a test chat. */
+    public static String masked(String e164Phone) {
+        return e164Phone.substring(0, 3) + "••••••" + e164Phone.substring(e164Phone.length() - 4);
+    }
+
     /** HMAC-SHA256(pepper, phone) as 64 lowercase hex characters. */
     public String hash(String e164Phone) {
         try {

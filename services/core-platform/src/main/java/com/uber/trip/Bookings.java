@@ -118,6 +118,10 @@ public class Bookings {
     }
 
     private Result save(UUID tripId, UUID riderId, String key, String hash, Quote quote, String quoteToken, VehicleTier tier) {
+        // Waits while the account is being deleted or blocked (MyAccount, UserBlocks), and then finds none.
+        jdbc.sql("SELECT id FROM users WHERE id = :rider AND is_active AND deleted_at IS NULL FOR KEY SHARE").param("rider", riderId)
+                .query(UUID.class).optional()
+                .orElseThrow(() -> new ApiException(HttpStatus.FORBIDDEN, "ACCOUNT_NOT_ACTIVE", "This account cannot book trips"));
         // While another transaction holds the same key or quote, this waits for its end.
         int isNew = jdbc.sql("""
                         INSERT INTO booking_requests (rider_id, idempotency_key, request_hash, quote_id, trip_id)

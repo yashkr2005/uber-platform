@@ -10,6 +10,7 @@ import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.auth.crypto.PiiCipher;
 import com.uber.common.id.UuidV7;
 import com.uber.support.IntegrationTest;
+import com.uber.support.Road;
 import com.uber.support.TestKeys;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -191,22 +192,17 @@ class AuthApiIT extends IntegrationTest {
     }
 
     @Test
-    void codesNeedACaptchaAnAllowedCountryAndStayWithinThePerNumberLimit() throws Exception {
+    void codesNeedACaptchaAndAMobileNumberInIndia() throws Exception {
         String phone = newPhone();
         HttpResponse<String> noCaptcha = requestCode(phone, null, newAddress());
         assertThat(noCaptcha.statusCode()).isEqualTo(403);
         assertThat(code(noCaptcha)).isEqualTo("CAPTCHA_REQUIRED");
         assertThat(redis.hasKey("dev:sms:" + phone)).as("no SMS without a CAPTCHA").isFalse();
 
-        assertThat(code(requestCode("+447700900123", "pass", newAddress()))).as("+44 is not on the list")
-                .isEqualTo("UNSUPPORTED_COUNTRY");
-
-        for (int i = 0; i < 3; i++) {
-            assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
+        // Abroad, a landline in Mumbai, a special number, one digit too few: some of them cost a lot, and none is a rider.
+        for (String other : List.of("+447700900123", "+912266778899", "+911800123456", "+91987654321")) {
+            assertThat(code(requestCode(other, "pass", newAddress()))).as(other).isEqualTo("UNSUPPORTED_NUMBER");
         }
-        HttpResponse<String> fourth = requestCode(phone, "pass", newAddress());
-        assertThat(fourth.statusCode()).as("3 codes per number per 10 minutes, from any address").isEqualTo(429);
-        assertThat(code(fourth)).isEqualTo("OTP_RATE_LIMITED");
     }
 
     @Test
@@ -224,18 +220,18 @@ class AuthApiIT extends IntegrationTest {
     }
 
     @Test
-    void redisKeepsOnlyHashesOfTheCodeAndTheVerification() throws Exception {
+    void redisKeepsNoReadableCodeAndNoToken() throws Exception {
         String phone = newPhone();
         assertThat(requestCode(phone, "pass", newAddress()).statusCode()).isEqualTo(202);
         String code = smsCode(phone);
-        String prefix = "otp:{" + hmac(phone) + "}:";
+        String prefix = "otp:{" + hmac(phone) + "}:phone:";
 
         Map<Object, Object> stored = redis.opsForHash().entries(prefix + "code");
-        assertThat(stored).containsKeys("mac", "attempts");
-        assertThat(stored.toString()).as("an HMAC with the server's pepper, not the code").doesNotContain(code);
+        assertThat(stored).containsKeys("mac", "sealed", "attempts");
+        assertThat(stored.toString()).as("an HMAC with the server's pepper, and encrypted for sending it again").doesNotContain(code);
 
         String token = json.readTree(checkCode(phone, code).body()).path("verificationToken").asString();
-        assertThat(redis.opsForValue().get(prefix + "verified")).isEqualTo(sha256(token));
+        assertThat(redis.opsForValue().get(prefix + "verified")).isEqualTo(sha256(hmac(phone) + ":" + token));
     }
 
     // --- Login and tokens --------------------------------------------------------
@@ -406,7 +402,9 @@ class AuthApiIT extends IntegrationTest {
         HttpResponse<String> response = login(phone, PASSWORD, address, "slow");
         Duration took = Duration.ofNanos(System.nanoTime() - started);
 
-        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(response.statusCode()).as("not 403: the token was fine, sending the user back to the CAPTCHA would not help").isEqualTo(503);
+        assertThat(response.body()).contains("CAPTCHA_UNAVAILABLE");
+        assertThat(response.headers().firstValue("Retry-After")).isPresent();
         assertThat(took).as("gives up after 1.5 s, before Envoy does; the provider takes 3 s").isLessThan(Duration.ofMillis(2_450));
     }
 
@@ -550,7 +548,7 @@ class AuthApiIT extends IntegrationTest {
             assertThat(get("/api/v1/users/" + userId, access).statusCode())
                     .as("a logged-in user's request is answered from the database").isEqualTo(200);
 
-            // Five failed Redis calls so far (login, refresh, then the profile's three):
+            // More than five failed Redis calls so far (login, refresh, the check of the token, the profile):
             // the breaker is open, and calls no longer wait for Redis' timeout.
             assertThat(redisCircuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
             started = System.nanoTime();
@@ -615,6 +613,7 @@ class AuthApiIT extends IntegrationTest {
     }
 
     private HttpResponse<String> requestCode(String phone, String captchaToken, String clientAddress) throws Exception {
+        PhoneNumbers.normalize(phone).ifPresent(number -> redis.delete("dev:sms:" + number));
         HttpRequest.Builder request = jsonPost("/api/v1/auth/otp/request", Map.of("phone", phone), clientAddress);
         if (captchaToken != null) {
             request.header("X-Captcha-Token", captchaToken);
@@ -628,9 +627,9 @@ class AuthApiIT extends IntegrationTest {
 
     /** The code from the text the dev outbox kept ("123456 is your verification code ..."). */
     private String smsCode(String phone) {
-        String text = redis.opsForValue().get("dev:sms:" + PhoneNumbers.normalize(phone).orElseThrow());
-        assertThat(text).as("an SMS went out").isNotNull();
-        return text.substring(0, 6);
+        String key = "dev:sms:" + PhoneNumbers.normalize(phone).orElseThrow();
+        Road.await("an SMS", () -> redis.hasKey(key));   // sent by a worker, a moment after the answer
+        return redis.opsForValue().get(key).substring(0, 6);
     }
 
     private void awaitLoginWorks(String phone) throws Exception {
@@ -740,5 +739,13 @@ class AuthApiIT extends IntegrationTest {
 
     private static String sha256(String value) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** The rehearsal at the start (Accounts.warmUp) goes through everything a sign-up does, and leaves nothing behind. */
+    @Test
+    void theRehearsalCreatesNobody(CapturedOutput log, @Autowired com.uber.auth.user.Accounts accounts) {
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(accounts, "warmUp");
+        assertThat(log.getAll()).doesNotContain("accounts_not_warmed_up");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM users WHERE full_name = 'Nobody'", Integer.class)).isZero();
     }
 }

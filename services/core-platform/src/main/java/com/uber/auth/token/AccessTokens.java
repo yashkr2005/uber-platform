@@ -46,6 +46,9 @@ import java.util.Map;
 @Component
 public class AccessTokens {
 
+    /** Claim: to which generation of the user's logins the token belongs. Missing in tokens from before Day 21: 0. */
+    public static final String GENERATION = "gen";
+
     private final RSAKey signingKey;
     private final JwtEncoder encoder;
     private final String issuer;
@@ -73,6 +76,7 @@ public class AccessTokens {
                 .expiresAt(now.plus(ttl))
                 .claim("role", user.getRole().name())
                 .claim("city_id", user.getCityId())
+                .claim(GENERATION, user.getSessionGeneration())   // see Sessions
                 .build();
         JwsHeader header = JwsHeader.with(SignatureAlgorithm.RS256).keyId(signingKey.getKeyID()).build();
         String token = encoder.encode(JwtEncoderParameters.from(header, claims)).getTokenValue();

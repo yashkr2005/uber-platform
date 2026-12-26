@@ -1,6 +1,8 @@
 package com.uber.support;
 
 import com.uber.grpc.dispatch.v1.DeliveryStatus;
+import com.uber.grpc.dispatch.v1.EndSessionRequest;
+import com.uber.grpc.dispatch.v1.EndSessionResponse;
 import com.uber.grpc.dispatch.v1.LocationGatewayServiceGrpc;
 import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
 import com.uber.grpc.dispatch.v1.PushRideOfferResponse;
@@ -41,6 +43,7 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
     public final List<PushRideOfferRequest> offers = new CopyOnWriteArrayList<>();
     public final List<PushTripEventRequest> events = new CopyOnWriteArrayList<>();
     public final List<SyncTripTrackingRequest> tracking = new CopyOnWriteArrayList<>();
+    public final List<EndSessionRequest> endedSessions = new CopyOnWriteArrayList<>();
     /** What happens to an offer; null: no answer at all. */
     public volatile Function<PushRideOfferRequest, DeliveryStatus> delivery;
     /** The driver with the phone, on a thread of their own. */
@@ -82,6 +85,7 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
         offers.clear();
         events.clear();
         tracking.clear();
+        endedSessions.clear();
         delivery = offer -> DeliveryStatus.DELIVERY_STATUS_DELIVERED;
         onOffer = offer -> { };
         trackingBroken = false;
@@ -114,6 +118,13 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
         }
         events.add(request);
         reply.onNext(PushTripEventResponse.newBuilder().setStatus(DeliveryStatus.DELIVERY_STATUS_DELIVERED).setPodId("fake").build());
+        reply.onCompleted();
+    }
+
+    @Override
+    public void endSession(EndSessionRequest request, StreamObserver<EndSessionResponse> reply) {
+        endedSessions.add(request);
+        reply.onNext(EndSessionResponse.newBuilder().setStatus(DeliveryStatus.DELIVERY_STATUS_DELIVERED).setPodId("fake").build());
         reply.onCompleted();
     }
 

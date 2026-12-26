@@ -14,8 +14,14 @@ spring:
     user: ${POSTGRES_USER}
     password: ${POSTGRES_PASSWORD}
 
-# Local development only: allows Cloudflare's test CAPTCHA secret (from
-# infra/.env) and the dev SMS outbox (`make sms-code PHONE=+91...` shows a code).
+# Local development only: allows Cloudflare's test CAPTCHA secret (from infra/.env), the
+# dev SMS outbox (`make sms-code PHONE=+91...` shows a code), and Mailpit, which keeps every
+# mail on this machine (http://localhost:8025). With Brevo's login in infra/.env, mails go
+# to real inboxes, and to Mailpit only if that fails.
 uber:
   auth:
     dev-integrations-allowed: true
+  messages:
+    email:   # a list replaces the one in application.yml as a whole
+      - { name: brevo, host: smtp-relay.brevo.com, port: 465, tls: true, login: true, username: "${BREVO_SMTP_LOGIN:}", password: "${BREVO_SMTP_KEY:}" }
+      - { name: mailpit, host: "${MAILPIT_HOST:localhost}", port: 1025, tls: false, login: false }
