@@ -1,5 +1,6 @@
 package com.uber.driver;
 
+import com.uber.common.background.RedisRounds;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.TimeGauge;
 import org.slf4j.Logger;
@@ -26,7 +27,8 @@ import java.util.stream.Collectors;
  * Tells the location gateways which drivers are on duty.
  *
  * <pre>
- *   driver:online:{BLR}:&lt;driver id&gt; = vehicle tier, gone 5 minutes after the last renewal
+ *   driver:online:{BLR}:&lt;driver id&gt; = vehicle tier while free, BUSY with a rider;
+ *                                       gone 5 minutes after the last renewal
  * </pre>
  *
  * The gateway takes a position only while this key exists (internal/location in
@@ -40,11 +42,15 @@ import java.util.stream.Collectors;
  *       truth again and repeats if that has changed meanwhile. So "online" and
  *       "suspended" at the same moment can arrive in any order, and the last
  *       state wins;</li>
- *   <li>{@link #renewAll} once a minute: rewrites the keys of everybody on duty,
- *       which also brings them back after Redis lost its memory;</li>
+ *   <li>{@link #renewAll} once a minute, and at once after Redis has lost its
+ *       memory: rewrites the keys of everybody on duty;</li>
  *   <li>the expiry: a key that could not be deleted is gone after 5 minutes.</li>
  * </ul>
- * The braces make the city the Redis Cluster hash tag, as in the gateway.
+ * The value is for the search for a driver (dispatch): it can skip everybody who
+ * already has a rider without asking Postgres. The gateway only looks whether the
+ * key exists.
+ *
+ * <p>The braces make the city the Redis Cluster hash tag, as in the gateway.
  */
 @Component
 public class DriverPresence {
@@ -52,7 +58,7 @@ public class DriverPresence {
     private static final Logger log = LoggerFactory.getLogger(DriverPresence.class);
 
     static final Duration TTL = Duration.ofMinutes(5);
-    private static final String LOCK = "driver:presence:renewing";
+    private static final String NOTE = "driver:presence:renewed";
     private static final int PAGE = 500;
 
     /**
@@ -71,12 +77,14 @@ public class DriverPresence {
 
     private final JdbcClient jdbc;
     private final StringRedisTemplate redis;
+    private final RedisRounds rounds;
     /** Starts at "now": a pod that has just started is not three minutes late. */
     private final AtomicLong lastRenewal = new AtomicLong(System.currentTimeMillis());
 
-    public DriverPresence(JdbcClient jdbc, StringRedisTemplate redis, MeterRegistry meters) {
+    public DriverPresence(JdbcClient jdbc, StringRedisTemplate redis, RedisRounds rounds, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.redis = redis;
+        this.rounds = rounds;
         TimeGauge.builder("driver.presence.renewed", lastRenewal, TimeUnit.MILLISECONDS, AtomicLong::get)
                 .description("When this pod last renewed the keys of all drivers on duty (Unix time)")
                 .register(meters);
@@ -85,6 +93,10 @@ public class DriverPresence {
     private record Duty(UUID driverId, String cityId, String vehicleTier, String currentStatus, long version) {
         boolean on() {
             return !currentStatus.equals("OFFLINE");
+        }
+
+        String value() {
+            return currentStatus.equals("AVAILABLE") ? vehicleTier : "BUSY";
         }
     }
 
@@ -110,18 +122,14 @@ public class DriverPresence {
         }
     }
 
-    /** On one pod per minute: the lock is not released, it expires just before the next round. */
-    @Scheduled(initialDelay = 5, fixedDelay = 60, timeUnit = TimeUnit.SECONDS)
+    @Scheduled(initialDelay = 5, fixedDelay = 2, timeUnit = TimeUnit.SECONDS)
     public void renewAll() {
-        try {
-            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(LOCK, "1", Duration.ofSeconds(55)))) {
-                int renewed = renew();
-                lastRenewal.set(System.currentTimeMillis());
-                log.atDebug().addKeyValue("drivers", renewed).log("driver_presence_renewed");
-            }
-        } catch (DataAccessException e) {
-            log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("driver_presence_renewal_failed");
-        }
+        rounds.run(NOTE, Duration.ofMinutes(1), () -> {
+            int renewed = renew();
+            lastRenewal.set(System.currentTimeMillis());
+            log.atDebug().addKeyValue("drivers", renewed).log("driver_presence_renewed");
+            return true;
+        });
     }
 
     int renew() {
@@ -131,7 +139,7 @@ public class DriverPresence {
             List<Duty> drivers = page;
             redis.executePipelined((RedisCallback<Object>) connection -> {
                 drivers.forEach(d -> connection.stringCommands().setEx(key(d).getBytes(StandardCharsets.UTF_8), TTL.toSeconds(),
-                        d.vehicleTier().getBytes(StandardCharsets.UTF_8)));
+                        d.value().getBytes(StandardCharsets.UTF_8)));
                 return null;
             });
             // Who went off duty since the page was read has just got the key back: take it away again.
@@ -161,7 +169,7 @@ public class DriverPresence {
 
     private void write(Duty d) {
         if (d.on()) {
-            redis.opsForValue().set(key(d), d.vehicleTier(), TTL);
+            redis.opsForValue().set(key(d), d.value(), TTL);
         } else {
             redis.execute(LEAVE, List.of(key(d), "driver:loc:{" + d.cityId() + "}:" + d.driverId()),
                     "h3:drivers:{" + d.cityId() + "}:", d.driverId().toString());

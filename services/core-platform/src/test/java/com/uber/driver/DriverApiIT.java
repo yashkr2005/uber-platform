@@ -2,6 +2,7 @@ package com.uber.driver;
 
 import com.uber.auth.crypto.PasswordHasher;
 import com.uber.auth.crypto.PhoneNumbers;
+import com.uber.common.background.RedisRounds;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Account;
@@ -365,7 +366,7 @@ class DriverApiIT extends IntegrationTest {
     // --- helpers ---------------------------------------------------------------------------
 
     private DriverPresence withHook(StringRedisTemplate template) {
-        return new DriverPresence(jdbcClient, template, new SimpleMeterRegistry());
+        return new DriverPresence(jdbcClient, template, new RedisRounds(template), new SimpleMeterRegistry());
     }
 
     /** Like the job, which runs every minute: again if Redis did not answer in time or its breaker is open. */
