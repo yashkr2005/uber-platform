@@ -48,7 +48,7 @@ public class UserIdBloomFilter {
     private static final String LOCK_KEY = "bf:users:rebuild-lock";
     private static final int BATCH = 5_000;
 
-    // Every RedisBloom command runs inside a small Lua script. Redis Stack 7.4
+    // Every RedisBloom command runs inside a small Lua script. Redis
     // answers BF.* with RESP3 booleans, which Spring's raw execute() cannot read
     // (BF.INSERT failed silently that way); inside a script the replies are
     // plain integers.

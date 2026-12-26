@@ -60,7 +60,7 @@ check "pool_mode is transaction" \
 
 echo "Redis"
 check "PING answers PONG" bash -c "docker exec uber-redis redis-cli PING | grep -qx PONG"
-check "RedisBloom module works (BF.ADD / BF.EXISTS)" bash -c \
+check "the Bloom filter works (BF.ADD / BF.EXISTS)" bash -c \
   "docker exec uber-redis redis-cli BF.ADD check:bf x >/dev/null && docker exec uber-redis redis-cli BF.EXISTS check:bf x | grep -qx 1; rc=\$?; docker exec uber-redis redis-cli DEL check:bf >/dev/null; exit \$rc"
 check "maxmemory-policy is noeviction (locks are never silently evicted)" \
   bash -c "docker exec uber-redis redis-cli CONFIG GET maxmemory-policy | grep -qx noeviction"

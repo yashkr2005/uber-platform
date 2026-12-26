@@ -23,7 +23,7 @@ import (
 )
 
 // Tests run against an in-memory Redis (miniredis), or against a real one
-// when REDIS_TEST_ADDR is set (make gateway-it, on the stack's Redis Stack).
+// when REDIS_TEST_ADDR is set (make gateway-it, on the stack's Redis).
 
 type env struct {
 	t    *testing.T
