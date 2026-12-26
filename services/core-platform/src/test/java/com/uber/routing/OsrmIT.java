@@ -2,6 +2,7 @@ package com.uber.routing;
 
 import com.uber.common.resilience.CircuitBreakers;
 import com.uber.common.web.ApiException;
+import com.uber.support.FakeRedis;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -84,10 +85,15 @@ class OsrmIT {
         }
     }
 
+    /** Without a memory, so that every call reaches the map service. */
     private static Routes routes() {
+        FakeRedis redis = new FakeRedis();
+        redis.mode = FakeRedis.Mode.FORGETS;
         return new Routes(new RoutingProperties(URI.create("http://" + OSRM.getHost() + ":" + OSRM.getMappedPort(5000)),
-                Duration.ofMillis(150), 64, 1000, new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35),
-                new CircuitBreakers.Settings(50, 20, 10, Duration.ofSeconds(5), 3)), JsonMapper.builder().build(), new SimpleMeterRegistry());
+                Duration.ofMillis(150), 64, 1000, new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35), "BLR",
+                new RoutingProperties.Cache(Duration.ofNanos(1), 100, Duration.ofMinutes(5), Duration.ofMillis(50)),
+                new CircuitBreakers.Settings(50, 20, 10, Duration.ofSeconds(5), 3)), JsonMapper.builder().build(), redis.template(),
+                new SimpleMeterRegistry());
     }
 
     /** OpenStreetMap's own format: points, and streets as lists of points. */

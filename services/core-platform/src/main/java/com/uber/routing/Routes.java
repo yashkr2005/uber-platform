@@ -7,6 +7,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.boot.context.event.ApplicationStartedEvent;
 import org.springframework.context.event.EventListener;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
@@ -20,7 +21,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Distance and time between two points, always within about 150 ms.
+ * Distance and time between two points, always within about 200 ms: 150 for the
+ * map service, at most 50 for a look into the cache (see RouteCache).
  *
  * <p>OSRM knows the roads. When it does not answer (down, slow, too many calls at
  * once), the answer is an estimate from the straight line, marked as such: a
@@ -49,13 +51,17 @@ public class Routes {
     }
 
     private final RoutingProperties.Area area;
+    private final String city;
+    private final RouteCache cache;
     private final OsrmClient osrm;
     private final CircuitBreaker breaker;
     private final Semaphore slots;
     private final Map<Result, Timer> timers = new EnumMap<>(Result.class);
 
-    public Routes(RoutingProperties properties, JsonMapper json, MeterRegistry meters) {
+    public Routes(RoutingProperties properties, JsonMapper json, StringRedisTemplate redis, MeterRegistry meters) {
         this.area = properties.area();
+        this.city = properties.city();
+        this.cache = new RouteCache(properties.cache(), redis, meters);
         this.osrm = new OsrmClient(properties, json);
         this.breaker = CircuitBreakers.create("osrm", properties.circuitBreaker(),
                 e -> e instanceof OsrmClient.Unavailable, meters);
@@ -88,15 +94,36 @@ public class Routes {
     }
 
     /**
-     * @throws ApiException 422 OUTSIDE_SERVICE_AREA or NO_ROUTE when nobody can drive this trip
+     * The city a trip starting here belongs to. It comes from the place, not from
+     * the rider's account or request: fares and surge are those of the place.
+     *
+     * @throws ApiException 422 OUTSIDE_SERVICE_AREA
      */
-    public Route between(GeoPoint from, GeoPoint to) {
-        if (!area.contains(from) || !area.contains(to)) {
+    public String cityAt(GeoPoint pickup) {
+        requireServed(pickup);
+        return city;
+    }
+
+    private void requireServed(GeoPoint point) {
+        if (!area.contains(point)) {
             throw new ApiException(HttpStatus.UNPROCESSABLE_CONTENT, "OUTSIDE_SERVICE_AREA", "Rides are not offered there yet");
         }
-        long started = System.nanoTime();
-        Lookup lookup = ask(from, to);
-        timers.get(lookup.result()).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+    }
+
+    /**
+     * @throws ApiException 422 OUTSIDE_SERVICE_AREA or NO_ROUTE when nobody can drive this trip
+     */
+    public Route between(GeoPoint exactFrom, GeoPoint exactTo) {
+        requireServed(exactFrom);
+        requireServed(exactTo);
+        GeoPoint from = exactFrom.rounded();
+        GeoPoint to = exactTo.rounded();
+        Lookup lookup = cache.get(from, to, () -> {
+            long started = System.nanoTime();
+            Lookup asked = ask(from, to);
+            timers.get(asked.result()).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+            return asked;
+        });
         return switch (lookup.result()) {
             case ROAD -> lookup.route();
             case NO_ROUTE -> throw new ApiException(HttpStatus.UNPROCESSABLE_CONTENT, "NO_ROUTE",
@@ -105,7 +132,11 @@ public class Routes {
         };
     }
 
-    private record Lookup(Result result, Route route) {
+    record Lookup(Result result, Route route) {
+        /** OSRM's own answer, not an estimate: worth remembering. */
+        boolean sure() {
+            return result == Result.ROAD || result == Result.NO_ROUTE;
+        }
     }
 
     private Lookup ask(GeoPoint from, GeoPoint to) {

@@ -13,4 +13,12 @@ public record GeoPoint(double lat, double lng) {
                     "Latitude must be between -90 and 90, longitude between -180 and 180");
         }
     }
+
+    /**
+     * The nearest point of a grid of 0.0001 degrees, at most 8 m away: closer than
+     * GPS in a city. So the phones in front of one building ask for the same route.
+     */
+    GeoPoint rounded() {
+        return new GeoPoint(Math.round(lat * 1e4) / 1e4, Math.round(lng * 1e4) / 1e4);
+    }
 }

@@ -156,6 +156,12 @@ uber:
     max-concurrent: 64          # a slow OSRM must not collect thousands of waiting calls
     snap-meters: 1000
     area: { west: 77.30, south: 12.70, east: 77.90, north: 13.35 }   # Bengaluru, as in infra/osrm/setup-osrm.sh
+    city: BLR
+    cache:                      # OSRM's answers (RouteCache); the map changes only when it is built again
+      memory: 5s
+      memory-entries: 20000
+      redis: 5m
+      redis-wait: 50ms          # a slow Redis counts as "not in the cache"
     circuit-breaker:
       failure-rate-threshold: 50
       sliding-window-size: 20

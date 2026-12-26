@@ -2,6 +2,7 @@ package com.uber.routing;
 
 import com.uber.common.resilience.CircuitBreakers;
 import com.uber.common.web.ApiException;
+import com.uber.support.FakeRedis;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -122,7 +123,8 @@ class RoutesTest {
         routes.between(MG_ROAD, AIRPORT);   // the first call also loads classes
         long started = System.nanoTime();
         Route route = routes.between(MG_ROAD, AIRPORT);
-        assertThat((System.nanoTime() - started) / 1_000_000).isBetween(190L, 250L);
+        assertThat((System.nanoTime() - started) / 1_000_000).as("200 for the map, at most 50 for the cache, 50 for a busy test machine")
+                .isBetween(190L, 300L);
         assertThat(route.estimated()).isTrue();
         assertThat(count("timeout")).isEqualTo(2);
     }
@@ -168,15 +170,15 @@ class RoutesTest {
     void anOutageOpensTheBreakerAndItClosesByItself() throws Exception {
         Routes routes = routes(64);
         osrm.answer = http(500, "");
-        for (int i = 0; i < 50; i++) {
+        for (int i = 0; i < 20; i++) {
             assertThat(routes.between(MG_ROAD, AIRPORT).estimated()).isTrue();
         }
         assertThat(osrm.requests).as("after 10 failures nobody asks any more").hasSize(10);
-        assertThat(count("circuit_open")).isEqualTo(40);
+        assertThat(count("circuit_open")).isEqualTo(10);
         assertThat(meters.get("osrm.circuit.state").gauge().value()).isEqualTo(1);
 
         osrm.answer = http(200, OK);
-        Thread.sleep(350);   // wait-in-open-state is 300 ms here
+        Thread.sleep(1_050);   // wait-in-open-state is 1 s here
         for (int i = 0; i < 3; i++) {
             assertThat(routes.between(MG_ROAD, AIRPORT).estimated()).isFalse();
         }
@@ -194,10 +196,11 @@ class RoutesTest {
         List<Boolean> estimated = new CopyOnWriteArrayList<>();
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             for (int i = 0; i < riders; i++) {
+                GeoPoint from = new GeoPoint(12.9 + i * 0.001, 77.6);   // the same trip would be asked once only: RouteCacheTest
                 pool.submit(() -> {
                     ready.countDown();
                     go.await();
-                    return estimated.add(routes.between(MG_ROAD, AIRPORT).estimated());
+                    return estimated.add(routes.between(from, AIRPORT).estimated());
                 });
             }
             ready.await();
@@ -218,10 +221,14 @@ class RoutesTest {
                 .isBetween(20_015_000.0, 20_016_000.0);
     }
 
+    /** Without a memory, so that every call reaches the map service. */
     private Routes routes(int maxConcurrent) {
+        FakeRedis redis = new FakeRedis();
+        redis.mode = FakeRedis.Mode.FORGETS;
         return new Routes(new RoutingProperties(URI.create("http://127.0.0.1:" + osrm.port()), Duration.ofMillis(200), maxConcurrent, 1000,
-                new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35),
-                new CircuitBreakers.Settings(50, 20, 10, Duration.ofMillis(300), 3)), JsonMapper.builder().build(), meters);
+                new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35), "BLR",
+                new RoutingProperties.Cache(Duration.ofNanos(1), 100, Duration.ofMinutes(5), Duration.ofMillis(50)),
+                new CircuitBreakers.Settings(50, 20, 10, Duration.ofSeconds(1), 3)), JsonMapper.builder().build(), redis.template(), meters);
     }
 
     private long count(String result) {

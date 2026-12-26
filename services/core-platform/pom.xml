@@ -25,6 +25,10 @@
         <!-- Not managed by Spring Boot; latest release at the time of writing -->
         <bouncycastle.version>1.87</bouncycastle.version>
         <resilience4j.version>2.4.0</resilience4j.version>
+        <h3.version>4.6.0</h3.version>
+        <!-- For the tests. Mockito loads itself as an agent while they run. A JVM that
+             lives for a minute gains nothing from the slow second compiler (C2). -->
+        <argLine>--enable-native-access=ALL-UNNAMED -XX:+EnableDynamicAgentLoading -XX:TieredStopAtLevel=1 -Xmx640m</argLine>
     </properties>
 
     <!-- Libraries of our libraries, newer than those ask for: the versions they
@@ -128,6 +132,24 @@
             <artifactId>resilience4j-circuitbreaker</artifactId>
             <version>${resilience4j.version}</version>
         </dependency>
+        <!-- Kafka (Day 18): reads the drivers' positions for surge pricing. Boot 4 needs
+             its starter; spring-kafka alone is on the classpath but never started. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-kafka</artifactId>
+        </dependency>
+        <!-- Hexagons on the map (H3): the same version of Uber's C library as in
+             location-gateway, so both always name the same cell -->
+        <dependency>
+            <groupId>com.uber</groupId>
+            <artifactId>h3</artifactId>
+            <version>${h3.version}</version>
+        </dependency>
+        <!-- Cache in memory, in front of the one in Redis (RouteCache) -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
         <!-- Argon2id: Spring Security's Argon2PasswordEncoder uses BouncyCastle,
              which Spring Boot does not manage, so its version is pinned here -->
         <dependency>
@@ -176,6 +198,11 @@
             <artifactId>testcontainers-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -183,6 +210,23 @@
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <!-- H3 is a C library. Java only warns about that today and will block it
+                         one day, unless the app says it wants it: here for spring-boot:run,
+                         below for the jar, in argLine for the tests. -->
+                    <jvmArguments>--enable-native-access=ALL-UNNAMED</jvmArguments>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
             </plugin>
             <!-- Generates Java classes from the shared contracts in ../../api/proto
                  on every build (into target/, never committed). Spring Boot's parent
