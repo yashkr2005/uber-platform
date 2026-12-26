@@ -85,6 +85,20 @@ spring:
       timeout: 500ms
       connect-timeout: 500ms
 
+  # --- Kafka: the drivers' positions, for surge pricing --------------------------
+  # Not needed to start or to answer requests: without it there is no surge.
+  kafka:
+    bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
+    client-id: core-platform
+    listener:
+      auto-startup: false       # ListenerStarter does it: a missing Kafka must not stop the app's start
+    consumer:
+      auto-offset-reset: latest
+      max-poll-records: 2000
+    properties:
+      # While Kafka is down: one attempt every 10 s, not one per second.
+      reconnect.backoff.max.ms: 10000
+
 # --- Accounts and tokens (com.uber.auth, Day 8) -------------------------------
 # The four secrets have no default: the app refuses to start without them.
 # Locally they come from infra/.env (created by `make env`); in production from

@@ -108,6 +108,7 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e SPRING_PROFILES_ACTIVE=local \
 	  -e REDIS_HOST=redis \
 	  -e OSRM_BASE_URL=http://osrm:5000 \
+	  -e KAFKA_BROKERS=kafka:29092 \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
@@ -123,7 +124,7 @@ admin-create: ## Create an ops account: PHONE=+919876543210 NAME="Asha Rao" CITY
 	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE" UBER_CREATEADMIN_NAME="$$NAME" UBER_CREATEADMIN_CITY="$$CITY"; \
 	  out=$$($(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN \
+	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_KAFKA_LISTENERS_ENABLED=false \
 	  -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
 	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \

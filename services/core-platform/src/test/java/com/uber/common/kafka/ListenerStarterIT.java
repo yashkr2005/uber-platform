@@ -1,0 +1,105 @@
+package com.uber.common.kafka;
+
+import com.uber.support.IntegrationTest;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
+import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.MessageListener;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Kafka is down while a new pod starts: the pod starts, and listens as soon as Kafka is there. */
+class ListenerStarterIT extends IntegrationTest {
+
+    private final ApplicationContext app = Mockito.mock(ApplicationContext.class);
+    private final CountDownLatch received = new CountDownLatch(1);
+    @Autowired
+    private KafkaListenerEndpointRegistry listenersOfTheApp;
+
+    @Test
+    void aListenerStartsOnceKafkaCanBeFound() throws Exception {
+        DefaultKafkaConsumerFactory<String, String> kafka = kafkaAt("kafka-is-down.invalid:9092");
+        ConcurrentMessageListenerContainer<String, String> listener = listener(kafka);
+        ListenerStarter starter = starter(listener);
+
+        starter.startMissing();
+        starter.startMissing();
+        assertThat(listener.isRunning()).as("no exception, and it does not pretend to run").isFalse();
+
+        kafka.updateConfigs(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()));
+        starter.startMissing();
+        assertThat(listener.isRunning()).isTrue();
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()),
+                new StringSerializer(), new StringSerializer())) {
+            for (int i = 0; i < 100 && !received.await(200, TimeUnit.MILLISECONDS); i++) {
+                producer.send(new ProducerRecord<>("driver.location", "k", "{}"));
+            }
+        }
+        assertThat(received.getCount()).as("it really reads").isZero();
+
+        listener.stop();
+        starter.startMissing();
+        assertThat(listener.isRunning()).as("stopped later on purpose: not our business").isFalse();
+    }
+
+    /** While a pod shuts down it still finishes requests for up to 30 s. It must not join the group again meanwhile. */
+    @Test
+    void aStoppingPodStartsNoListener() {
+        ConcurrentMessageListenerContainer<String, String> before = listener(kafkaAt(KAFKA.getBootstrapServers()));
+        ListenerStarter starter = starter(before);
+        starter.onClose(new ContextClosedEvent(Mockito.mock(ApplicationContext.class)));   // another context, e.g. the management server's
+        starter.startMissing();
+        assertThat(before.isRunning()).as("only the end of the app itself counts").isTrue();
+        before.stop();
+
+        ConcurrentMessageListenerContainer<String, String> after = listener(kafkaAt(KAFKA.getBootstrapServers()));
+        starter = starter(after);
+        starter.onClose(new ContextClosedEvent(app));
+        starter.startMissing();
+        assertThat(after.isRunning()).isFalse();
+    }
+
+    /** One listener that Spring starts itself is enough, and the app needs Kafka to start again. */
+    @Test
+    void noListenerOfTheAppStartsWithoutUs() {
+        assertThat(listenersOfTheApp.getListenerContainers()).isNotEmpty()
+                .allSatisfy(listener -> assertThat(listener.isAutoStartup()).as(listener.getListenerId()).isFalse());
+    }
+
+    private ListenerStarter starter(ConcurrentMessageListenerContainer<String, String> listener) {
+        KafkaListenerEndpointRegistry registry = Mockito.mock(KafkaListenerEndpointRegistry.class);
+        Mockito.when(registry.getListenerContainers()).thenReturn(List.of(listener));
+        return new ListenerStarter(registry, app);
+    }
+
+    private static DefaultKafkaConsumerFactory<String, String> kafkaAt(String servers) {
+        return new DefaultKafkaConsumerFactory<>(new HashMap<>(Map.of("bootstrap.servers", servers, "auto.offset.reset", "earliest")),
+                new StringDeserializer(), new StringDeserializer());
+    }
+
+    private ConcurrentMessageListenerContainer<String, String> listener(DefaultKafkaConsumerFactory<String, String> kafka) {
+        ContainerProperties properties = new ContainerProperties("driver.location");
+        properties.setGroupId("it-" + UUID.randomUUID());
+        properties.setMessageListener((MessageListener<String, String>) record -> received.countDown());
+        ConcurrentMessageListenerContainer<String, String> listener = new ConcurrentMessageListenerContainer<>(kafka, properties);
+        listener.setBeanName("test");
+        return listener;
+    }
+}

@@ -1,5 +1,7 @@
 package com.uber.support;
 
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -17,20 +19,24 @@ import org.springframework.web.bind.annotation.RestController;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
  * Base for integration tests: the whole service against the production topology,
- * in Docker, started once per test run and shared by every test class (one
- * Spring context, one set of containers):
+ * in Docker, in the versions of infra/docker-compose.yml. Started once per test
+ * run and shared by every test class (one Spring context, one set of containers):
  * <pre>
  *   app queries ──► PgBouncer (infra/pgbouncer.ini, transaction pooling) ──► PostgreSQL 16
  *   Flyway      ─────────────────────────────────────────────────────────► PostgreSQL 16
- *   app         ──► Redis Stack (with RedisBloom, same image as infra/docker-compose.yml)
+ *   app         ──► Redis (with its Bloom filter)
+ *   app         ──► Kafka (topic driver.location with 12 partitions, never created by accident)
  *   app         ──► FakeTurnstile (stands in for Cloudflare)
  * </pre>
  */
@@ -52,14 +58,14 @@ public abstract class IntegrationTest {
     protected static final String PASSWORD = "it-" + UUID.randomUUID();
     private static final Network NETWORK = Network.newNetwork();
 
-    protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16.16-alpine")
+    protected static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(StackImages.of("postgres"))
             .withDatabaseName(DB)
             .withUsername(USER)
             .withPassword(PASSWORD)
             .withNetwork(NETWORK)
             .withNetworkAliases("postgres");   // host name used in infra/pgbouncer.ini
 
-    protected static final GenericContainer<?> PGBOUNCER = new GenericContainer<>("edoburu/pgbouncer:v1.23.1-p0")
+    protected static final GenericContainer<?> PGBOUNCER = new GenericContainer<>(StackImages.of("edoburu/pgbouncer"))
             .dependsOn(POSTGRES)
             .withNetwork(NETWORK)
             .withEnv("DB_USER", USER)
@@ -72,16 +78,26 @@ public abstract class IntegrationTest {
             .withExposedPorts(5432)
             .waitingFor(Wait.forListeningPort());
 
-    protected static final GenericContainer<?> REDIS = new GenericContainer<>("redis/redis-stack-server:7.4.0-v0")
+    protected static final GenericContainer<?> REDIS = new GenericContainer<>(StackImages.of("redis"))
             .withExposedPorts(6379)
             .waitingFor(Wait.forLogMessage(".*Ready to accept connections.*", 1));
+
+    /**
+     * The stack's version, compiled to a native program: the same broker with a
+     * quarter of the memory, up in a second.
+     */
+    protected static final KafkaContainer KAFKA = new KafkaContainer(StackImages.of("apache/kafka").replace("kafka:", "kafka-native:"))
+            .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false");
 
     protected static final FakeTurnstile TURNSTILE = FakeTurnstile.start();
     protected static final TestKeys KEYS = TestKeys.generate();
 
     static {
         // Started once for the whole run; Testcontainers removes them when the JVM exits.
-        Startables.deepStart(POSTGRES, PGBOUNCER, REDIS).join();
+        Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA).join();
+        try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            admin.createTopics(List.of(new NewTopic("driver.location", 12, (short) 1))).all().toCompletionStage().toCompletableFuture().join();
+        }
     }
 
     @DynamicPropertySource
@@ -94,6 +110,8 @@ public abstract class IntegrationTest {
         registry.add("spring.flyway.password", () -> PASSWORD);
         registry.add("spring.data.redis.host", REDIS::getHost);
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
+        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        registry.add("uber.pricing.quote.signing-key", KEYS::quoteKey);
         registry.add("uber.auth.jwt-private-key", KEYS::signingKeyPkcs8);
         registry.add("uber.auth.phone-pepper", KEYS::phonePepper);
         registry.add("uber.auth.pii-key", KEYS::piiKey);
