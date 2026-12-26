@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–18 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–20 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
@@ -8,8 +8,8 @@ Days 1–18 are done (see [Progress](../README.md#progress)). The rest was plann
 |---|---|---|
 | [17](#day-17-clean-deploys-maps-drivers) | Clean deploys, maps, drivers (done) | – |
 | [18](#day-18-prices-surge-caches-ci) | Prices, surge, caches, CI (done) | routes and online drivers (17) |
-| [19](#day-19-booking-trips-events) | Booking, trips, events | quotes (18) |
-| [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state | trips (19), drivers and routes (17) |
+| [19](#day-19-booking-trips-events) | Booking, trips, events (done) | quotes (18) |
+| [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state (done) | trips (19), drivers and routes (17) |
 | [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security | – |
 | [22](#day-22-payments-ledger-history) | Payments, ledger, history | trip events (19) |
 | [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals | the whole trip (19–22) |
@@ -54,7 +54,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 **Built**
 - **Fares** per city and vehicle tier: base, distance, time, minimum. Whole paise, never floating point.
-- **Quote tokens**, signed with HMAC-SHA256, valid for 3 minutes, usable once. They bind rider, pickup, drop, city, **vehicle tier**, currency, surge and fare.
+- **Quote tokens**, signed with HMAC-SHA256, valid for 3 minutes, usable once (since Day 19 decided by Postgres, in the booking itself). They bind rider, pickup, drop, city, **vehicle tier**, currency, surge and fare.
 - **Surge** per hexagon: supply is the free drivers seen in `driver.location`, demand the number of different riders asking for a price, both over a few minutes, smoothed over neighbouring hexagons, capped, changing in small steps. 1.0x when the data is missing or old.
 - **Cache** for routes, the slow part of a price: 5 s in memory, then Redis; one computation per key and pod however many ask; expiry times spread by up to 15%. A finished price is not cached: it belongs to one rider and takes well under a millisecond once the route is known.
 - **CI** on GitHub for every push: all test suites, secret scan, scan of dependencies and images for known vulnerabilities.
@@ -66,20 +66,15 @@ A day is finished only when all of this is true. If something does not fit, it i
 - 1,000 requests at once for one cold key lead to one computation.
 - With Redis, Kafka or OSRM down, a price still comes, at 1.0x or with an estimated route.
 
-**For the next days**
-- A retried booking must bring the same booking ID to `Quotes.redeem`, so that ID has to follow from the client's idempotency key (Day 19).
-- An alert for many refused quotes comes with booking, the only place that refuses them (Day 19).
-- A driver whose phone died stays "free" and counts as not heard. Many of them switch surge off, which is the safe side. Day 20 sends silent drivers offline.
-
-Days 19 and 20 are built in one go: a booking without a search for a driver leads nowhere, and an offer without a trip has nothing to offer.
-
 ## Day 19: Booking, trips, events
+
+**Done** on 26 December 2026, in one piece with Day 20: a booking without a search for a driver leads nowhere, and an offer without a trip has nothing to offer. How it works is in the README: [trips](../README.md#trips-comubertrip), [events](../README.md#events-comubercommonoutbox-comubercommonkafka).
 
 **Built**
 - **Booking** with a quote and an idempotency key; one active trip per rider.
 - **Trip state machine:** requested, assigned, arrived, in progress, completed, cancelled. Only legal steps, each with a version check. Cancelling by rider, driver or system with a reason; a trip nobody accepts ends by itself.
-- **Access:** every query contains the user from the token, so a trip of someone else does not exist (404).
-- **Transactional outbox:** trip change and event in one database transaction. The relay sends to Kafka in order per trip, with several copies running, retries and growing waits.
+- **Access:** every request is checked against the rider and the driver of the trip; for anybody else it does not exist (404).
+- **Transactional outbox:** trip change and event in one database transaction. The relay sends to Kafka in order per trip, on one pod at a time, with retries and growing waits. (Several at once would be faster, but could swap two events of one trip.)
 - **Consumers** that ignore a repeated event, and dead-letter topics for the ones that can never work, with a command to replay them.
 
 **Protects against:** double taps and retried requests; two people changing one trip at once; events lost or invented when a pod dies; one bad message blocking a queue; reading other people's trips.
@@ -91,12 +86,14 @@ Days 19 and 20 are built in one go: a booking without a search for a driver lead
 
 ## Day 20: Dispatch, ride PIN, reconnect state
 
+**Done** on 26 December 2026. How it works is in the README: [finding a driver](../README.md#finding-a-driver-comuberdispatch), [trips](../README.md#trips-comubertrip), [drivers](../README.md#drivers-comuberdriver-comuberadmin).
+
 **Built**
 - **Search:** the rider's hexagon and its neighbours in one atomic read, only drivers who are online, approved, free, of the right tier and seen in the last 30 s.
 - **Ranking** of the ten best by driving time from OSRM.
 - **Offers** one driver at a time over gRPC: lock for 15 s, released only by its owner. Declined, timed out or offline: the next driver. Nobody left: a wider search, then a clear "no driver found".
-- **Two guards against double booking:** the lock in Redis and, because a lock can expire or be lost, a version check on driver and trip in Postgres. The second one decides.
-- **Ride PIN:** 4 random digits, stored only as HMAC, 5 attempts, used once. Shown to the rider only. If Redis loses it, the rider gets a new one, so a trip can always start.
+- **Two guards against double booking:** the lock in Redis and, because a lock can expire or be lost, unique columns in Postgres: one open offer and one running trip per driver. The second one decides.
+- **Ride PIN:** 4 digits, calculated from the trip with a secret key and stored nowhere, so nothing can lose or leak it. 5 attempts, then the rider asks for a new one. Shown to the rider only.
 - **Live tracking** (Day 16) is switched on at assignment and off at the end; the stop is repeated until it is acknowledged, and running trips are started again after a Redis restart.
 - **Silent drivers:** a driver whose phone has sent nothing for 15 minutes goes offline by itself. The rule must first check that Redis has been up all that time: otherwise a Redis restart would send every driver home.
 - **Reconnect state:** an app that comes back gets its current trip and status in one answer, so nothing missed on the way matters.
@@ -106,6 +103,8 @@ Days 19 and 20 are built in one go: a booking without a search for a driver lead
 **Done when**
 - Hundreds of riders book at once around a few drivers: no driver and no trip is assigned twice, also when Redis is restarted in between.
 - A whole ride runs live through two gateway pods, from quote to completion.
+
+**Added because the drills asked for it:** after a restart of Redis, drivers on duty, sockets and live positions are restored within seconds instead of up to a minute; after a crash of a core-platform pod, news to the phones goes on after about 13 s instead of 45; support can end a trip that hangs.
 
 ## Day 21: Codes by SMS and email, account security
 
