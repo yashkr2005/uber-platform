@@ -519,16 +519,21 @@ func checkCircuitBreaker() {
 	const n = 300
 	results := make([]result, n)
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: n}}
-	var wg sync.WaitGroup
+	// Signed before the clock starts: 300 RSA signatures at once keep a small
+	// machine busy for longer than Envoy takes to refuse a request.
+	requests := make([]*http.Request, n)
 	for i := range n {
+		target := edge
+		if i%2 == 1 {
+			target = edgeB
+		}
+		requests[i], _ = http.NewRequest(http.MethodGet, target+"/api/slow?ms=600", nil)
+		requests[i].Header.Set("Authorization", "Bearer "+tokenFor(newUser()))
+	}
+	var wg sync.WaitGroup
+	for i, req := range requests {
 		wg.Go(func() {
 			start := time.Now()
-			target := edge
-			if i%2 == 1 {
-				target = edgeB
-			}
-			req, _ := http.NewRequest(http.MethodGet, target+"/api/slow?ms=600", nil)
-			req.Header.Set("Authorization", "Bearer "+tokenFor(newUser()))
 			resp, err := client.Do(req)
 			if err != nil {
 				return
