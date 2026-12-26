@@ -36,7 +36,8 @@ type Config struct {
 	// listeners close.
 	DrainDelay time.Duration
 	// ShutdownTimeout: after the drain, how long in-flight work may take.
-	// Kubernetes' terminationGracePeriodSeconds must cover both.
+	// Kubernetes' terminationGracePeriodSeconds must cover both, and 3 s for
+	// the last positions to reach Kafka.
 	ShutdownTimeout time.Duration
 
 	// JWKSURL is core-platform's public signing keys. Access tokens are
@@ -51,6 +52,9 @@ type Config struct {
 
 	// RedisAddr is the Redis holding the socket registry (host:port).
 	RedisAddr string
+	// KafkaBrokers are the brokers to ask first (host:port, comma-separated);
+	// they name all the others.
+	KafkaBrokers []string
 	// AdvertiseAddr is where other services reach this pod (host:port),
 	// written into the socket registry; core-platform calls it over gRPC
 	// from Day 18. In Kubernetes: GRPC_ADVERTISE_ADDR=$(POD_IP):9090.
@@ -78,6 +82,7 @@ func Load(getenv func(string) string) (Config, error) {
 		JWTAudience:     r.str("JWT_AUDIENCE", "uber-apps"),
 		MaxConnections:  r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
 		RedisAddr:       r.hostPort("REDIS_ADDR", "redis:6379"),
+		KafkaBrokers:    r.hostPorts("KAFKA_BROKERS", "kafka:29092"),
 		AdvertiseAddr:   r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
 		RegistryTTL:     r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
 	}
@@ -158,13 +163,30 @@ func (r *reader) hostPort(key, fallback string) string {
 	if v == "" {
 		return fallback
 	}
-	host, port, err := net.SplitHostPort(v)
-	n, perr := strconv.Atoi(port)
-	if err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+	if !isHostPort(v) {
 		r.fail("%s=%q must be host:port (e.g. redis:6379)", key, v)
 		return fallback
 	}
 	return v
+}
+
+// hostPorts accepts a comma-separated list of "host:port".
+func (r *reader) hostPorts(key, fallback string) []string {
+	list := strings.Split(r.str(key, fallback), ",")
+	for i, v := range list {
+		list[i] = strings.TrimSpace(v)
+		if !isHostPort(list[i]) {
+			r.fail("%s=%q must be a list of host:port (e.g. kafka-1:9092,kafka-2:9092)", key, r.getenv(key))
+			return strings.Split(fallback, ",")
+		}
+	}
+	return list
+}
+
+func isHostPort(v string) bool {
+	host, port, err := net.SplitHostPort(v)
+	n, perr := strconv.Atoi(port)
+	return err == nil && host != "" && perr == nil && n >= 1 && n <= 65535
 }
 
 func (r *reader) level(key string, fallback slog.Level) slog.Level {

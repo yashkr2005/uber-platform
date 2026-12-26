@@ -1,5 +1,5 @@
 // Command gateway is location-gateway: it holds the apps' WebSockets
-// (/ws/connect) and will stream driver locations into Redis and Kafka.
+// (/ws/connect) and streams driver locations into Redis and Kafka.
 //
 // Exit codes: 0 after a clean shutdown, 1 when it cannot start or stop
 // cleanly, 2 when the configuration is invalid (fix the environment, a
@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/kafka"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/metrics"
@@ -24,6 +26,10 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/server"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
 )
+
+// lastSend is how long the positions of the last moments get to reach Kafka
+// when the pod stops.
+const lastSend = 3 * time.Second
 
 func main() {
 	// SIGTERM from Kubernetes or docker stop, SIGINT from Ctrl+C.
@@ -71,10 +77,22 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	locationRDB := registry.NewClient(cfg.RedisAddr)
 	defer locationRDB.Close()
 
+	// Kafka is not needed either: positions wait in memory until it answers.
+	positions, err := kafka.New(kafka.Options{Brokers: cfg.KafkaBrokers, Log: log, Metrics: stats})
+	if err != nil {
+		log.Error("kafka_config_invalid", "error", err)
+		return 1
+	}
+	defer func() { // after the last socket closed
+		ctx, cancel := context.WithTimeout(context.Background(), lastSend)
+		defer cancel()
+		positions.Close(ctx)
+	}()
+
 	hub := socket.NewHub(socket.Options{
 		Verifier:       verifier,
 		Log:            log,
-		Sink:           location.NewStore(locationRDB, stats.LocationStored),
+		Sink:           location.NewStore(locationRDB, stats.LocationStored, positions.Add),
 		Registry:       sockets,
 		Metrics:        stats,
 		MaxConnections: cfg.MaxConnections,
@@ -90,6 +108,10 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 			}
 			return 0
 		})
+	stats.Gauge("gateway_kafka_waiting", "Driver positions waiting in memory for Kafka.",
+		func() float64 { return float64(positions.Waiting()) })
+	stats.Gauge("gateway_kafka_behind_seconds", "How long the oldest position that Kafka has not confirmed has been waiting.",
+		func() float64 { return positions.Behind().Seconds() })
 	srv := server.New(cfg, log, server.Options{
 		Routes:     func(mux *http.ServeMux) { mux.Handle("/ws/connect", hub) },
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer

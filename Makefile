@@ -115,21 +115,21 @@ gateway-test: ## Format check, vet and test location-gateway (Go), with the race
 	  { [ -z "$$unformatted" ] || { echo "Not gofmt-formatted (run gofmt -w): $$unformatted"; exit 1; }; } && \
 	  go vet ./... && go test -race ./...'
 
-gateway-it: ## Test location-gateway's Redis scripts (sockets, locations) against the stack's real Redis (make up first)
-	$(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 $(GO_IMAGE) \
-	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/'
+gateway-it: ## Test location-gateway against the stack's real Redis and Kafka (make up first)
+	$(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 -e KAFKA_TEST_BROKERS=kafka:29092 $(GO_IMAGE) \
+	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/ ./internal/kafka/'
 
 gateway-vuln: ## Check location-gateway's dependencies and Go version for known vulnerabilities
 	$(GO_RUN) sh -c 'cd $(GATEWAY_DIR) && go run $(GOVULNCHECK) ./...'
 
 gateway-run: ## Run location-gateway on the local stack (WebSockets :8090 via Envoy, health :8091)
 	@# Built, then exec'd, so the gateway itself receives Ctrl+C / docker stop
-	@# (under `go run` the go tool would). --stop-timeout 40 covers its
-	@# DRAIN_DELAY (5 s) + SHUTDOWN_TIMEOUT (30 s). --network-alias: Envoy
+	@# (under `go run` the go tool would). --stop-timeout 45 covers its
+	@# DRAIN_DELAY (5 s) + SHUTDOWN_TIMEOUT (30 s) + the last send to Kafka (3 s). --network-alias: Envoy
 	@# finds it by this name, like a Kubernetes Service. GRPC_ADVERTISE_ADDR is
 	@# what its ws:conn entries in Redis name (a pod IP in Kubernetes).
 	$(GO_DOCKER) -i $$([ -t 0 ] && echo -t) --name uber-location-gateway --network $(STACK_NET) --network-alias location-gateway \
-	  -p 127.0.0.1:8090:8090 -p 127.0.0.1:8091:8091 --stop-timeout 40 -e GRPC_ADVERTISE_ADDR=location-gateway:9090 \
+	  -p 127.0.0.1:8090:8090 -p 127.0.0.1:8091:8091 --stop-timeout 45 -e GRPC_ADVERTISE_ADDR=location-gateway:9090 \
 	  $(GO_IMAGE) sh -c 'cd $(GATEWAY_DIR) && go build -o /tmp/gateway ./cmd/gateway && exec /tmp/gateway'
 
 reset: ## DELETE all local Postgres and Kafka data, then start fresh

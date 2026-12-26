@@ -29,6 +29,8 @@ type env struct {
 	t    *testing.T
 	mini *miniredis.Miniredis
 	city string
+
+	accepted []Position // what the store passed on
 }
 
 func setup(t *testing.T) *env {
@@ -42,7 +44,7 @@ func setup(t *testing.T) *env {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	e.city = "TEST_" + strings.ToUpper(hex.EncodeToString(b))
-	e.Store = NewStore(redis.NewClient(&redis.Options{Addr: addr}), nil)
+	e.Store = NewStore(redis.NewClient(&redis.Options{Addr: addr}), nil, func(p Position) { e.accepted = append(e.accepted, p) })
 	t.Cleanup(func() {
 		if keys := e.keys(); len(keys) > 0 {
 			e.rdb.Del(context.Background(), keys...)
@@ -314,6 +316,31 @@ func TestASilentDriverDisappears(t *testing.T) {
 	}
 }
 
+// Kafka gets what Redis stored: the same rounding, cell and time, and
+// nothing that was refused.
+func TestOnlyAcceptedPositionsArePassedOnAsStored(t *testing.T) {
+	e := setup(t)
+	heading := 90.04
+	if err := e.Publish(context.Background(), Ping{DriverID: "d1", CityID: e.city, Lat: 12.97160049, Lng: lng0, Heading: &heading}); err != nil {
+		t.Fatal(err)
+	}
+	stored := e.loc("d1")
+	e.refuse("d1", 19.0760, 72.8777)
+	_ = e.Publish(context.Background(), Ping{DriverID: "d1", Lat: lat0, Lng: lng0}) // no city
+
+	if len(e.accepted) != 1 {
+		t.Fatalf("%d positions passed on, want 1", len(e.accepted))
+	}
+	p := e.accepted[0]
+	if p.DriverID != "d1" || p.CityID != e.city || p.Lat != 12.9716 || p.Lng != lng0 || p.Cell != stored["h3"] ||
+		strconv.FormatInt(p.SeenMs, 10) != stored["seen_ms"] || *p.Heading != 90 || p.SpeedMps != nil || p.AccuracyM != nil {
+		t.Fatalf("passed on %+v, stored %v", p, stored)
+	}
+	if heading != 90.04 {
+		t.Fatal("the caller's value was changed")
+	}
+}
+
 func TestACityIsRequired(t *testing.T) {
 	e := setup(t)
 	if err := e.Publish(context.Background(), Ping{DriverID: "d1", Lat: lat0, Lng: lng0}); err == nil {
@@ -350,7 +377,7 @@ func TestATeleportIsRefusedAndChangesNothing(t *testing.T) {
 func TestReconnectingDoesNotResetTheCheck(t *testing.T) {
 	e := setup(t)
 	e.accept("d1", lat0, lng0)
-	otherPod := &env{Store: NewStore(redis.NewClient(e.rdb.Options()), nil), t: t, city: e.city}
+	otherPod := &env{Store: NewStore(redis.NewClient(e.rdb.Options()), nil, nil), t: t, city: e.city}
 	defer otherPod.rdb.Close()
 	otherPod.refuse("d1", 19.0760, 72.8777)
 }
@@ -460,6 +487,7 @@ func TestTwoSocketsAtOnceLeaveTheDriverInOneCell(t *testing.T) {
 	if cellOf(t, a, lng0) == cellOf(t, b, lng0) {
 		t.Fatal("same cell: the test proves nothing")
 	}
+	e.Store.accepted = func(Position) {} // called by both at once
 	e.accept("d1", a+450*metre, lng0)
 	var wg sync.WaitGroup
 	for _, lat := range []float64{a, b} {
@@ -481,7 +509,7 @@ func TestTwoSocketsAtOnceLeaveTheDriverInOneCell(t *testing.T) {
 func TestRedisDownIsAnErrorNotAnImpossibleMove(t *testing.T) {
 	var timed []time.Duration
 	s := NewStore(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1, DialerRetries: 1}),
-		func(d time.Duration) { timed = append(timed, d) })
+		func(d time.Duration) { timed = append(timed, d) }, func(Position) { t.Error("passed on although Redis did not store it") })
 	defer s.rdb.Close()
 	start := time.Now()
 	err := s.Publish(context.Background(), Ping{DriverID: "d1", CityID: "BLR", Lat: lat0, Lng: lng0})

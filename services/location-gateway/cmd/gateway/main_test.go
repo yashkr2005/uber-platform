@@ -20,6 +20,8 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type syncBuffer struct {
@@ -120,8 +122,9 @@ func TestStartsAndStopsCleanly(t *testing.T) {
 	go func() {
 		exit <- run(ctx, func(key string) string {
 			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "POD_NAME": "gw-test",
-				"JWKS_URL":   "http://127.0.0.1:1/jwks", // nothing listens there: no keys, not ready
-				"REDIS_ADDR": "127.0.0.1:1",             // nor here: Redis being down must not stop the gateway
+				"JWKS_URL":      "http://127.0.0.1:1/jwks", // nothing listens there: no keys, not ready
+				"REDIS_ADDR":    "127.0.0.1:1",             // nor here: Redis being down must not stop the gateway
+				"KAFKA_BROKERS": "127.0.0.1:1",             // nor Kafka
 			}[key]
 		}, &out)
 	}()
@@ -169,6 +172,11 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	signed, _ := token.SignedString(key)
 
 	redis := miniredis.RunT(t)
+	broker, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(12, "driver.location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
 	const entryKey = "ws:conn:{0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e}"
 
 	var out syncBuffer
@@ -177,7 +185,8 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	go func() {
 		exit <- run(ctx, func(k string) string {
 			return map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "DRAIN_DELAY": "0s", "JWKS_URL": jwks.URL,
-				"REDIS_ADDR": redis.Addr(), "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "3s"}[k]
+				"REDIS_ADDR": redis.Addr(), "KAFKA_BROKERS": strings.Join(broker.ListenAddrs(), ","),
+				"GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "3s"}[k]
 		}, &out)
 	}()
 	started := waitForStart(t, &out)
@@ -229,6 +238,8 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	}
 	body := bodyOf(t, started.Admin, "/metrics")
 	wantMetrics(t, body, "gateway_ws_connections 1", "gateway_ws_connections_max 20000", "gateway_signing_keys_loaded 1",
+		"gateway_kafka_waiting 0", "gateway_kafka_behind_seconds 0", `gateway_kafka_positions_total{result="sent"} 1`,
+		`gateway_kafka_positions_total{result="dropped"} 0`,
 		`gateway_ws_handshakes_total{result="accepted"} 1`, `gateway_ws_messages_total{result="ack"} 1`)
 	if strings.Contains(body, "0193f4b2") {
 		t.Fatal("a user ID is in the metrics")
@@ -243,6 +254,11 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	}
 	redis.SetError("")
 
+	// One more position in the very last moment: it must reach Kafka too.
+	_ = wsutil.WriteClientText(conn, []byte(`{"type":"location","seq":2,"lat":12.97,"lng":77.59}`))
+	if f, err := ws.ReadFrame(r); err != nil || !strings.Contains(string(f.Payload), `"ack"`) {
+		t.Fatalf("ack: %q %v", f.Payload, err)
+	}
 	sigterm()
 	f, err := ws.ReadFrame(r)
 	if code, _ := ws.ParseCloseFrameData(f.Payload); err != nil || f.Header.OpCode != ws.OpClose || code != ws.StatusGoingAway {
@@ -259,6 +275,29 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	}
 	if redis.Exists(entryKey) {
 		t.Fatal("the entry outlived the gateway: dispatch would send offers to a stopped pod")
+	}
+	if !strings.Contains(out.String(), `"message":"kafka_producer_stopped"`) || !strings.Contains(out.String(), `"positions_lost":0`) {
+		t.Fatalf("the gateway did not wait for the last positions: %s", out.String())
+	}
+	reader, err := kgo.NewClient(kgo.SeedBrokers(broker.ListenAddrs()...), kgo.ConsumeTopics("driver.location"),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelRead()
+	for n := 0; n < 2; {
+		records := reader.PollFetches(readCtx).Records()
+		if len(records) == 0 {
+			t.Fatalf("%d positions in Kafka after the stop, want 2: %s", n, out.String())
+		}
+		for _, rec := range records {
+			n++
+			if string(rec.Key) != driver || !strings.Contains(string(rec.Value), `"h3":"`+cell+`"`) {
+				t.Fatalf("record %s: %s", rec.Key, rec.Value)
+			}
+		}
 	}
 	if strings.Contains(out.String(), signed) {
 		t.Fatal("the token reached the logs")

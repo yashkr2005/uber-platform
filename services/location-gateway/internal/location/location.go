@@ -7,7 +7,6 @@ package location
 import (
 	"fmt"
 	"math"
-	"time"
 
 	"github.com/uber/h3-go/v4"
 )
@@ -21,13 +20,19 @@ const Resolution = 8
 // that it can exist (ranges, not 0,0). Driver and city come from the
 // verified access token, never from the message.
 type Ping struct {
-	DriverID   string
-	CityID     string
-	Lat, Lng   float64
-	Heading    *float64 // degrees from north, when the phone knows it
-	SpeedMps   *float64
-	AccuracyM  *float64
-	ReceivedAt time.Time // the gateway's clock; phone clocks are not trusted
+	DriverID  string
+	CityID    string
+	Lat, Lng  float64
+	Heading   *float64 // degrees from north, when the phone knows it
+	SpeedMps  *float64
+	AccuracyM *float64
+}
+
+// Position is an accepted Ping, exactly as Redis stored it.
+type Position struct {
+	Ping
+	Cell   string // H3
+	SeenMs int64  // Redis' clock, unix ms; phone clocks are not trusted
 }
 
 // Cell returns the H3 cell that contains a position, as the usual
@@ -44,3 +49,12 @@ func Cell(lat, lng float64) (string, error) {
 // rounded position, the one that is stored, so a reader who computes the
 // cell again gets the same one, also right on a border.
 func round6(degrees float64) float64 { return math.Round(degrees*1e6) / 1e6 }
+
+// round1 rounds heading, speed and accuracy to 1 decimal.
+func round1(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	r := math.Round(*v*10) / 10
+	return &r
+}

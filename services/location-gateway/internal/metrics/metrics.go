@@ -27,8 +27,9 @@ var (
 		"UNAUTHENTICATED", "WEBSOCKET_REQUIRED", "GATEWAY_FULL", "HANDSHAKE_FAILED"}
 	messageResults = []string{"ack", "BAD_JSON", "UNKNOWN_TYPE", "FORBIDDEN", "INVALID_LOCATION", "IMPOSSIBLE_MOVE",
 		"UNAVAILABLE"}
-	closeCodes  = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
-	registryOps = []string{"write", "renew", "delete"}
+	closeCodes   = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
+	registryOps  = []string{"write", "renew", "delete"}
+	kafkaResults = []string{"sent", "dropped", "failed"}
 )
 
 // Metrics is one gateway process's set of metrics.
@@ -38,6 +39,7 @@ type Metrics struct {
 	messages   *counter
 	closes     *counter
 	registry   *counter
+	kafka      *counter
 	limited    prometheus.Counter
 	bufferFull prometheus.Counter
 	stores     prometheus.Histogram
@@ -58,6 +60,9 @@ func New() *Metrics {
 			"Closed WebSockets by close code; none: the connection was lost.", "code", closeCodes),
 		registry: newCounter(reg, "gateway_registry_errors_total",
 			"Failed updates of the socket registry in Redis, by operation.", "operation", registryOps),
+		kafka: newCounter(reg, "gateway_kafka_positions_total",
+			"Driver positions for Kafka, by result (sent; dropped: the oldest, when the buffer was full; failed: refused by Kafka, or the pod stopped first).",
+			"result", kafkaResults),
 		limited: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_frames_rate_limited_total",
 			Help: "Frames dropped because the app sent more than its rate limit."}),
 		bufferFull: prometheus.NewCounter(prometheus.CounterOpts{Name: "gateway_ws_buffer_full_total",
@@ -93,6 +98,9 @@ func (m *Metrics) BufferFull() { m.bufferFull.Inc() }
 // LocationStored records how long storing one driver location took.
 func (m *Metrics) LocationStored(took time.Duration) { m.stores.Observe(took.Seconds()) }
 
+// KafkaPositions counts n positions under what became of them.
+func (m *Metrics) KafkaPositions(result string, n int) { m.kafka.add(result, n) }
+
 // RegistryError counts one failed Redis operation (write, renew, delete).
 func (m *Metrics) RegistryError(operation string) { m.registry.inc(operation) }
 
@@ -119,9 +127,11 @@ func newCounter(reg *prometheus.Registry, name, help, label string, values []str
 	return c
 }
 
-func (c *counter) inc(value string) {
+func (c *counter) inc(value string) { c.add(value, 1) }
+
+func (c *counter) add(value string, n int) {
 	if !c.known[value] {
 		value = other
 	}
-	c.vec.WithLabelValues(value).Inc()
+	c.vec.WithLabelValues(value).Add(float64(n))
 }

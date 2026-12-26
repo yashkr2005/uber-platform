@@ -63,7 +63,7 @@ func (e ImpossibleMove) Error() string {
 //	      6 TTL (ms)     7 memory (ms)   8 max speed (m/s)   9 most spare metres
 //	      10... more fields for driver:loc: name, value, name, value
 //
-// Returns {1} when stored, {0, metres, allowed metres} when impossible.
+// Returns {1, time of storing in unix ms} when stored, {0, metres, allowed metres} when impossible.
 var moveScript = redis.NewScript(`
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
@@ -102,23 +102,28 @@ redis.call('ZADD', KEYS[3], string.format('%.0f', now + ARGV[6]), ARGV[1])
 redis.call('PEXPIRE', KEYS[3], ARGV[6])
 
 redis.call('SET', KEYS[2], string.format('%s %s %s %.1f %.0f', ARGV[2], ARGV[3], ARGV[4], spare, now), 'PX', ARGV[7])
-return {1}`)
+return {1, now}`)
 
 // Store writes positions to Redis.
 type Store struct {
-	rdb     *redis.Client
-	observe func(time.Duration)
+	rdb      *redis.Client
+	observe  func(time.Duration)
+	accepted func(Position)
 
 	ttl, memory time.Duration // shorter in tests
 }
 
-// NewStore returns a Store. observe, if not nil, gets the duration of every
-// write, failed ones included.
-func NewStore(rdb *redis.Client, observe func(time.Duration)) *Store {
+// NewStore returns a Store. observe gets the duration of every write, failed
+// ones included. accepted gets every position Redis stored, on the goroutine
+// that called Publish, so it must not wait for anything. Both may be nil.
+func NewStore(rdb *redis.Client, observe func(time.Duration), accepted func(Position)) *Store {
 	if observe == nil {
 		observe = func(time.Duration) {}
 	}
-	return &Store{rdb: rdb, observe: observe, ttl: TTL, memory: Memory}
+	if accepted == nil {
+		accepted = func(Position) {}
+	}
+	return &Store{rdb: rdb, observe: observe, accepted: accepted, ttl: TTL, memory: Memory}
 }
 
 func locKey(cityID, driverID string) string  { return "driver:loc:{" + cityID + "}:" + driverID }
@@ -132,14 +137,15 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 	if p.CityID == "" || p.DriverID == "" { // "{}" is no hash tag: the keys would land on different shards
 		return errors.New("a position needs a driver and a city")
 	}
-	lat, lng := round6(p.Lat), round6(p.Lng)
-	cell, err := Cell(lat, lng)
+	p.Lat, p.Lng = round6(p.Lat), round6(p.Lng)
+	p.Heading, p.SpeedMps, p.AccuracyM = round1(p.Heading), round1(p.SpeedMps), round1(p.AccuracyM)
+	cell, err := Cell(p.Lat, p.Lng)
 	if err != nil {
 		return err
 	}
 	prefix := cellPrefix(p.CityID)
 	args := make([]any, 0, 15)
-	args = append(args, p.DriverID, decimal(lat, 6), decimal(lng, 6), cell, prefix,
+	args = append(args, p.DriverID, decimal(p.Lat, 6), decimal(p.Lng, 6), cell, prefix,
 		s.ttl.Milliseconds(), s.memory.Milliseconds(), decimal(MaxSpeedKmh/3.6, 3), SpareMetres)
 	for _, f := range [...]struct {
 		name  string
@@ -159,7 +165,8 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 	switch {
 	case err != nil:
 		return fmt.Errorf("store position: %w", err)
-	case len(res) == 1 && res[0] == 1:
+	case len(res) == 2 && res[0] == 1:
+		s.accepted(Position{Ping: p, Cell: cell, SeenMs: res[1]})
 		return nil
 	case len(res) == 3 && res[0] == 0:
 		return ImpossibleMove{Metres: res[1], AllowedMetres: res[2]}

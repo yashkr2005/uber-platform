@@ -3,6 +3,8 @@ package config
 import (
 	"log/slog"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,9 +24,9 @@ func TestDefaults(t *testing.T) {
 		LogLevel: slog.LevelInfo, DrainDelay: 5 * time.Second, ShutdownTimeout: 30 * time.Second,
 		JWKSURL: "http://core-platform:8080/.well-known/jwks.json", JWTIssuer: "uber-platform",
 		JWTAudience: "uber-apps", MaxConnections: 20000,
-		RedisAddr: "redis:6379", AdvertiseAddr: net.JoinHostPort(hostname(), "9090"), RegistryTTL: time.Minute,
+		RedisAddr: "redis:6379", KafkaBrokers: []string{"kafka:29092"}, AdvertiseAddr: net.JoinHostPort(hostname(), "9090"), RegistryTTL: time.Minute,
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v, want %+v", cfg, want)
 	}
 }
@@ -45,6 +47,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		"LOG_LEVEL": "debug", "DRAIN_DELAY": "0s", "SHUTDOWN_TIMEOUT": "2m",
 		"JWKS_URL": "https://auth.example/jwks", "JWT_ISSUER": "iss", "JWT_AUDIENCE": "aud", "WS_MAX_CONNECTIONS": "500",
 		"REDIS_ADDR": "10.0.0.5:6380", "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "30s",
+		"KAFKA_BROKERS": "k1:9092, k2:9093",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +55,8 @@ func TestEveryValueCanBeSet(t *testing.T) {
 	if cfg.ServiceName != "gw" || cfg.WSPort != 9000 || cfg.AdminPort != 0 || cfg.LogLevel != slog.LevelDebug ||
 		cfg.DrainDelay != 0 || cfg.ShutdownTimeout != 2*time.Minute || cfg.JWKSURL != "https://auth.example/jwks" ||
 		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 ||
-		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second {
+		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second ||
+		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) {
 		t.Fatalf("got %+v", cfg)
 	}
 }
@@ -87,6 +91,8 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 		"Redis without a port":    {"REDIS_ADDR": "redis"},
 		"Redis port out of range": {"REDIS_ADDR": "redis:70000"},
 		"Redis as a URL":          {"REDIS_ADDR": "redis://redis:6379"},
+		"Kafka without a port":    {"KAFKA_BROKERS": "kafka-1:9092,kafka-2"},
+		"Kafka list with a gap":   {"KAFKA_BROKERS": "kafka-1:9092,,kafka-2:9092"},
 		"advertise without host":  {"GRPC_ADVERTISE_ADDR": ":9090"},
 		"registry TTL under 3 s":  {"WS_REGISTRY_TTL": "1s"},
 		"registry TTL over 10 m":  {"WS_REGISTRY_TTL": "1h"},
