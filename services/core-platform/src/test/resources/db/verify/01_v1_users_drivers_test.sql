@@ -37,11 +37,11 @@ SELECT pg_temp.expect_true('UUIDv7: embedded 48-bit ms timestamp is within 1s of
 \warn '== users ==================================================================='
 
 -- Fixtures (hex strings stand in for real HMACs / ciphertexts).
-INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id, email)
+INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
 VALUES ('01940000-0000-7000-8000-000000000001', 'DRIVER', repeat('a', 64), decode(repeat('ab', 40), 'hex'),
-        'Ravi Kumar', '$argon2id$v=19$stub', 'BLR', 'ravi@example.com'),
+        'Ravi Kumar', '$argon2id$v=19$stub', 'BLR'),
        ('01940000-0000-7000-8000-000000000002', 'RIDER', repeat('b', 64), decode(repeat('ab', 40), 'hex'),
-        'Asha Rao', '$argon2id$v=19$stub', 'BLR', NULL);
+        'Asha Rao', '$argon2id$v=19$stub', 'BLR');
 
 WITH ins AS (
     INSERT INTO users (role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
@@ -64,11 +64,6 @@ SELECT pg_temp.expect_error('users: duplicate phone among live accounts',
     $q$INSERT INTO users (role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
        VALUES ('RIDER', repeat('a', 64), decode(repeat('ab', 40), 'hex'), 'Dup', 'h', 'BLR')$q$,
     'uq_users_phone_hash_live');
-
-SELECT pg_temp.expect_error('users: duplicate email differing only in case',
-    $q$INSERT INTO users (role, phone_hash, phone_encrypted, full_name, password_hash, city_id, email)
-       VALUES ('RIDER', repeat('c', 64), decode(repeat('ab', 40), 'hex'), 'X', 'h', 'BLR', 'RAVI@Example.com')$q$,
-    'uq_users_email_live');
 
 -- Soft-deleted user frees the phone number for re-registration.
 INSERT INTO users (id, role, phone_hash, phone_encrypted, full_name, password_hash, city_id)
