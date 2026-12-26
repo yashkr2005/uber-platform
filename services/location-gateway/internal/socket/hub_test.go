@@ -632,6 +632,85 @@ func TestShutdownSaysGoingAwayAndRefusesNewSockets(t *testing.T) {
 	}
 }
 
+// Every app gets its own turn, and its old socket works until then.
+func TestAStoppingPodMovesTheAppsOneAfterTheOther(t *testing.T) {
+	const apps, perSecond, overlap = 40, 100, 200 * time.Millisecond
+	e := setup(t, func(o *Options) { o.ReconnectsPerSec, o.MoveOverlap = perSecond, overlap })
+	clients := make([]*client, apps)
+	for i := range clients {
+		clients[i] = e.dial(t, "driver-token")
+	}
+	started, done := time.Now(), make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		done <- e.hub.Shutdown(ctx)
+	}()
+
+	var mu sync.Mutex
+	turns := map[float64]bool{}
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Go(func() {
+			m := c.reply()
+			if m["type"] != "reconnect" {
+				t.Errorf("first message %v, want reconnect", m)
+				return
+			}
+			in := m["in_ms"].(float64)
+			mu.Lock()
+			turns[in] = true
+			mu.Unlock()
+			c.text(locationMsg(7, 12.97, 77.59)) // the old socket still works
+			if r := c.reply(); r["type"] != "ack" {
+				t.Errorf("answer %v before the turn, want an ack", r)
+			}
+			if code := c.closed(); code != ws.StatusGoingAway {
+				t.Errorf("close code %d, want 1001", code)
+			}
+			if at := time.Since(started); at < time.Duration(in)*time.Millisecond+overlap {
+				t.Errorf("closed after %s, before its turn (%v ms) and the overlap", at, in)
+			}
+			c.frame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusGoingAway, "")))
+		})
+	}
+	wg.Wait()
+	if err := <-done; err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	for i := 1; i <= apps; i++ {
+		if !turns[float64(i*1000/perSecond)] {
+			t.Fatalf("nobody's turn is at %d ms: %v", i*1000/perSecond, turns)
+		}
+	}
+	if len(e.sink.locs) != apps {
+		t.Fatalf("%d of %d positions sent during the shutdown were stored", len(e.sink.locs), apps)
+	}
+}
+
+// Little time left: the wave gets faster, but nobody is cut off without a word.
+func TestTheTurnsFitIntoTheShutdownTime(t *testing.T) {
+	for _, c := range []struct {
+		left               time.Duration
+		sockets, perSecond int
+		want               time.Duration
+	}{
+		{30 * time.Second, 20_000, 1000, time.Millisecond}, // 20 s for everybody
+		{ShutdownReserve + 5*time.Second, 20_000, 1000, 250 * time.Microsecond},
+		{ShutdownReserve - time.Second, 20_000, 1000, 0},
+		{30 * time.Second, 5, 1000, time.Millisecond}, // few apps: over at once
+		{30 * time.Second, 0, 1000, 0},
+		{30 * time.Second, 20_000, 0, 0},
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), c.left)
+		got := turnGap(ctx, c.sockets, c.perSecond)
+		cancel()
+		if got > c.want || got < c.want-c.want/100 {
+			t.Errorf("%d sockets, %s left: %s between two turns, want %s", c.sockets, c.left, got, c.want)
+		}
+	}
+}
+
 func TestShutdownCutsOffSocketsThatNeverAnswer(t *testing.T) {
 	e := setup(t, func(o *Options) { o.CloseGrace = time.Minute })
 	c := e.dial(t, "driver-token")

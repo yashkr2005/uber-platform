@@ -20,7 +20,9 @@
 //   - the socket closes when the access token expires (4001): the app
 //     reconnects with a fresh token, so a revoked user stays out;
 //   - one socket per user: a newer one replaces the older (4002), and the
-//     Registry records which pod holds it (Redis key ws:conn:{user id}).
+//     Registry records which pod holds it (Redis key ws:conn:{user id});
+//   - when the pod stops, the apps move to other pods one after the other
+//     (see Shutdown), each opening its new socket before the old one ends.
 package socket
 
 import (
@@ -54,6 +56,10 @@ const (
 	maxLingerBytes  = 64 << 10
 
 	notStoredLogEvery = 20 * time.Second // at most one location_not_stored line per pod
+
+	// ShutdownReserve of the shutdown time is not used for moving apps to other
+	// pods: the last ones need it for MoveOverlap and their close handshake.
+	ShutdownReserve = 8 * time.Second
 
 	// CodeTokenExpired closes a socket whose access token ran out.
 	CodeTokenExpired ws.StatusCode = 4001
@@ -113,6 +119,14 @@ type Options struct {
 	CloseGrace   time.Duration // 2 s for the app to answer our close frame
 	RateBurst    int           // 5 frames at once ...
 	RatePerSec   float64       // ... then 1 per second
+
+	// ReconnectsPerSec is how many apps a stopping pod sends to the other
+	// pods per second (0: all at once, without a warning).
+	ReconnectsPerSec int
+	// MoveOverlap (5 s) is how long an app's old socket stays after its turn,
+	// so that the new one is open first: on a weak mobile network, or while
+	// thousands connect, opening one can take seconds.
+	MoveOverlap time.Duration
 }
 
 // Hub accepts sockets and keeps track of them.
@@ -142,6 +156,7 @@ func NewHub(o Options) *Hub {
 	def(&o.PongWait, 45*time.Second)
 	def(&o.WriteTimeout, 10*time.Second)
 	def(&o.CloseGrace, 2*time.Second)
+	def(&o.MoveOverlap, 5*time.Second)
 	if o.RateBurst <= 0 {
 		o.RateBurst = 5
 	}
@@ -272,9 +287,21 @@ func (h *Hub) remove(c *conn) {
 	h.active.Add(-1)
 }
 
-// Shutdown refuses new sockets, sends every open one a close frame (1001
-// going away: the app reconnects, to another pod), and waits for them to
-// end. Sockets still open when ctx ends are cut off.
+// Shutdown refuses new sockets, moves the open ones to other pods and waits
+// for them to end. Sockets still open when ctx ends are cut off.
+//
+// Closing all of them at once would make 20,000 apps reconnect in the same
+// second: a token check and a Redis write each, on pods that are busy with
+// their own. So the apps go one after the other, ReconnectsPerSec of them per
+// second. Each gets its turn right away:
+//
+//	{"type":"reconnect","in_ms":7300}
+//
+// "In 7.3 s open a new socket; use this one until then." Nothing is missed:
+// the old socket keeps working (positions, offers, the car on the rider's
+// map) until the new one has taken its place in the Registry. An app that
+// does not know the message gets 1001 (going away) MoveOverlap after its turn
+// and reconnects then, spread out just the same.
 func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closing = true
@@ -285,9 +312,10 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Unlock()
 	defer h.cancel()
 
-	h.log.Info("ws_shutdown_started", "open_sockets", len(open))
-	for _, c := range open {
-		c.close(ws.StatusGoingAway, "server restarting; reconnect")
+	gap := turnGap(ctx, len(open), h.opt.ReconnectsPerSec)
+	h.log.Info("ws_shutdown_started", "open_sockets", len(open), "move_ms", (gap * time.Duration(len(open))).Milliseconds())
+	for i, c := range open { // in the map's order, which is random
+		c.moveIn(gap * time.Duration(i+1))
 	}
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -307,6 +335,20 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	}
 	h.log.Info("ws_shutdown_complete")
 	return nil
+}
+
+// turnGap is the time between two apps' turns. It is shorter than asked for
+// when that many sockets would not be gone before ctx ends: better a faster
+// wave than sockets that are cut off without a word.
+func turnGap(ctx context.Context, sockets, perSecond int) time.Duration {
+	if perSecond <= 0 || sockets == 0 {
+		return 0
+	}
+	gap := time.Second / time.Duration(perSecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		gap = min(gap, max(0, time.Until(deadline)-ShutdownReserve)/time.Duration(sockets))
+	}
+	return gap
 }
 
 func bearer(header string) (string, bool) {

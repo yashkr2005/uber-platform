@@ -17,6 +17,7 @@ import (
 //	app → gateway   {"type":"location","seq":7,"lat":12.9716,"lng":77.5946,"heading":90,"speed_mps":8.3,"accuracy_m":5}
 //	gateway → app   {"type":"ack","seq":7}
 //	gateway → app   {"type":"error","seq":7,"code":"INVALID_LOCATION","message":"lat must be between -90 and 90"}
+//	gateway → app   {"type":"reconnect","in_ms":7300}   this pod stops: see Hub.Shutdown
 type inbound struct {
 	Type      string   `json:"type"`
 	Seq       uint64   `json:"seq"`
@@ -38,6 +39,11 @@ func ack(seq uint64) []byte { return encode(reply{Type: "ack", Seq: seq}) }
 
 func errorReply(seq uint64, code, message string) []byte {
 	return encode(reply{Type: "error", Seq: seq, Code: code, Message: message})
+}
+
+// reconnectMessage names a duration, not a time of day: phone clocks are often wrong.
+func reconnectMessage(wait time.Duration) []byte {
+	return fmt.Appendf(nil, `{"type":"reconnect","in_ms":%d}`, wait.Milliseconds())
 }
 
 func encode(r reply) []byte {

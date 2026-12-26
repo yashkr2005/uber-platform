@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
 )
 
 // Config holds every setting. Fields are added on the day that uses them.
@@ -51,6 +52,10 @@ type Config struct {
 	// handshake gets 503 and Envoy's next attempt picks another pod. Size it
 	// from the measured memory per socket (see the README).
 	MaxConnections int
+	// ReconnectsPerSec: how many apps per second a stopping pod sends to the
+	// other pods, which must take them on top of their own work. A full pod
+	// has to be empty within ShutdownTimeout.
+	ReconnectsPerSec int
 
 	// RedisAddr is the Redis holding the socket registry (host:port).
 	RedisAddr string
@@ -77,23 +82,28 @@ type Config struct {
 func Load(getenv func(string) string) (Config, error) {
 	r := reader{getenv: getenv}
 	cfg := Config{
-		ServiceName:     r.str("SERVICE_NAME", "location-gateway"),
-		PodName:         r.str("POD_NAME", hostname()),
-		WSPort:          r.port("WS_PORT", 8090),
-		AdminPort:       r.port("ADMIN_PORT", 8091),
-		LogLevel:        r.level("LOG_LEVEL", slog.LevelInfo),
-		DrainDelay:      r.duration("DRAIN_DELAY", 5*time.Second, 0, time.Minute),
-		ShutdownTimeout: r.duration("SHUTDOWN_TIMEOUT", 30*time.Second, time.Second, 10*time.Minute),
-		JWKSURL:         r.url("JWKS_URL", "http://core-platform:8080/.well-known/jwks.json"),
-		JWTIssuer:       r.str("JWT_ISSUER", "uber-platform"),
-		JWTAudience:     r.str("JWT_AUDIENCE", "uber-apps"),
-		MaxConnections:  r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
-		RedisAddr:       r.hostPort("REDIS_ADDR", "redis:6379"),
-		KafkaBrokers:    r.hostPorts("KAFKA_BROKERS", "kafka:29092"),
-		GRPCPort:        r.port("GRPC_PORT", 9090),
-		GRPCToken:       r.secret("GATEWAY_GRPC_TOKEN"),
-		AdvertiseAddr:   r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
-		RegistryTTL:     r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
+		ServiceName:      r.str("SERVICE_NAME", "location-gateway"),
+		PodName:          r.str("POD_NAME", hostname()),
+		WSPort:           r.port("WS_PORT", 8090),
+		AdminPort:        r.port("ADMIN_PORT", 8091),
+		LogLevel:         r.level("LOG_LEVEL", slog.LevelInfo),
+		DrainDelay:       r.duration("DRAIN_DELAY", 5*time.Second, 0, time.Minute),
+		ShutdownTimeout:  r.duration("SHUTDOWN_TIMEOUT", 30*time.Second, time.Second, 10*time.Minute),
+		JWKSURL:          r.url("JWKS_URL", "http://core-platform:8080/.well-known/jwks.json"),
+		JWTIssuer:        r.str("JWT_ISSUER", "uber-platform"),
+		JWTAudience:      r.str("JWT_AUDIENCE", "uber-apps"),
+		MaxConnections:   r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
+		ReconnectsPerSec: r.number("WS_RECONNECTS_PER_SECOND", 1000, 1, 100_000),
+		RedisAddr:        r.hostPort("REDIS_ADDR", "redis:6379"),
+		KafkaBrokers:     r.hostPorts("KAFKA_BROKERS", "kafka:29092"),
+		GRPCPort:         r.port("GRPC_PORT", 9090),
+		GRPCToken:        r.secret("GATEWAY_GRPC_TOKEN"),
+		AdvertiseAddr:    r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
+		RegistryTTL:      r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
+	}
+	if full := time.Duration(cfg.MaxConnections) * time.Second / time.Duration(cfg.ReconnectsPerSec); full+socket.ShutdownReserve > cfg.ShutdownTimeout {
+		r.fail("SHUTDOWN_TIMEOUT (%s) is too short: %d sockets at WS_RECONNECTS_PER_SECOND=%d need %s and %s for the last ones",
+			cfg.ShutdownTimeout, cfg.MaxConnections, cfg.ReconnectsPerSec, full.Round(time.Second), socket.ShutdownReserve)
 	}
 	ports := map[int]string{}
 	for _, p := range []struct {

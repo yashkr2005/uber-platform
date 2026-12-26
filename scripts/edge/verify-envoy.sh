@@ -63,15 +63,17 @@ docker run -d --name "$RUN_ID-ratelimit" --network "$RUN_ID" --network-alias rat
   -e REDIS_SOCKET_TYPE=tcp -e REDIS_URL=redis:6379 -e RUNTIME_ROOT=/data -e RUNTIME_SUBDIRECTORY=ratelimit \
   -e RUNTIME_WATCH_ROOT=false -e RUNTIME_IGNOREDOTFILES=true -e USE_STATSD=false -e LOG_FORMAT=json \
   -v "$RATELIMIT_DIR:/data/ratelimit:ro" "$RATELIMIT_IMAGE" >/dev/null
-# Three core-platform pods. Stub a also answers as location-gateway; stub b's
-# /api/flaky is broken (outlier detection); stub c can be told to refuse
-# connections (retries), so it is also reachable as stub-c.
+# Three pods, each of them core-platform (:8080) and location-gateway (:8090).
+# Stub b's /api/flaky is broken (outlier detection). The checker tells single
+# pods to refuse connections or to leave, by their own names stub-a, b and c.
 docker run -d --name "$RUN_ID-stub-a" --network "$RUN_ID" \
-  --network-alias core-platform --network-alias location-gateway \
+  --network-alias core-platform --network-alias location-gateway --network-alias stub-a \
   -e STUB_INSTANCE=a -e STUB_JWKS=/keys/jwks.json "${GO[@]}" go run ./stub >/dev/null
-docker run -d --name "$RUN_ID-stub-b" --network "$RUN_ID" --network-alias core-platform \
+docker run -d --name "$RUN_ID-stub-b" --network "$RUN_ID" \
+  --network-alias core-platform --network-alias location-gateway --network-alias stub-b \
   -e STUB_INSTANCE=b -e STUB_FLAKY=true -e STUB_JWKS=/keys/jwks.json "${GO[@]}" go run ./stub >/dev/null
-docker run -d --name "$RUN_ID-stub-c" --network "$RUN_ID" --network-alias core-platform --network-alias stub-c \
+docker run -d --name "$RUN_ID-stub-c" --network "$RUN_ID" \
+  --network-alias core-platform --network-alias location-gateway --network-alias stub-c \
   -e STUB_INSTANCE=c -e STUB_JWKS=/keys/jwks.json "${GO[@]}" go run ./stub >/dev/null
 
 # Envoy starts only once every stub listens: connection errors before that

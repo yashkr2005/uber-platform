@@ -105,6 +105,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		Registry:       sockets,
 		Metrics:        stats,
 		MaxConnections: cfg.MaxConnections,
+
+		ReconnectsPerSec: cfg.ReconnectsPerSec,
 	})
 	go tracker.Run(background)
 	stats.Gauge("gateway_ws_connections", "WebSockets open or being opened on this pod.",
@@ -126,7 +128,7 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		Routes:     func(mux *http.ServeMux) { mux.Handle("/ws/connect", hub) },
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer
 		Metrics:    stats.Handler(),
-		OnShutdown: hub.Shutdown, // close every socket with 1001 "going away"
+		OnShutdown: hub.Shutdown, // move every app to another pod
 		GRPC: rpc.New(rpc.Options{Token: cfg.GRPCToken, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker,
 			Count: stats.GRPCCall}),
 	})

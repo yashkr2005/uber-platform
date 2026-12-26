@@ -8,8 +8,10 @@
 //	               checks access tokens with, like core-platform's)
 //
 // Any request with ?ms=N waits N milliseconds before answering. On :9999,
-// GET /refuse closes :8080, so from then on connections to it are refused
-// (a crashed pod that is still in DNS), and GET /accept opens it again.
+// GET /refuse?port=8080 closes that port, so from then on connections to it are
+// refused (a pod that is gone but still in DNS), and GET /accept?port=8080 opens
+// it again. After GET /leave the stub answers WebSocket handshakes with 503,
+// like a gateway pod that is stopping or full, until GET /stay.
 package main
 
 import (
@@ -24,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,6 +38,7 @@ func main() {
 	flaky := os.Getenv("STUB_FLAKY") == "true"
 	jwksFile := os.Getenv("STUB_JWKS")
 
+	var leaving atomic.Bool
 	servers := map[string]*http.Server{}
 	for _, port := range []string{"8080", "8090"} {
 		mux := http.NewServeMux()
@@ -49,7 +53,13 @@ func main() {
 			w.Header().Set("Content-Type", "application/json")
 			http.ServeFile(w, r, jwksFile)
 		})
-		mux.HandleFunc("/ws/", websocketEcho)
+		mux.HandleFunc("/ws/", func(w http.ResponseWriter, r *http.Request) {
+			if leaving.Load() {
+				http.Error(w, `{"code":"SHUTTING_DOWN"}`, http.StatusServiceUnavailable)
+				return
+			}
+			websocketEcho(w, r)
+		})
 		mux.HandleFunc("/", echo)
 
 		servers[port] = listen(port, stamp(instance, port, delay(mux)))
@@ -57,19 +67,23 @@ func main() {
 
 	control := http.NewServeMux()
 	var mu sync.Mutex
-	control.HandleFunc("/refuse", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		_ = servers["8080"].Close() // closes the listener and every open connection
-		fmt.Fprintf(w, "stub %s now refuses connections on :8080\n", instance)
-	})
-	control.HandleFunc("/accept", func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		handler := servers["8080"].Handler
-		servers["8080"] = listen("8080", handler)
-		fmt.Fprintf(w, "stub %s accepts connections on :8080 again\n", instance)
-	})
+	onPort := func(do func(port string)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			port := r.URL.Query().Get("port")
+			if servers[port] == nil {
+				http.Error(w, "port must be 8080 or 8090", http.StatusBadRequest)
+				return
+			}
+			do(port)
+		}
+	}
+	// Close ends the listener and every open connection.
+	control.HandleFunc("/refuse", onPort(func(port string) { _ = servers[port].Close() }))
+	control.HandleFunc("/accept", onPort(func(port string) { servers[port] = listen(port, servers[port].Handler) }))
+	control.HandleFunc("/leave", func(http.ResponseWriter, *http.Request) { leaving.Store(true) })
+	control.HandleFunc("/stay", func(http.ResponseWriter, *http.Request) { leaving.Store(false) })
 	go func() { log.Fatal(http.ListenAndServe(":9999", control)) }()
 
 	log.Printf("stub %s listening on :8080 and :8090", instance)
@@ -124,7 +138,7 @@ func delay(next http.Handler) http.Handler {
 // receives. Envoy only relays bytes after the upgrade, so no WebSocket framing
 // is needed to prove the tunnel works.
 func websocketEcho(w http.ResponseWriter, r *http.Request) {
-	port := w.Header().Get("X-Stub-Port") // set by stamp; a hijacked answer is written by hand
+	port, instance := w.Header().Get("X-Stub-Port"), w.Header().Get("X-Stub-Instance") // set by stamp; a hijacked answer is written by hand
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || key == "" {
 		echo(w, r)
@@ -137,7 +151,7 @@ func websocketEcho(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	sum := sha1.Sum([]byte(key + websocketGUID))
 	fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Accept: %s\r\nX-Stub-Port: %s\r\n\r\n", base64.StdEncoding.EncodeToString(sum[:]), port)
+		"Sec-WebSocket-Accept: %s\r\nX-Stub-Port: %s\r\nX-Stub-Instance: %s\r\n\r\n", base64.StdEncoding.EncodeToString(sum[:]), port, instance)
 	if rw.Flush() != nil {
 		return
 	}

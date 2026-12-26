@@ -251,6 +251,22 @@ static_resources:
                             # phone or network is gone.
                             timeout: 5s
                             idle_timeout: 65s
+                            # A handshake that meets a gateway pod which is
+                            # stopping (connection refused, or 503 SHUTTING_DOWN)
+                            # or full (503 GATEWAY_FULL) goes to another pod; the
+                            # app notices nothing. In a deploy every app opens a new
+                            # socket within seconds, some of them before Envoy knows
+                            # which pods are leaving. Repeating a handshake is safe:
+                            # no socket exists before the 101.
+                            retry_policy:
+                              retry_on: connect-failure,refused-stream,retriable-status-codes
+                              retriable_status_codes: [503]
+                              num_retries: 2
+                              retry_host_predicate: &another_pod
+                                - name: envoy.retry_host_predicates.previous_hosts
+                                  typed_config:
+                                    "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
+                              host_selection_retry_max_attempts: 10   # see safe_retries below
 
                         # IDs in /api/v1/trips/{id}/..., /api/v1/drivers/{id}/... and
                         # /api/v1/users/{id}/... must be UUIDs. A valid one goes on like any /api/ call;
@@ -291,10 +307,7 @@ static_resources:
                               # in memory): with only 2 pods left, the retry still
                               # lands on the failed one just (1/2)^11 = 0.05% of
                               # the time; with 3 re-picks it was 6%.
-                              retry_host_predicate:
-                                - name: envoy.retry_host_predicates.previous_hosts
-                                  typed_config:
-                                    "@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate
+                              retry_host_predicate: *another_pod
                               host_selection_retry_max_attempts: 10
                             # Global limit: 60 requests a minute per user. The user is
                             # the "sub" of the token jwt_authn has just verified, read
@@ -590,6 +603,11 @@ static_resources:
             max_connections: 50000      # one connection per WebSocket
             max_requests: 50000
             max_pending_requests: 4096  # sockets waiting to connect (e.g. after a pod restart)
+            # At most this many handshakes are being retried at once (Envoy's
+            # default is 3, too few when a pod with thousands of sockets leaves).
+            retry_budget:
+              budget_percent: { value: 20.0 }   # of the open sockets
+              min_retry_concurrency: 200
       # Same rule as core-platform: a gateway pod that refuses or drops
       # connections is ejected; one that answers is not.
       outlier_detection: *pod_outliers

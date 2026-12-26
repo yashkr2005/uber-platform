@@ -78,7 +78,7 @@ func main() {
 
 func checkTraffic() {
 	fmt.Println("Startup")
-	expect(waitForBackends(30*time.Second), "Envoy is LIVE and sees 3 core-platform pods and 1 gateway pod",
+	expect(waitForBackends(30*time.Second), "Envoy is LIVE and sees 3 core-platform pods and 3 gateway pods",
 		"admin /clusters never showed them: %.300s", get(admin+"/clusters", nil).body)
 
 	fmt.Println("Routing and load balancing")
@@ -239,6 +239,9 @@ func checkTraffic() {
 
 	fmt.Println("Retries")
 	checkRetries()
+
+	fmt.Println("A gateway deploy")
+	checkGatewayDeploy()
 }
 
 // checkRateLimit drains client A's bucket (200 tokens, refilled with 100 every
@@ -466,7 +469,7 @@ func checkRetries() {
 		stat("cluster.core_platform.outlier_detection.ejections_active") != 0; {
 		time.Sleep(500 * time.Millisecond)
 	}
-	if r := get("http://stub-c:9999/refuse", nil); r.status != 200 {
+	if r := get("http://stub-c:9999/refuse?port=8080", nil); r.status != 200 {
 		expect(false, "pod c can be made to refuse connections", "status %d", r.status)
 		return
 	}
@@ -475,7 +478,9 @@ func checkRetries() {
 	// not retried (it may have reached the app); that is a different case.
 	time.Sleep(500 * time.Millisecond)
 	before := stat("cluster.core_platform.upstream_rq_retry")
-	ejected := func() int { return stat("cluster.core_platform.outlier_detection.ejections_enforced_consecutive_local_origin_failure") }
+	ejected := func() int {
+		return stat("cluster.core_platform.outlier_detection.ejections_enforced_consecutive_local_origin_failure")
+	}
 	codes, why, sent := map[int]int{}, map[string]int{}, 0
 	// At least 30 requests, and on until c has been tried (and refused) 5 times
 	// in a row and ejected: which pod Envoy tries first is random.
@@ -494,7 +499,7 @@ func checkRetries() {
 		ejected(), sent)
 
 	// Bring pod c back, so later tests (phase 2) start with three healthy pods.
-	if r := get("http://stub-c:9999/accept", nil); r.status != 200 {
+	if r := get("http://stub-c:9999/accept?port=8080", nil); r.status != 200 {
 		expect(false, "pod c accepts connections again", "status %d", r.status)
 	}
 }
@@ -604,6 +609,43 @@ func checkWebSocket() {
 	expect(roundTrip("ping-2"), "the socket is still open after 20 s of silence", "connection was closed")
 }
 
+// checkGatewayDeploy: two of the three gateway pods are going away while apps
+// reconnect. b still accepts connections but answers 503 (stopping, or full); c
+// is gone but still in DNS. Every handshake must end up on a.
+func checkGatewayDeploy() {
+	control := func(calls ...string) {
+		for _, c := range calls {
+			if r := get("http://"+c, nil); r.status != 200 {
+				expect(false, c, "status %d", r.status)
+			}
+		}
+	}
+	handshake := func() response {
+		return get(edge+"/ws/driver", http.Header{"Authorization": {"Bearer " + tokenFor(newUser())}, "Connection": {"Upgrade"},
+			"Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}})
+	}
+	control("stub-b:9999/leave", "stub-c:9999/refuse?port=8090")
+	retries := stat("cluster.location_gateway.upstream_rq_retry")
+	refused := stat("cluster.location_gateway.upstream_cx_connect_fail")
+	codes, by := map[int]int{}, map[string]int{}
+	for range 60 {
+		r := handshake()
+		codes[r.status]++
+		by[r.header.Get("X-Stub-Instance")]++
+	}
+	expect(codes[101] == 60 && by["a"] == 60, "with one gateway pod stopping and one gone, all 60 handshakes reach the third",
+		"status codes %v, answered by %v", codes, by)
+	retries = stat("cluster.location_gateway.upstream_rq_retry") - retries
+	refused = stat("cluster.location_gateway.upstream_cx_connect_fail") - refused
+	expect(refused > 0 && retries > refused, "Envoy tried both leaving pods first: some handshakes were refused, some got 503",
+		"%d retries, %d refused connections", retries, refused)
+
+	control("stub-a:9999/leave")
+	r := handshake()
+	expect(r.status == 503, "with no pod left the app gets the 503", "status %d", r.status)
+	control("stub-a:9999/stay", "stub-b:9999/stay", "stub-c:9999/accept?port=8090")
+}
+
 // --- helpers -----------------------------------------------------------------
 
 type response struct {
@@ -653,6 +695,9 @@ func send(method, url string, h http.Header) response {
 		return response{elapsed: time.Since(start)}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusSwitchingProtocols { // the body would be the open socket
+		return response{status: resp.StatusCode, header: resp.Header, elapsed: time.Since(start)}
+	}
 	body, _ := io.ReadAll(resp.Body)
 	return response{resp.StatusCode, resp.Header, body, time.Since(start)}
 }
@@ -695,7 +740,7 @@ func waitForBackends(limit time.Duration) bool {
 		clusters := string(get(admin+"/clusters", nil).body)
 		if strings.TrimSpace(string(get(admin+"/ready", nil).body)) == "LIVE" &&
 			strings.Count(clusters, "core_platform::") > 0 &&
-			countHosts(clusters, "core_platform", ":8080") == 3 && countHosts(clusters, "location_gateway", ":8090") == 1 {
+			countHosts(clusters, "core_platform", ":8080") == 3 && countHosts(clusters, "location_gateway", ":8090") == 3 {
 			return true
 		}
 	}

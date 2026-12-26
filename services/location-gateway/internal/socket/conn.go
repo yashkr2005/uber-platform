@@ -94,6 +94,18 @@ func (c *conn) close(code ws.StatusCode, reason string) {
 	})
 }
 
+// moveIn tells the app to open a new socket after the given time, and ends
+// this one MoveOverlap later. Without a wait it ends at once.
+func (c *conn) moveIn(wait time.Duration) {
+	const reason = "server restarting; reconnect"
+	if wait <= 0 {
+		c.close(ws.StatusGoingAway, reason)
+		return
+	}
+	c.send(reconnectMessage(wait))
+	time.AfterFunc(wait+c.hub.opt.MoveOverlap, func() { c.close(ws.StatusGoingAway, reason) })
+}
+
 // message is one text frame waiting for the writer.
 type message struct {
 	text  []byte

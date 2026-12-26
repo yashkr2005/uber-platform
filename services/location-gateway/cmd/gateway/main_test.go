@@ -282,7 +282,11 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	if f, err := ws.ReadFrame(r); err != nil || !strings.Contains(string(f.Payload), `"ack"`) {
 		t.Fatalf("ack: %q %v", f.Payload, err)
 	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second)) // the overlap is 5 s
 	sigterm()
+	if f, err := ws.ReadFrame(r); err != nil || string(f.Payload) != `{"type":"reconnect","in_ms":1}` {
+		t.Fatalf("on SIGTERM: %q %v, want the turn to reconnect", f.Payload, err)
+	}
 	f, err := ws.ReadFrame(r)
 	if code, _ := ws.ParseCloseFrameData(f.Payload); err != nil || f.Header.OpCode != ws.OpClose || code != ws.StatusGoingAway {
 		t.Fatalf("expected close 1001 on SIGTERM, got %v %d %v", f.Header.OpCode, code, err)
@@ -342,7 +346,7 @@ func startGateway(t *testing.T, name, jwksURL, redisAddr string) *gateway {
 	go func() {
 		exit <- run(ctx, func(k string) string {
 			return map[string]string{"POD_NAME": name, "WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0", "DRAIN_DELAY": "0s",
-				"SHUTDOWN_TIMEOUT": "5s", "JWKS_URL": jwksURL, "REDIS_ADDR": redisAddr, "KAFKA_BROKERS": "127.0.0.1:1",
+				"SHUTDOWN_TIMEOUT": "10s", "WS_MAX_CONNECTIONS": "1000", "JWKS_URL": jwksURL, "REDIS_ADDR": redisAddr, "KAFKA_BROKERS": "127.0.0.1:1",
 				"GRPC_ADVERTISE_ADDR": name + ":9090", "GATEWAY_GRPC_TOKEN": serviceToken}[k]
 		}, g.out)
 	}()

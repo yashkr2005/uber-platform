@@ -14,7 +14,8 @@
 //  2. Wait DRAIN_DELAY (5 s) while still serving, until they have noticed.
 //  3. Stop accepting, let in-flight requests finish within SHUTDOWN_TIMEOUT.
 //     At the same time OnShutdown runs: WebSockets are not requests (they
-//     were taken over from net/http), so the socket hub closes them itself.
+//     were taken over from net/http), so the socket hub moves the apps to
+//     other pods itself, one after the other.
 //     The gRPC port stays open meanwhile: core-platform hears that a user is
 //     gone instead of getting no answer.
 //  4. Exit. Anything still running after the timeout is cut off.
