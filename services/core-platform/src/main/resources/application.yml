@@ -223,6 +223,27 @@ uber:
       max-neighbour-gap: 30
       min-drivers-seen-percent: 70
 
+  # --- Calls to location-gateway, which holds the phones' sockets (com.uber.gateway) ---
+  gateway:
+    address: ${GATEWAY_GRPC_ADDR:localhost:9090}   # any pod; the one with a certain phone is in Redis
+    grpc-token: ${GATEWAY_GRPC_TOKEN}
+    timeout: 300ms
+    connect-timeout: 1s     # for the first call to a pod
+
+  # --- Trips (com.uber.trip, Days 19-20) -------------------------------------------
+  trips:
+    pin-key: ${RIDE_PIN_KEY}    # no default: whoever knows it can calculate every ride PIN
+    search-time: 3m             # nobody found: the trip ends with NO_DRIVER_FOUND
+
+  # --- Looking for a driver (com.uber.dispatch, Days 19-20) -------------------------
+  dispatch:
+    offer-time: 15s             # a driver sees an offer this long ...
+    offer-grace: 2s             # ... and an answer may take this long to get here
+    rings: [1, 2, 4]            # hexagons around the pickup: about 1.5, 2.5 and 4 km
+    candidates: 10              # compared by driving time
+    retry: 3s                   # nobody near: look again
+    parallel: 50
+
 server:
   port: 8080
   shutdown: graceful

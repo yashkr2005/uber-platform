@@ -114,6 +114,7 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e REDIS_HOST=redis \
 	  -e OSRM_BASE_URL=http://osrm:5000 \
 	  -e KAFKA_BROKERS=kafka:29092 \
+	  -e GATEWAY_GRPC_ADDR=location-gateway:9090 \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run

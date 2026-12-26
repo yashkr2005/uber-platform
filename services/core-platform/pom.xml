@@ -85,8 +85,7 @@
         <!-- gRPC contract with location-gateway: the Java classes generated from
              api/proto use the protobuf runtime and the gRPC stub API directly, so
              both are declared here. Versions come from Spring Boot (gRPC 1.84.1,
-             protobuf 4.36.2), tested together. The network transport is added when
-             the first client is written. -->
+             protobuf 4.36.2), tested together. -->
         <dependency>
             <groupId>com.google.protobuf</groupId>
             <artifactId>protobuf-java</artifactId>
@@ -98,6 +97,13 @@
         <dependency>
             <groupId>io.grpc</groupId>
             <artifactId>grpc-stub</artifactId>
+        </dependency>
+        <!-- The network under GatewayClient (HTTP/2), with its own copy of Netty that
+             cannot clash with the one Redis uses -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty-shaded</artifactId>
+            <scope>runtime</scope>
         </dependency>
 
         <!-- Accounts and tokens (Day 8). The resource-server starter brings Spring
