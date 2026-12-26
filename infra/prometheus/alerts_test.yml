@@ -809,3 +809,38 @@ tests:
             exp_annotations:
               summary: 'The on-duty keys were last renewed 4m 0s ago; after 5m all drivers are off the map'
               action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
+
+  # Two cities, two pods: one city works, in the other one pod has old data.
+  - name: SurgeOff
+    interval: 1m
+    input_series:
+      - series: 'surge_active{instance="c:1",city="BLR"}'
+        values: '1x20'
+      - series: 'surge_active{instance="c:2",city="BLR"}'
+        values: '1 1 0x18'
+      - series: 'surge_active{instance="c:1",city="DEL"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SurgeOff
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: SurgeOff
+        exp_alerts:
+          - exp_labels: { severity: "warning", city: "BLR" }
+            exp_annotations:
+              summary: 'No surge in BLR: every price is the normal one, whatever the demand'
+              action: "surge_supply_unknown in core-platform's log: positions do not arrive (Kafka, gateway). surge_round_failed: Postgres or Redis"
+
+  # A new pod has no data for its first seconds.
+  - name: SurgeOff stays quiet during a deploy
+    interval: 1m
+    input_series:
+      - series: 'surge_active{instance="c:1",city="BLR"}'
+        values: '1 1 1 _x10'
+      - series: 'surge_active{instance="c:2",city="BLR"}'
+        values: '_ _ 0 1x15'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SurgeOff
+        exp_alerts: []

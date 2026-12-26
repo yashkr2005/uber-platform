@@ -57,14 +57,18 @@ def graph(title, why, *queries, unit="short", width=12, limit=None):
     return p
 
 
-def stat(title, why, query, unit="short", width=4, warn=None, bad=None):
-    """One number, colored by state when limits are given."""
+def stat(title, why, query, unit="short", width=4, warn=None, bad=None, words=None):
+    """One number, colored by state when limits are given; or a word for each value."""
     p = _panel("stat", title, why, [("", query)], unit, width, 4)
     d = p["fieldConfig"]["defaults"]
     d["noValue"] = "no data"
-    steps = [{"color": GOOD if warn is not None or bad is not None else "text", "value": None}]
+    steps = [{"color": "text", "value": None}]   # also the color of "no data", which is not good news
+    if warn is not None or bad is not None:
+        steps.append({"color": GOOD, "value": 0})
     steps += [{"color": c, "value": v} for c, v in ((WARN, warn), (BAD, bad)) if v is not None]
     d["thresholds"] = {"mode": "absolute", "steps": steps}
+    if words:
+        d["mappings"] = [{"type": "value", "options": {v: {"text": text, "color": color} for v, (text, color) in words.items()}}]
     p["options"] = {"colorMode": "value", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}, "textMode": "auto"}
     return p
 
@@ -231,6 +235,21 @@ DASHBOARDS = {
               ("{{topic}}", f'sum by (topic) (rate(kafka_topic_partition_current_offset{{topic!~"__.*"}}{RATE}))'), unit="ops"),
         graph("Consumer lag", "Messages written but not yet processed; growing means the consumer is too slow or stopped",
               ("{{consumergroup}} {{topic}}", "sum by (consumergroup, topic) (kafka_consumergroup_lag)"), limit=10000)),
+
+    "prices": dashboard("prices", "7. Prices and surge",
+        stat("Surge is calculated", "No: positions are missing or the last round is over 2 minutes old, and every price is normal",
+             "min(surge_active)", width=6, words={"0": ("no", WARN), "1": ("yes", GOOD)}),
+        stat("Highest surge now", "1 = the normal price; the law allows at most 2", "max(surge_max)", width=6, warn=1.5, bad=2),
+        stat("Hexagons above the normal price", "Of about 0.74 km² each", "max(surge_hexagons)", width=6),
+        stat("Prices per second", "Asked by riders", f"sum(rate(pricing_quotes_total{RATE}))", "reqps", width=6),
+        graph("Highest surge by city", "Moves by at most 0.2 every 30 s; dashed: the legal limit",
+              ("{{city}}", "max by (city) (surge_max)"), limit=2),
+        graph("Prices", "How many riders saw a raised price",
+              ("normal", f'sum(rate(pricing_quotes_total{{surge="no"}}{RATE}))'), ("with surge", f'sum(rate(pricing_quotes_total{{surge="yes"}}{RATE}))'), unit="reqps"),
+        graph("Driver positions read for surge", "old: more than 2 minutes, not used; unreadable: another format than expected; not stored: Redis did not answer",
+              *[(r.replace("_", " "), f'sum(rate(surge_positions_total{{result="{r}"}}{RATE}))') for r in ("stored", "old", "unreadable", "not_stored")], unit="ops"),
+        graph("Where routes come from", "waited: another request was already asking for the same trip. Only a miss asks the map service",
+              *[(r, f'sum(rate(route_cache_total{{result="{r}"}}{RATE}))') for r in ("memory", "waited", "redis", "miss")], unit="reqps")),
 }
 
 

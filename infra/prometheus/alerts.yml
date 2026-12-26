@@ -178,6 +178,17 @@ groups:
           summary: "The on-duty keys were last renewed {{ $value | humanizeDuration }} ago; after 5m all drivers are off the map"
           action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
 
+      # The safe side (nobody pays too much), but drivers get no signal where
+      # they are needed. min: one pod without surge would quote other prices
+      # than the rest.
+      - alert: SurgeOff
+        expr: min by (city) (surge_active) == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "No surge in {{ $labels.city }}: every price is the normal one, whatever the demand"
+          action: "surge_supply_unknown in core-platform's log: positions do not arrive (Kafka, gateway). surge_round_failed: Postgres or Redis"
+
   - name: location-gateway
     rules:
       - alert: GatewayNearlyFull
