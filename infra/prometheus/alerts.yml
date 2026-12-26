@@ -159,6 +159,25 @@ groups:
           summary: "core-platform has cut itself off from a failing Redis: nobody can log in"
           action: "Check uber-redis; the breaker closes by itself once Redis answers"
 
+      # Riders notice nothing but slightly wrong distances, so somebody else must.
+      - alert: RoutesEstimated
+        expr: |
+          sum(rate(route_lookups_seconds_count{result!~"road|no_route"}[5m])) / sum(rate(route_lookups_seconds_count[5m])) > 0.2
+          and sum(rate(route_lookups_seconds_count[5m])) > 0.1
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of routes are estimates from the straight line: OSRM does not answer"
+          action: "Check uber-osrm. result says why: timeout (too slow), error (not reachable), busy (too many at once)"
+
+      # 5 minutes after the last renewal the gateways refuse every position.
+      - alert: DriversAboutToDisappear
+        expr: time() - max(driver_presence_renewed_seconds) > 180
+        labels: { severity: critical }
+        annotations:
+          summary: "The on-duty keys were last renewed {{ $value | humanizeDuration }} ago; after 5m all drivers are off the map"
+          action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
+
   - name: location-gateway
     rules:
       - alert: GatewayNearlyFull

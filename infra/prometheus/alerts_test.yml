@@ -751,3 +751,61 @@ tests:
       - eval_time: 10m
         alertname: CoreLatencyHigh
         exp_alerts: []
+
+  - name: RoutesEstimated fires when the map service is slow
+    interval: 1m
+    input_series:
+      - series: 'route_lookups_seconds_count{instance="c:1",result="road"}'
+        values: '0+30x20'
+      - series: 'route_lookups_seconds_count{instance="c:1",result="no_route"}'
+        values: '0+10x20'
+      - series: 'route_lookups_seconds_count{instance="c:1",result="timeout"}'
+        values: '0+40x20'
+      - series: 'route_lookups_seconds_count{instance="c:2",result="circuit_open"}'
+        values: '0+20x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RoutesEstimated
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '60% of routes are estimates from the straight line: OSRM does not answer'
+              action: 'Check uber-osrm. result says why: timeout (too slow), error (not reachable), busy (too many at once)'
+
+  # Riders who tap on a lake (no_route) are no outage, nor is a single estimate at night.
+  - name: RoutesEstimated ignores real answers and a lone estimate
+    interval: 1m
+    input_series:
+      - series: 'route_lookups_seconds_count{instance="c:1",result="road"}'
+        values: '0+30x20 600x20'
+      - series: 'route_lookups_seconds_count{instance="c:1",result="no_route"}'
+        values: '0+60x20 1200x20'
+      - series: 'route_lookups_seconds_count{instance="c:1",result="timeout"}'
+        values: '0+1x20 20+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RoutesEstimated
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: RoutesEstimated
+        exp_alerts: []
+
+  # Two pods: only the one that holds the lock renews, so the newest time counts.
+  - name: DriversAboutToDisappear
+    interval: 1m
+    input_series:
+      - series: 'driver_presence_renewed_seconds{instance="c:1"}'
+        values: '0 60 120 180 240 300 300x10'
+      - series: 'driver_presence_renewed_seconds{instance="c:2"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DriversAboutToDisappear
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: DriversAboutToDisappear
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'The on-duty keys were last renewed 4m 0s ago; after 5m all drivers are off the map'
+              action: "Look for driver_presence_renewal_failed in core-platform's log; it needs Postgres and Redis"
