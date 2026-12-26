@@ -2,9 +2,9 @@
 //
 // One socket = two goroutines: a reader (frames from the app) and a writer,
 // the only code that ever writes to the connection (acks, pings, pongs,
-// close frames, and later ride offers). Everything that wants to send puts
-// the message on the socket's bounded queue, so writes never interleave and
-// a slow phone can never block the code that sends to it.
+// close frames, and what other services push: see push.go). Everything that
+// wants to send puts the message on the socket's bounded queue, so writes
+// never interleave and a slow phone can never block the code that sends to it.
 //
 // Rules on every socket:
 //   - the access token comes from the Authorization header only (a token
@@ -69,13 +69,15 @@ type Verifier interface {
 }
 
 // Registry records which pod holds each user's socket (registry.Registry
-// in production; nil records nothing).
+// in production; nil records nothing, and nothing can be pushed).
 type Registry interface {
 	// Claim makes connID the user's socket; replaced closes it when a
 	// newer socket of the same user takes over.
 	Claim(userID, connID string, replaced func())
 	// Release forgets connID, leaving a newer socket's entry alone.
 	Release(userID, connID string)
+	// Local returns the user's current socket if it is on this pod.
+	Local(userID string) (connID string, ok bool)
 }
 
 // Metrics counts what happens on the sockets (metrics.Metrics in
@@ -125,7 +127,7 @@ type Hub struct {
 	active atomic.Int64 // sockets open or being opened (the cap counts both)
 
 	mu      sync.Mutex
-	conns   map[*conn]struct{}
+	conns   map[string]*conn // by connection ID
 	closing bool
 }
 
@@ -150,7 +152,7 @@ func NewHub(o Options) *Hub {
 		o.Metrics = noMetrics{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[*conn]struct{}),
+	return &Hub{opt: o, log: o.Log, ctx: ctx, cancel: cancel, conns: make(map[string]*conn),
 		notStored: logging.NewThrottle(notStoredLogEvery)}
 }
 
@@ -233,7 +235,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		log.With("conn_id", id, "user_id", claims.UserID, "role", claims.Role))
 	c.id = id
 	h.mu.Lock()
-	h.conns[c] = struct{}{}
+	h.conns[id] = c
 	closing := h.closing
 	h.mu.Unlock()
 	// Before the loops start, so Release (when the socket ends) always comes
@@ -265,7 +267,7 @@ func (h *Hub) isClosing() bool {
 
 func (h *Hub) remove(c *conn) {
 	h.mu.Lock()
-	delete(h.conns, c)
+	delete(h.conns, c.id)
 	h.mu.Unlock()
 	h.active.Add(-1)
 }
@@ -277,7 +279,7 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 	h.mu.Lock()
 	h.closing = true
 	open := make([]*conn, 0, len(h.conns))
-	for c := range h.conns {
+	for _, c := range h.conns {
 		open = append(open, c)
 	}
 	h.mu.Unlock()
@@ -294,7 +296,7 @@ func (h *Hub) Shutdown(ctx context.Context) error {
 		case <-ctx.Done():
 			h.mu.Lock()
 			left := len(h.conns)
-			for c := range h.conns {
+			for _, c := range h.conns {
 				_ = c.raw.Close()
 			}
 			h.mu.Unlock()

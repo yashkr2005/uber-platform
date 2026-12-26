@@ -1,7 +1,7 @@
 // Package registry records, in Redis, which gateway pod holds each user's
-// socket, so other services can reach a connected driver or rider. From
-// Day 18, core-platform looks a driver up here and asks that pod, over
-// gRPC, to push a ride offer down the socket.
+// socket, so other services can reach a connected driver or rider:
+// core-platform looks a driver up here and asks that pod, over gRPC, to push
+// a ride offer down the socket.
 //
 //	ws:conn:{<user id>} = "<pod address> <connection id> <claimed at, unix ms>"
 //	                      expires 60 s after the last renewal
@@ -11,7 +11,7 @@
 // pod renews all its entries every 20 s, a batch per round trip, so a pod
 // that crashes leaves nothing behind for more than a minute. An entry is a
 // hint for that long: the pod it names confirms whether the socket is
-// still there (Day 18).
+// still there.
 //
 // One socket per user, and the newest claim wins. A claim and a renewal are
 // the same Lua script: it extends the entry if it is ours, writes ours if
@@ -36,6 +36,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +60,12 @@ const (
 // Key is the Redis key of a user's socket. The braces make the user ID the
 // Redis Cluster hash tag, so users spread over all shards.
 func Key(userID string) string { return "ws:conn:{" + userID + "}" }
+
+// Pod returns the pod's address from the value of an entry.
+func Pod(value string) string {
+	pod, _, _ := strings.Cut(value, " ")
+	return pod
+}
 
 // Results of claimScript.
 const (
@@ -253,6 +260,15 @@ func (r *Registry) Release(userID, connID string) {
 	if err := releaseScript.Run(ctx, r.rdb, []string{Key(userID)}, r.value(e)).Err(); err != nil {
 		r.warn("delete", err)
 	}
+}
+
+// Local returns the connection that is the user's socket, if it is on this
+// pod. Of two sockets it is the one that won the claim.
+func (r *Registry) Local(userID string) (connID string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.local[userID]
+	return e.connID, ok
 }
 
 // Count returns the sockets this pod has claimed.

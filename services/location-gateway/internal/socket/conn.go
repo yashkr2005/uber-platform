@@ -32,7 +32,8 @@ type conn struct {
 	log    *slog.Logger
 	opened time.Time
 
-	out        chan []byte   // messages for the app, written by writeLoop only
+	out        chan message  // messages for the app, written by writeLoop only
+	live       chan []byte   // the newest position of the rider's driver (replaced while it waits)
 	pong       chan []byte   // pong payloads to send (newest wins when full)
 	stop       chan struct{} // closed by close(): the writer sends the close frame and ends
 	readerDone chan struct{}
@@ -49,6 +50,8 @@ type conn struct {
 	gotClose  bool // the app sent its close frame
 
 	impossible *logging.Throttle // refused moves in the log; nil until the first
+
+	shown [shownOffers]shownOffer // the last offers written; used by the writer goroutine only
 
 	received atomic.Int64
 	sent     atomic.Int64
@@ -73,7 +76,8 @@ func newConn(h *Hub, raw net.Conn, src io.Reader, claims auth.Claims, log *slog.
 	now := time.Now()
 	return &conn{
 		hub: h, raw: raw, src: src, claims: claims, log: log, opened: now,
-		out:        make(chan []byte, sendQueueSize),
+		out:        make(chan message, sendQueueSize),
+		live:       make(chan []byte, 1),
 		pong:       make(chan []byte, 1),
 		stop:       make(chan struct{}),
 		readerDone: make(chan struct{}),
@@ -90,16 +94,37 @@ func (c *conn) close(code ws.StatusCode, reason string) {
 	})
 }
 
-// send queues a message for the app. A full queue means the app stopped
-// reading (a dead radio, a 2G link, a deliberately slow client): it is
-// disconnected with BUFFER_FULL rather than letting messages pile up in the
-// pod's memory. The close frame bypasses the full queue.
-func (c *conn) send(msg []byte) bool {
+// message is one text frame waiting for the writer.
+type message struct {
+	text  []byte
+	offer *offer // set for a ride offer: see push.go
+}
+
+// send queues a message for the app.
+func (c *conn) send(text []byte) bool { return c.queue(message{text: text}) == nil }
+
+// queue hands m to the writer. A full queue means the app stopped reading (a
+// dead radio, a 2G link, a deliberately slow client): it is disconnected with
+// BUFFER_FULL rather than letting messages pile up in the pod's memory. The
+// close frame bypasses the full queue.
+func (c *conn) queue(m message) error {
+	if c.stopped() {
+		return ErrOffline // the queue is not read any more
+	}
 	select {
-	case c.out <- msg:
-		return true
+	case c.out <- m:
+		return nil
 	default:
 		c.close(ws.StatusPolicyViolation, reasonBufferFull)
+		return ErrBufferFull
+	}
+}
+
+func (c *conn) stopped() bool {
+	select {
+	case <-c.stop:
+		return true
+	default:
 		return false
 	}
 }
@@ -121,10 +146,14 @@ func (c *conn) writeLoop() {
 		case <-c.stop:
 			c.sayGoodbye()
 			return
-		case msg := <-c.out:
-			if err = c.write(ws.OpText, msg); err == nil {
-				c.sent.Add(1)
+		case m := <-c.out:
+			if m.offer != nil {
+				err = c.writeOffer(m)
+			} else {
+				err = c.writeText(m.text)
 			}
+		case text := <-c.live:
+			err = c.writeText(text)
 		case payload := <-c.pong:
 			err = c.write(ws.OpPong, payload)
 		case <-ping.C:
@@ -172,6 +201,14 @@ func (c *conn) sayGoodbye() {
 	}
 	_ = c.raw.SetReadDeadline(time.Now().Add(c.hub.opt.CloseGrace))
 	_, _ = io.Copy(io.Discard, io.LimitReader(c.src, maxLingerBytes)) // the reader has ended: src is ours
+}
+
+func (c *conn) writeText(text []byte) error {
+	err := c.write(ws.OpText, text)
+	if err == nil {
+		c.sent.Add(1)
+	}
+	return err
 }
 
 var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 512); return &b }}
