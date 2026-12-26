@@ -3,6 +3,7 @@ package com.uber.routing;
 import com.uber.common.resilience.CircuitBreakers;
 import com.uber.common.web.ApiException;
 import com.uber.support.FakeRedis;
+import com.uber.support.Road;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -43,6 +44,10 @@ class OsrmIT {
     @BeforeAll
     static void start() {
         OSRM.start();
+        // The first questions of a cold program load classes and can take longer than the time limit of 150 ms.
+        GeoPoint corner = new GeoPoint(SOUTH, WEST);
+        Road.await("a route in time", () -> !routes().between(corner, new GeoPoint(SOUTH, WEST + STEP)).estimated());
+        Road.await("a table in time", () -> routes().durationsTo(corner, List.of(new GeoPoint(13.20, 77.70))).getFirst() == null);
     }
 
     @AfterAll

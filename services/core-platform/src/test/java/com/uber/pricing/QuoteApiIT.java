@@ -12,7 +12,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -178,26 +177,6 @@ class QuoteApiIT extends IntegrationTest {
             assertThat(quotes.check(token, rider.id(), VehicleTier.MINI)).isNotNull();
         } finally {
             REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
-        }
-        awaitRedis();
-    }
-
-    private void awaitRedis() {
-        for (int i = 0; i < 100; i++) {
-            try {
-                redis.hasKey("ready?");
-                return;
-            } catch (DataAccessException e) {
-                sleep(100);
-            }
-        }
-    }
-
-    private static void sleep(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            throw new IllegalStateException(e);
         }
     }
 

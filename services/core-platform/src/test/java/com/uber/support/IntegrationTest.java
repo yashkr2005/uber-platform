@@ -1,13 +1,18 @@
 package com.uber.support;
 
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.annotation.Order;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
@@ -48,7 +53,6 @@ import java.util.stream.Stream;
                 // Spring Boot turns metric exports off in tests; MetricsIT reads this one.
                 "management.prometheus.metrics.export.enabled=true",
                 "spring.jpa.properties.hibernate.generate_statistics=true",
-                "uber.auth.captcha.timeout=500ms",
                 "uber.dispatch.offer-time=2s", "uber.dispatch.offer-grace=500ms", "uber.dispatch.retry=300ms",   // nobody waits 15 s here
                 "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })
@@ -127,6 +131,24 @@ public abstract class IntegrationTest {
         registry.add("uber.auth.captcha.verify-url", TURNSTILE::verifyUrl);
         registry.add("uber.auth.dev-integrations-allowed", () -> "true");   // the dev SMS outbox
         registry.add("uber.redis.circuit-breaker.wait-in-open-state", () -> "2s");   // shorter, for the outage test
+    }
+
+    @Autowired
+    private StringRedisTemplate redisOfTheApp;
+    @Autowired
+    private CircuitBreaker breakerOfRedis;
+
+    /** A test that froze Redis leaves an open circuit breaker behind. It closes by itself, after a pause and a few good calls. */
+    @BeforeEach
+    protected void awaitRedis() {
+        Road.await("Redis, and a closed circuit breaker", () -> {
+            try {
+                redisOfTheApp.hasKey("any");
+            } catch (DataAccessException e) {
+                return false;
+            }
+            return breakerOfRedis.getState() == CircuitBreaker.State.CLOSED;
+        });
     }
 
     protected static String pgBouncerUrl(String database) {

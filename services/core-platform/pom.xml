@@ -29,6 +29,11 @@
         <!-- For the tests. Mockito loads itself as an agent while they run. A JVM that
              lives for a minute gains nothing from the slow second compiler (C2). -->
         <argLine>--enable-native-access=ALL-UNNAMED -XX:+EnableDynamicAgentLoading -XX:TieredStopAtLevel=1 -Xmx640m</argLine>
+        <!-- The integration tests share one database, one Redis and one Kafka. In the same order
+             everywhere, so that what passes on a laptop passes on GitHub; the default is the
+             order of the files on the disk. To find tests that depend on it:
+             -Dfailsafe.runOrder=reversealphabetical -->
+        <failsafe.runOrder>alphabetical</failsafe.runOrder>
     </properties>
 
     <!-- Libraries of our libraries, newer than those ask for: the versions they

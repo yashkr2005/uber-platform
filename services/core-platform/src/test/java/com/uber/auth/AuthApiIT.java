@@ -407,7 +407,7 @@ class AuthApiIT extends IntegrationTest {
         Duration took = Duration.ofNanos(System.nanoTime() - started);
 
         assertThat(response.statusCode()).isEqualTo(403);
-        assertThat(took).as("gives up after its 500 ms test timeout, not the 3 s the provider takes").isLessThan(Duration.ofSeconds(2));
+        assertThat(took).as("gives up after 1.5 s, before Envoy does; the provider takes 3 s").isLessThan(Duration.ofMillis(2_450));
     }
 
     @Test

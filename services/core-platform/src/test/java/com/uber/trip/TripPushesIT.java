@@ -58,11 +58,12 @@ class TripPushesIT extends IntegrationTest {
     UUID trip = UuidV7.next();
 
     @BeforeEach
-    void setUp() {
+    void setUp() throws Exception {
         road.clear(GATEWAY);
         road.connect(rider);
         await("the listener", () -> listeners.getListenerContainer("trip-push").getAssignedPartitions() != null
                 && listeners.getListenerContainer("trip-push").getAssignedPartitions().size() == 12);
+        forgetDeadLetters();
         deadLetters = consumers.createConsumer("it-" + UUID.randomUUID(), null);
         deadLetters.assign(DLT);
         deadLetters.seekToEnd(DLT);
@@ -72,6 +73,16 @@ class TripPushesIT extends IntegrationTest {
     @AfterEach
     void tearDown() {
         deadLetters.close();
+    }
+
+    /** Those of other tests: a replay that notes them all as sent, and sends nothing. */
+    private void forgetDeadLetters() throws Exception {
+        DeadLetterReplay.replay(consumers, new KafkaTemplate<>(kafka.getProducerFactory()) {
+            @Override
+            public CompletableFuture<SendResult<String, String>> send(ProducerRecord<String, String> record) {
+                return CompletableFuture.completedFuture(null);
+            }
+        }, Trips.TOPIC);
     }
 
     private String event(String type, int version, long at, UUID driver) {
@@ -130,18 +141,15 @@ class TripPushesIT extends IntegrationTest {
         first.headers().forEach(h -> assertThat(h.key()).doesNotContain("exception"));
         assertThat(log).contains("record_moved_to_dead_letter_topic").doesNotContain("Secret Person");
 
-        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isGreaterThanOrEqualTo(2);
+        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isEqualTo(2);
         assertThat(dead(1500)).as("still broken: back again, and the command did not run in circles").hasSize(2);
         assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).as("goes on where it stopped").isEqualTo(2);
-        dead(1500);
+        assertThat(dead(1500)).hasSize(2);
     }
 
     /** Kafka goes away after the first record. The next run sends the rest and nothing twice. */
     @Test
     void aReplayThatBreaksOffLosesNothing() throws Exception {
-        DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC);   // whatever other tests have left
-        dead(1500);
-        DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC);
         String[] broken = {"{one", "{two", "{three"};
         for (String record : broken) {
             kafka.send("trip.events.DLT", 3, "k", record).get(10, TimeUnit.SECONDS);
@@ -181,8 +189,6 @@ class TripPushesIT extends IntegrationTest {
         await("aside", () -> dead.addAll(dead(200)));
         assertThat((System.nanoTime() - started) / 1_000_000).isBetween(7000L, 12_000L);
         assertThat(dead).hasSize(1);
-        DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC);
-        dead(9000);   // ends there again; the next test starts with a quiet queue
     }
 
     /** Redis is away for longer than all retries: the record waits, and nothing has to be repaired by hand. */

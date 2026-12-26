@@ -3,6 +3,7 @@ package com.uber.common.outbox;
 import com.uber.common.background.Leases;
 import com.uber.common.id.UuidV7;
 import com.uber.support.IntegrationTest;
+import com.uber.support.Road;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -50,6 +51,8 @@ class OutboxRelayIT extends IntegrationTest {
     private static final String TYPE = "Test";
 
     @Autowired
+    Road road;
+    @Autowired
     Outbox outbox;
     @Autowired
     JdbcClient jdbc;
@@ -74,7 +77,7 @@ class OutboxRelayIT extends IntegrationTest {
         transaction = new TransactionTemplate(transactions);
         ours = new Leases(jdbc);
         takeLease(ours);
-        sql.update("DELETE FROM outbox_events");
+        road.clear(GATEWAY);   // the search for a driver in another test would go on, and write events
         reader = consumers.createConsumer("it-" + UUID.randomUUID(), null);
         List<TopicPartition> partitions = IntStream.range(0, 12).mapToObj(p -> new TopicPartition(TOPIC, p)).toList();
         reader.assign(partitions);
@@ -105,8 +108,12 @@ class OutboxRelayIT extends IntegrationTest {
     }
 
     private void add(String topic, UUID trip, int n) {
-        transaction.executeWithoutResult(s -> outbox.add(topic, "TRIP", trip, TYPE,
-                Map.of("trip_id", trip, "version", n, "at_ms", 1, "rider_id", trip)));
+        transaction.executeWithoutResult(s -> outbox.add(topic, "TRIP", trip, TYPE, payload(trip, n)));
+    }
+
+    /** Complete, or TripPushes would move it to the dead letters, where other tests would find it. */
+    private static Map<String, Object> payload(UUID trip, int version) {
+        return Map.of("trip_id", trip, "version", version, "at_ms", 1, "rider_id", trip);
     }
 
     private long waiting() {
@@ -212,14 +219,14 @@ class OutboxRelayIT extends IntegrationTest {
                 earlyHasStarted.countDown();
                 await("the other one", () -> lateHasTheLock.getCount() == 0);
                 sql.queryForObject("SELECT id FROM it_lock FOR UPDATE", Integer.class);   // waits
-                outbox.add(TOPIC, "TRIP", trip, TYPE, Map.of("trip_id", trip, "version", 2));
+                outbox.add(TOPIC, "TRIP", trip, TYPE, payload(trip, 2));
             }));
             earlyHasStarted.await(5, TimeUnit.SECONDS);
             transaction.executeWithoutResult(s -> {
                 sql.queryForObject("SELECT id FROM it_lock FOR UPDATE", Integer.class);
                 lateHasTheLock.countDown();
                 pause(200);
-                outbox.add(TOPIC, "TRIP", trip, TYPE, Map.of("trip_id", trip, "version", 1));
+                outbox.add(TOPIC, "TRIP", trip, TYPE, payload(trip, 1));
             });
         }
         assertThat(sql.queryForList("SELECT payload->>'version' FROM outbox_events ORDER BY created_at", String.class)).as("the trap").containsExactly("2", "1");
@@ -311,7 +318,7 @@ class OutboxRelayIT extends IntegrationTest {
         assertThatThrownBy(() -> outbox.add(TOPIC, "TRIP", UuidV7.next(), TYPE, Map.of())).isInstanceOf(IllegalTransactionStateException.class);
         UUID trip = UuidV7.next();
         transaction.executeWithoutResult(s -> {
-            outbox.add(TOPIC, "TRIP", trip, TYPE, Map.of("version", 1));
+            outbox.add(TOPIC, "TRIP", trip, TYPE, payload(trip, 1));
             s.setRollbackOnly();
         });
         assertThat(waiting()).isZero();

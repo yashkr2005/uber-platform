@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -402,12 +403,14 @@ class DispatchIT extends IntegrationTest {
             pool.execute(() -> {
                 for (int i = 0; i < 4; i++) {
                     pause(700);
-                    redis.delete(redis.keys("driver:*"));
-                    redis.delete(redis.keys("h3:drivers:*"));
+                    whateverRedisSays(() -> redis.delete(redis.keys("driver:*")));
+                    whateverRedisSays(() -> redis.delete(redis.keys("h3:drivers:*")));
                     // The next position of every phone, five seconds later in real life.
                     for (int d = 0; d < drivers.size(); d++) {
-                        presence.sync(drivers.get(d));
-                        road.at(drivers.get(d), north(PICKUP, 25 * d));
+                        UUID driver = drivers.get(d);
+                        GeoPoint at = north(PICKUP, 25 * d);
+                        presence.sync(driver);
+                        whateverRedisSays(() -> road.at(driver, at));
                     }
                 }
             });
@@ -432,6 +435,18 @@ class DispatchIT extends IntegrationTest {
     }
 
     // --- helpers -----------------------------------------------------------------------------------
+
+    /** A phone sends its position again and again. On a slow computer the circuit breaker may be open for a moment. */
+    private static void whateverRedisSays(Runnable work) {
+        await("Redis", () -> {
+            try {
+                work.run();
+                return true;
+            } catch (DataAccessException e) {
+                return false;
+            }
+        });
+    }
 
     private String offerId(int n) {
         offeredTo(n);

@@ -11,8 +11,11 @@ import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.RedisCallback;
@@ -238,8 +241,10 @@ class DriverApiIT extends IntegrationTest {
 
     /** 40 taps at once: whatever the last one was, Redis says the same as the database. */
     @Test
-    void theCopyInRedisIsRightAfterManyTapsAtOnce() throws Exception {
-        for (int round = 0; round < 5; round++) {
+    @ExtendWith(OutputCaptureExtension.class)
+    void theCopyInRedisIsRightAfterManyTapsAtOnce(CapturedOutput log) throws Exception {
+        int skipped = 0;
+        for (int round = 0; round < 5 + skipped; round++) {
             Account driver = approve(api.driver());
             try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
                 List<Future<Answer>> taps = new ArrayList<>();
@@ -250,6 +255,11 @@ class DriverApiIT extends IntegrationTest {
                 for (Future<Answer> tap : taps) {
                     assertThat(tap.get().status()).isEqualTo(200);
                 }
+            }
+            awaitRedis();
+            if (log.getAll().lines().anyMatch(l -> l.contains("driver_presence_not_written") && l.contains(driver.id().toString()))) {
+                assertThat(++skipped).as("rounds in which Redis was too slow on this computer").isLessThan(10);
+                continue;   // the app left the repair to the renewal: such a round says nothing about the order
             }
             boolean online = !"OFFLINE".equals(status(driver));
             assertThat(redis.hasKey(onlineKey(driver.id()))).as("database: online=" + online).isEqualTo(online);
@@ -362,6 +372,7 @@ class DriverApiIT extends IntegrationTest {
         } finally {
             REDIS.getDockerClient().unpauseContainerCmd(REDIS.getContainerId()).exec();
         }
+        awaitRedis();
         redis.delete(onlineKey(driver.id()));   // the frozen Redis may still have run the command
         renew();
         assertThat(redis.hasKey(onlineKey(driver.id()))).isTrue();

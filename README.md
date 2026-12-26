@@ -538,6 +538,7 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 - **Only findings with a fix fail:** for the others there is nothing to do. Exceptions need a reason and are in `.grype.yaml`, tied to the exact version of a package, so the next version is looked at again.
 - **Nobody else's code changes unnoticed:** actions and scanners are pinned to a checksum. A tag can be moved to other code by whoever takes over the project; that has [happened to another scanner](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23).
 - **No secret is stored on GitHub.** Each job makes random ones with `make env`, and the token GitHub gives it can only read the code.
+- **The same order everywhere:** the integration tests share one database, one Redis and one Kafka, so they run in alphabetical order here and on GitHub. `./mvnw verify -Dfailsafe.runOrder=reversealphabetical` finds a test that only passes because of the one before it.
 - **Both languages speak of the same thing:** `api/testdata/` holds one position record and a list of points with their hexagons. The Go tests prove that the gateway writes exactly that, the Java tests that core-platform reads it.
 
 ## Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)
