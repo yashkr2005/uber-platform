@@ -8,7 +8,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up osrm-map admin-create down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up osrm-map admin-create down ps logs check db-verify psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -135,6 +135,16 @@ admin-create: ## Create an ops account: PHONE=+919876543210 NAME="Asha Rao" CITY
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \
 	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in "Admin created"*) ;; *) exit 1;; esac
+
+dlt-replay: ## Send the records of a dead-letter topic back, once their problem is fixed: TOPIC=trip.events
+	@printf '%s' "$$TOPIC" | grep -Eq '^[a-z]+([.][a-z]+)*$$' || { echo "Usage: make dlt-replay TOPIC=trip.events"; exit 1; }
+	@export UBER_REPLAYDEADLETTERS="$$TOPIC"; \
+	  out=$$($(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 \
+	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
+	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false -e UBER_REPLAYDEADLETTERS \
+	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | grep -E '^(Sent|Not finished)'); \
+	  echo "$${out:-Nothing sent: core-platform did not start (is the stack up?)}"; \
+	  case "$$out" in Sent*) ;; *) exit 1;; esac
 
 proto-lint: ## Check the .proto contracts against Buf's style rules
 	$(GO_RUN) sh -c '$(GO_TOOLS) && buf lint'

@@ -85,8 +85,9 @@ spring:
       timeout: 500ms
       connect-timeout: 500ms
 
-  # --- Kafka: the drivers' positions, for surge pricing --------------------------
-  # Not needed to start or to answer requests: without it there is no surge.
+  # --- Kafka: drivers' positions (surge) and what happens to trips ----------------
+  # Not needed to start or to answer requests. Without it there is no surge, and
+  # events of trips wait in the outbox (com.uber.common.outbox).
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
     client-id: core-platform
@@ -95,6 +96,20 @@ spring:
     consumer:
       auto-offset-reset: latest
       max-poll-records: 2000
+      properties:
+        # A pod that crashed cannot say goodbye. Kafka's default waits 45 s before others get its
+        # partitions, and so long their riders would not hear that the driver is there.
+        session.timeout.ms: 10000
+        heartbeat.interval.ms: 3000
+    producer:
+      # An event counts as sent when every copy of the partition has it, and a
+      # repeated attempt cannot store it twice or in another order.
+      acks: all
+      properties:
+        enable.idempotence: true
+        max.block.ms: 2000            # Kafka was never reached: do not wait a minute to say so
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000    # then the event is failed, and tried again later (OutboxRelay)
     properties:
       # While Kafka is down: one attempt every 10 s, not one per second.
       reconnect.backoff.max.ms: 10000
