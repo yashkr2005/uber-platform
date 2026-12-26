@@ -461,6 +461,8 @@ func (c *conn) store(m inbound) {
 	switch {
 	case err == nil:
 		c.answer("ack", ack(m.Seq))
+	case errors.Is(err, location.ErrNotOnline):
+		c.answer("NOT_ONLINE", errorReply(m.Seq, "NOT_ONLINE", "You are not online; positions are not used. Go online first."))
 	case errors.As(err, &impossible):
 		if c.impossible == nil {
 			c.impossible = logging.NewThrottle(time.Minute)

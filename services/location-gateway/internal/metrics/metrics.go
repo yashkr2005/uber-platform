@@ -26,7 +26,7 @@ var (
 	handshakeResults = []string{"accepted", "METHOD_NOT_ALLOWED", "TOKEN_IN_URL", "SHUTTING_DOWN",
 		"UNAUTHENTICATED", "WEBSOCKET_REQUIRED", "GATEWAY_FULL", "HANDSHAKE_FAILED"}
 	messageResults = []string{"ack", "BAD_JSON", "UNKNOWN_TYPE", "FORBIDDEN", "INVALID_LOCATION", "IMPOSSIBLE_MOVE",
-		"UNAVAILABLE"}
+		"NOT_ONLINE", "UNAVAILABLE"}
 	closeCodes   = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
 	registryOps  = []string{"write", "renew", "delete"}
 	kafkaResults = []string{"sent", "dropped", "failed"}

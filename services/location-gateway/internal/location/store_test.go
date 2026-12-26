@@ -66,7 +66,17 @@ func (e *env) keys() []string {
 	return keys
 }
 
+// online does what core-platform does when a driver goes online.
+func (e *env) online(driver string) {
+	e.t.Helper()
+	if err := e.rdb.Set(context.Background(), OnlineKey(e.city, driver), "MINI", time.Minute).Err(); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// at sends a position of a driver who is online.
 func (e *env) at(driver string, lat, lng float64) error {
+	e.online(driver)
 	return e.Publish(context.Background(), Ping{DriverID: driver, CityID: e.city, Lat: lat, Lng: lng})
 }
 
@@ -168,6 +178,7 @@ func TestCell(t *testing.T) {
 func TestAPingStoresThePositionAndTheCell(t *testing.T) {
 	e, ctx := setup(t), context.Background()
 	before := time.Now().Add(-time.Second)
+	e.online("d1")
 	err := e.Publish(ctx, Ping{DriverID: "d1", CityID: e.city, Lat: 12.97160049, Lng: lng0,
 		Heading: ptr(90), SpeedMps: ptr(8.33), AccuracyM: ptr(5)})
 	if err != nil {
@@ -194,13 +205,14 @@ func TestAPingStoresThePositionAndTheCell(t *testing.T) {
 			t.Errorf("%s lives %v, want %v", key, ttl, max)
 		}
 	}
-	if n := len(e.keys()); n != 3 {
-		t.Errorf("%d keys, want 3: %v", n, e.keys())
+	if n := len(e.keys()); n != 4 { // with driver:online, which core-platform writes
+		t.Errorf("%d keys, want 4: %v", n, e.keys())
 	}
 }
 
 func TestAFieldThePhoneNoLongerKnowsIsRemoved(t *testing.T) {
 	e := setup(t)
+	e.online("d1")
 	if err := e.Publish(context.Background(), Ping{DriverID: "d1", CityID: e.city, Lat: lat0, Lng: lng0, Heading: ptr(90)}); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +322,7 @@ func TestASilentDriverDisappears(t *testing.T) {
 	}
 	e.wait(450 * time.Millisecond)
 	for _, key := range e.keys() {
-		if !strings.HasPrefix(key, "driver:last:") {
+		if !strings.HasPrefix(key, "driver:last:") && !strings.HasPrefix(key, "driver:online:") {
 			t.Errorf("%s is left behind by drivers who are gone", key)
 		}
 	}
@@ -321,6 +333,7 @@ func TestASilentDriverDisappears(t *testing.T) {
 func TestOnlyAcceptedPositionsArePassedOnAsStored(t *testing.T) {
 	e := setup(t)
 	heading := 90.04
+	e.online("d1")
 	if err := e.Publish(context.Background(), Ping{DriverID: "d1", CityID: e.city, Lat: 12.97160049, Lng: lng0, Heading: &heading}); err != nil {
 		t.Fatal(err)
 	}
@@ -503,6 +516,35 @@ func TestTwoSocketsAtOnceLeaveTheDriverInOneCell(t *testing.T) {
 	wg.Wait()
 	if in := e.cells("d1"); len(in) != 1 || in[0] != e.loc("d1")["h3"] {
 		t.Fatalf("listed in %v, position says %s", in, e.loc("d1")["h3"])
+	}
+}
+
+// A token of the role DRIVER is not enough to be on the map: somebody who has
+// just signed up, was suspended or finished the shift has one too.
+func TestOnlyDriversWhoAreOnlineAreOnTheMap(t *testing.T) {
+	e := setup(t)
+	send := func() error {
+		return e.Publish(context.Background(), Ping{DriverID: "d", CityID: e.city, Lat: lat0, Lng: lng0})
+	}
+	e.online("somebody-else")
+	e.rdb.Set(context.Background(), OnlineKey(e.city+"X", "d"), "MINI", time.Minute) // another city
+	t.Cleanup(func() { e.rdb.Del(context.Background(), OnlineKey(e.city+"X", "d")) })
+	if err := send(); !errors.Is(err, ErrNotOnline) {
+		t.Fatalf("a driver who is not online: %v, want ErrNotOnline", err)
+	}
+	if got := e.cells("d"); len(got) != 0 || len(e.loc("d")) != 0 || len(e.accepted) != 0 {
+		t.Fatalf("something was stored or passed on: cells %v, position %v, %d passed on", got, e.loc("d"), len(e.accepted))
+	}
+
+	e.accept("d", lat0, lng0)
+	before := e.loc("d")["seen_ms"]
+	e.rdb.Del(context.Background(), OnlineKey(e.city, "d"))
+	time.Sleep(5 * time.Millisecond)
+	if err := send(); !errors.Is(err, ErrNotOnline) {
+		t.Fatalf("after going offline: %v, want ErrNotOnline", err)
+	}
+	if e.loc("d")["seen_ms"] != before || len(e.accepted) != 1 {
+		t.Fatal("a refused position kept the driver on the map or was passed on")
 	}
 }
 

@@ -53,7 +53,8 @@ func encode(r reply) []byte {
 
 // LocationSink receives every location that passed checkLocation. The app
 // gets its ack once Publish returns nil; a location.ImpossibleMove error is
-// answered IMPOSSIBLE_MOVE, any other UNAVAILABLE.
+// answered IMPOSSIBLE_MOVE, location.ErrNotOnline NOT_ONLINE, any other
+// UNAVAILABLE.
 type LocationSink interface {
 	Publish(ctx context.Context, p location.Ping) error
 }

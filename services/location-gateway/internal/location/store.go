@@ -10,7 +10,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Three kinds of keys, all written by one Lua script:
+// Three kinds of keys, all written by one Lua script, which does nothing for
+// a driver without the fourth:
 //
 //	driver:loc:{BLR}:<driver id>    hash: lat, lng, h3, seen_ms and, when the phone knows them,
 //	                                heading, speed_mps, accuracy_m. Gone 30 s after the last ping.
@@ -20,6 +21,9 @@ import (
 //	                                border between two separate reads.
 //	driver:last:{BLR}:<driver id>   "<lat> <lng> <cell> <spare metres> <unix ms>", for the speed
 //	                                check only. Gone 15 min after the last accepted ping.
+//	driver:online:{BLR}:<driver id> written by core-platform (com.uber.driver) while the driver is
+//	                                online: approved, not suspended, on duty. A token alone does not
+//	                                put anybody on the map.
 //
 // The braces make the city the Redis Cluster hash tag: all keys of one city
 // are on one shard. A script may only touch one shard, and it needs the old
@@ -44,6 +48,9 @@ const (
 	callTimeout = 500 * time.Millisecond
 )
 
+// ErrNotOnline: core-platform has not put this driver online. Nothing was stored.
+var ErrNotOnline = errors.New("the driver is not online")
+
 // ImpossibleMove is the error for a position a car cannot have reached
 // since the last accepted one. Nothing was stored.
 type ImpossibleMove struct{ Metres, AllowedMetres int64 }
@@ -58,13 +65,17 @@ func (e ImpossibleMove) Error() string {
 // position is in Redis, not in the socket's memory. The clock is Redis' own,
 // the same for all pods.
 //
-//	KEYS  1 driver:loc   2 driver:last   3 the new cell
+//	KEYS  1 driver:loc   2 driver:last   3 the new cell   4 driver:online
 //	ARGV  1 driver ID    2 lat   3 lng   4 new cell   5 prefix of cell keys
 //	      6 TTL (ms)     7 memory (ms)   8 max speed (m/s)   9 most spare metres
 //	      10... more fields for driver:loc: name, value, name, value
 //
-// Returns {1, time of storing in unix ms} when stored, {0, metres, allowed metres} when impossible.
+// Returns {1, time of storing in unix ms} when stored, {0, metres, allowed metres} when impossible,
+// {2} when the driver is not online.
 var moveScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[4]) == 0 then
+  return {2}
+end
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local spare = tonumber(ARGV[9])
@@ -130,9 +141,12 @@ func locKey(cityID, driverID string) string  { return "driver:loc:{" + cityID + 
 func lastKey(cityID, driverID string) string { return "driver:last:{" + cityID + "}:" + driverID }
 func cellPrefix(cityID string) string        { return "h3:drivers:{" + cityID + "}:" }
 
+// OnlineKey is set by core-platform while a driver is online.
+func OnlineKey(cityID, driverID string) string { return "driver:online:{" + cityID + "}:" + driverID }
+
 // Publish makes p the driver's position, in one round trip. The error is an
-// ImpossibleMove when a car cannot have got there; any other error means
-// Redis did not confirm the write.
+// ImpossibleMove when a car cannot have got there and ErrNotOnline when the
+// driver is not on duty; any other error means Redis did not confirm the write.
 func (s *Store) Publish(ctx context.Context, p Ping) error {
 	if p.CityID == "" || p.DriverID == "" { // "{}" is no hash tag: the keys would land on different shards
 		return errors.New("a position needs a driver and a city")
@@ -160,7 +174,8 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 	defer cancel()
 	start := time.Now()
 	res, err := moveScript.Run(ctx, s.rdb,
-		[]string{locKey(p.CityID, p.DriverID), lastKey(p.CityID, p.DriverID), prefix + cell}, args...).Int64Slice()
+		[]string{locKey(p.CityID, p.DriverID), lastKey(p.CityID, p.DriverID), prefix + cell, OnlineKey(p.CityID, p.DriverID)},
+		args...).Int64Slice()
 	s.observe(time.Since(start))
 	switch {
 	case err != nil:
@@ -168,6 +183,8 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 	case len(res) == 2 && res[0] == 1:
 		s.accepted(Position{Ping: p, Cell: cell, SeenMs: res[1]})
 		return nil
+	case len(res) == 1 && res[0] == 2:
+		return ErrNotOnline
 	case len(res) == 3 && res[0] == 0:
 		return ImpossibleMove{Metres: res[1], AllowedMetres: res[2]}
 	}

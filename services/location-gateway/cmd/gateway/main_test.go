@@ -219,6 +219,7 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 		}
 	}
 
+	goOnline(redis, "0193f4b2-7c1e-7d3a-9f00-4b5e6a7c8d9e")
 	d := ws.Dialer{Header: ws.HandshakeHeaderHTTP(http.Header{"Authorization": {"Bearer " + signed}})}
 	conn, br, _, err := d.Dial(context.Background(), "ws://"+local(started.WS)+"/ws/connect")
 	if err != nil {
@@ -249,6 +250,7 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	}
 	// The renewal loop runs (every second here): the entry's TTL starts again.
 	redis.FastForward(2500 * time.Millisecond)
+	goOnline(redis, driver)
 	for deadline := time.Now().Add(3 * time.Second); redis.TTL(entryKey) <= 2*time.Second; time.Sleep(50 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("entry not renewed (TTL %v): the renewal loop is not running", redis.TTL(entryKey))
@@ -329,6 +331,11 @@ func TestEndToEndSocketWithARealTokenAndAGracefulStop(t *testing.T) {
 	if strings.Contains(out.String(), signed) {
 		t.Fatal("the token reached the logs")
 	}
+}
+
+// goOnline does what core-platform does when a driver goes online.
+func goOnline(redis *miniredis.Miniredis, driver string) {
+	_ = redis.Set("driver:online:{BLR}:"+driver, "MINI")
 }
 
 // gateway is one running pod.
@@ -435,6 +442,7 @@ func TestATripAcrossTwoPods(t *testing.T) {
 		t.Fatalf("event: %v %v", resp, err)
 	}
 	riderApp.hear(`"ride_pin":"4821"`)
+	goOnline(redis, driver)
 
 	ping := func(seq int) {
 		driverApp.say(fmt.Sprintf(`{"type":"location","seq":%d,"lat":12.97,"lng":77.59}`, seq))

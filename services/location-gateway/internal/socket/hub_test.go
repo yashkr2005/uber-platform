@@ -375,6 +375,19 @@ func TestAnImpossibleMoveIsRefusedAndLoggedOnce(t *testing.T) {
 	}
 }
 
+func TestADriverWhoIsNotOnlineIsTold(t *testing.T) {
+	e := setup(t, nil)
+	e.sink.fail = func(location.Ping) error { return location.ErrNotOnline }
+	c := e.dial(t, "driver-token")
+	c.text(locationMsg(9, 12.97, 77.59))
+	if r := c.reply(); r["type"] != "error" || r["code"] != "NOT_ONLINE" || r["seq"] != float64(9) {
+		t.Fatalf("reply %v, want NOT_ONLINE for 9", r)
+	}
+	if strings.Contains(e.logs.String(), "location_not_stored") {
+		t.Fatal("logged as a failure of Redis")
+	}
+}
+
 // With Redis down every driver's ping fails: one log line per period for the
 // whole pod, while each app still gets its answer.
 func TestLocationsNotStoredAreLoggedOncePerPod(t *testing.T) {
