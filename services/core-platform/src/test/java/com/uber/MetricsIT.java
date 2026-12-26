@@ -34,7 +34,11 @@ class MetricsIT extends IntegrationTest {
                 "jvm_memory_used_bytes{", "jvm_gc_pause_seconds", "process_cpu_usage", "redis_circuit_state",
                 "auth_password_busy_total", "jvm_threads_virtual_pinned_seconds",
                 "osrm_circuit_state", "route_lookups_seconds_count{result=\"timeout\"}", "route_lookups_seconds_bucket{result=\"road\",le=\"0.25\"}",
-                "driver_presence_renewed_seconds");
+                "driver_presence_renewed_seconds",
+                "route_cache_total{result=\"memory\"}", "route_cache_total{result=\"miss\"}",
+                "pricing_quotes_total{surge=\"yes\"}", "pricing_quotes_redeemed_total{result=\"used\"}",
+                "surge_active{city=\"BLR\"}", "surge_hexagons{city=\"BLR\"}", "surge_max{city=\"BLR\"}",
+                "surge_positions_total{result=\"stored\"}", "kafka_consumer_fetch_manager_records_lag_max");
         assertThat(requestLines(metrics)).as("time buckets for p95/p99, up to the 3 s limit")
                 .anyMatch(line -> line.startsWith("http_server_requests_seconds_bucket{")
                         && line.contains("uri=\"/__it/thread\"") && line.contains("le=\"3.0\""));

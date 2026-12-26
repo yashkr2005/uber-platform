@@ -43,4 +43,7 @@ add GRAFANA_ADMIN_PASSWORD "$(openssl rand -hex 12)"
 # Day 16: what core-platform presents to location-gateway's gRPC server.
 add GATEWAY_GRPC_TOKEN "$(openssl rand -hex 32)"
 
+# Day 18: signs prices, so that riders cannot change them.
+add QUOTE_SIGNING_KEY "$(openssl rand -base64 32)"
+
 chmod 600 "$ENV_FILE"

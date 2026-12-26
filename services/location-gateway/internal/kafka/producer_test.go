@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -205,7 +206,13 @@ func TestAPositionArrivesAsDocumented(t *testing.T) {
 	e := setup(t)
 	p := e.producer(nil)
 	seen := time.Now().UnixMilli()
-	p.Add(at("d1", seen))
+	// The sample that core-platform's test of surge pricing reads.
+	sample, err := os.ReadFile("../../../../api/testdata/driver-location.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const d1 = "0198c0de-0000-7000-8000-000000000001"
+	p.Add(at(d1, seen))
 	bare := at("d2", seen+1)
 	bare.Heading, bare.SpeedMps, bare.AccuracyM = nil, nil, nil // the phone does not know them
 	p.Add(bare)
@@ -218,15 +225,15 @@ func TestAPositionArrivesAsDocumented(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("records with keys %v, want d1 and d2", got)
 	}
-	want := fmt.Sprintf(`{"driver_id":"d1","city_id":"BLR","h3":"8860145b49fffff","lat":12.9716,"lng":77.5946,"seen_ms":%d,"heading":90,"speed_mps":8.3,"accuracy_m":5}`, seen)
-	if v := string(got["d1"].Value); v != want {
+	want := strings.Replace(strings.TrimSpace(string(sample)), "1798300000000", strconv.FormatInt(seen, 10), 1)
+	if v := string(got[d1].Value); v != want {
 		t.Errorf("d1: %s\nwant %s", v, want)
 	}
 	want = fmt.Sprintf(`{"driver_id":"d2","city_id":"BLR","h3":"8860145b49fffff","lat":12.9716,"lng":77.5946,"seen_ms":%d}`, seen+1)
 	if v := string(got["d2"].Value); v != want {
 		t.Errorf("d2: %s\nwant %s", v, want)
 	}
-	if ts := got["d1"].Timestamp.UnixMilli(); ts != seen {
+	if ts := got[d1].Timestamp.UnixMilli(); ts != seen {
 		t.Errorf("record time %d, want seen_ms %d", ts, seen)
 	}
 	if e.counts.get(sent) != 2 || e.counts.get(failed) != 0 || e.counts.get(dropped) != 0 {

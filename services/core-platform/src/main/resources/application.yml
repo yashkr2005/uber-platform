@@ -183,6 +183,31 @@ uber:
       wait-in-open-state: 5s
       permitted-calls-in-half-open-state: 3
 
+  # --- Prices (com.uber.pricing, Day 18) -----------------------------------------
+  # All amounts in paise. Example numbers: the state sets the real base fares.
+  pricing:
+    quote:
+      signing-key: ${QUOTE_SIGNING_KEY}   # no default: whoever knows it can write any price
+      ttl: 3m
+    cities:
+      BLR:
+        currency: INR
+        rounding: 100           # whole rupees
+        fares:
+          AUTO:    { base: 2500, per-km: 1100, per-minute: 100, minimum: 4000 }
+          MINI:    { base: 3000, per-km: 1200, per-minute: 150, minimum: 5000 }
+          SEDAN:   { base: 4500, per-km: 1500, per-minute: 175, minimum: 7000 }
+          XL:      { base: 7000, per-km: 2100, per-minute: 225, minimum: 11000 }
+          PREMIER: { base: 9000, per-km: 2600, per-minute: 275, minimum: 15000 }
+    surge:                      # how these work together: SurgeCalculator
+      min-riders: 8
+      normal-riders-per-driver: 1.5
+      percent-per-rider: 25
+      max-percent: 200          # the legal limit in India: twice the fare
+      max-step: 20              # per round of 30 s
+      max-neighbour-gap: 30
+      min-drivers-seen-percent: 70
+
 server:
   port: 8080
   shutdown: graceful
