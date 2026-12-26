@@ -16,6 +16,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
 
 func offerText(id string) []byte {
@@ -131,7 +132,7 @@ func stuck(t *testing.T) (*Hub, *conn, *client) {
 	c.id = "c1"
 	h.conns[c.id] = c
 	h.active.Add(1)
-	reg.Claim(driverID, c.id, func() {})
+	reg.Claim(driverID, c.id, 0, func(registry.Loss) {})
 	go c.writeLoop()
 	return h, c, &client{t: t, conn: peer, r: peer}
 }

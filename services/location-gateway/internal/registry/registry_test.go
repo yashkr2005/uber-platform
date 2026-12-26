@@ -111,7 +111,7 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-func never() {}
+func never(Loss) {}
 
 // --- the entry ------------------------------------------------------------------
 
@@ -123,7 +123,7 @@ func TestAClaimNamesThePodAndTheConnectionAndExpires(t *testing.T) {
 	r := e.registry("10.0.4.18:9090", e.addr, 600*time.Millisecond)
 	u := e.user()
 	before := time.Now().UnixMilli()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 
 	f := strings.Fields(e.get(u))
 	if len(f) != 3 || f[0] != "10.0.4.18:9090" || f[1] != "c1" {
@@ -146,7 +146,7 @@ func TestRenewalKeepsEntriesAlive(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, 600*time.Millisecond)
 	u := e.user()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	for i := 0; i < 3; i++ { // 3 x 400 ms: twice the TTL
 		e.advance(400 * time.Millisecond)
 		r.RenewAll(context.Background())
@@ -180,7 +180,7 @@ func TestRunRenewsUntilStopped(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, 600*time.Millisecond) // renews every 200 ms
 	u := e.user()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})
 	go func() { r.Run(ctx); close(stopped) }()
@@ -211,7 +211,7 @@ func TestALostEntryIsWrittenBackAtTheNextRenewal(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
 	u := e.user()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	e.rdb.Del(context.Background(), Key(u))
 	r.RenewAll(context.Background())
 	if got := e.owner(u); got != "pod-a:9090 c1" {
@@ -225,7 +225,7 @@ func TestARestartOfRedisIsNoticedLongBeforeTheNextRenewal(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, 30*time.Second) // renews every 10 s, looks every second
 	u := e.user()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	r.RenewAll(context.Background())
 	if r.forgotten(context.Background()) {
 		t.Fatal("renewed a moment ago, yet it counts as forgotten")
@@ -255,8 +255,8 @@ func TestANewerSocketOnAnotherPodClosesTheOlderAtTheNextRenewal(t *testing.T) {
 	podB := e.registry("pod-b:9090", e.addr, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
-	podA.Claim(u, "old", func() { replaced.Add(1) })
-	podB.Claim(u, "new", never)
+	podA.Claim(u, "old", 0, func(Loss) { replaced.Add(1) })
+	podB.Claim(u, "new", 0, never)
 
 	podA.Release(u, "nothing") // an unrelated release changes nothing
 	podA.RenewAll(context.Background())
@@ -284,8 +284,8 @@ func TestTheOlderSocketEndingDoesNotDeleteTheNewerEntry(t *testing.T) {
 	podA := e.registry("pod-a:9090", e.addr, time.Minute)
 	podB := e.registry("pod-b:9090", e.addr, time.Minute)
 	u := e.user()
-	podA.Claim(u, "old", never)
-	podB.Claim(u, "new", never)
+	podA.Claim(u, "old", 0, never)
+	podB.Claim(u, "new", 0, never)
 	podA.Release(u, "old")
 	if got := e.owner(u); got != "pod-b:9090 new" {
 		t.Fatalf("the old socket's cleanup deleted the newer entry: %q", got)
@@ -301,8 +301,8 @@ func TestClaimTimesOnOnePodAlwaysIncrease(t *testing.T) {
 	r.now = func() time.Time { return at } // the clock does not move between the two
 	u := e.user()
 	var replacedB, replacedA atomic.Int32
-	r.Claim(u, "b", func() { replacedB.Add(1) }) // names chosen so a tie would favour the older
-	r.Claim(u, "a", func() { replacedA.Add(1) })
+	r.Claim(u, "b", 0, func(Loss) { replacedB.Add(1) }) // names chosen so a tie would favour the older
+	r.Claim(u, "a", 0, func(Loss) { replacedA.Add(1) })
 	if got := e.owner(u); got != "pod-a:9090 a" || replacedB.Load() != 1 || replacedA.Load() != 0 || r.Count() != 1 {
 		t.Fatalf("entry %q; b replaced %d times, a %d times; %d held", got, replacedB.Load(), replacedA.Load(), r.Count())
 	}
@@ -313,8 +313,8 @@ func TestANewerSocketOnThisPodClosesTheOlderAtOnce(t *testing.T) {
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
-	r.Claim(u, "c1", func() { replaced.Add(1) })
-	r.Claim(u, "c2", never)
+	r.Claim(u, "c1", 0, func(Loss) { replaced.Add(1) })
+	r.Claim(u, "c2", 0, never)
 	if replaced.Load() != 1 {
 		t.Fatalf("older socket replaced %d times, want 1", replaced.Load())
 	}
@@ -336,9 +336,9 @@ func TestANewerSocketWhoseFirstWriteFailedStillWins(t *testing.T) {
 	podB := e.registry("pod-b:9090", p.addr(), time.Minute)
 	u := e.user()
 	var oldReplaced, newReplaced atomic.Int32
-	podA.Claim(u, "old", func() { oldReplaced.Add(1) })
+	podA.Claim(u, "old", 0, func(Loss) { oldReplaced.Add(1) })
 	p.cut()
-	podB.Claim(u, "new", func() { newReplaced.Add(1) })
+	podB.Claim(u, "new", 0, func(Loss) { newReplaced.Add(1) })
 	p.restore()
 
 	podA.RenewAll(context.Background()) // A renews first: its entry is still there
@@ -361,8 +361,8 @@ func TestAnOldSocketWrittenBackAfterARedisRestartDoesNotWin(t *testing.T) {
 	podB := e.registry("pod-b:9090", e.addr, time.Minute)
 	u := e.user()
 	var oldReplaced, newReplaced atomic.Int32
-	podA.Claim(u, "old", func() { oldReplaced.Add(1) })
-	podB.Claim(u, "new", func() { newReplaced.Add(1) })
+	podA.Claim(u, "old", 0, func(Loss) { oldReplaced.Add(1) })
+	podB.Claim(u, "new", 0, func(Loss) { newReplaced.Add(1) })
 	e.rdb.Del(context.Background(), Key(u))
 
 	podA.RenewAll(context.Background())
@@ -382,8 +382,8 @@ func TestALateWriteOfAnOlderClaimLosesAtOnce(t *testing.T) {
 	podA.now = func() time.Time { return time.Now().Add(-2 * time.Second) }
 	u := e.user()
 	var oldReplaced atomic.Int32
-	podB.Claim(u, "new", never)
-	podA.Claim(u, "old", func() { oldReplaced.Add(1) })
+	podB.Claim(u, "new", 0, never)
+	podA.Claim(u, "old", 0, func(Loss) { oldReplaced.Add(1) })
 	if got := e.owner(u); got != "pod-b:9090 new" || oldReplaced.Load() != 1 || podA.Count() != 0 {
 		t.Fatalf("entry %q; old replaced %d times, pod A holds %d", got, oldReplaced.Load(), podA.Count())
 	}
@@ -400,8 +400,8 @@ func TestEqualClaimTimesHaveOneWinner(t *testing.T) {
 	podB.now = func() time.Time { return at }
 	u := e.user()
 	var replacedA, replacedB atomic.Int32
-	podA.Claim(u, "a", func() { replacedA.Add(1) })
-	podB.Claim(u, "b", func() { replacedB.Add(1) })
+	podA.Claim(u, "a", 0, func(Loss) { replacedA.Add(1) })
+	podB.Claim(u, "b", 0, func(Loss) { replacedB.Add(1) })
 	podA.RenewAll(context.Background())
 	podB.RenewAll(context.Background())
 	if replacedA.Load()+replacedB.Load() != 1 || podA.Count()+podB.Count() != 1 {
@@ -416,7 +416,7 @@ func TestAnEntryInAnotherFormIsTakenOver(t *testing.T) {
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
 	u := e.user()
 	e.rdb.Set(context.Background(), Key(u), "pod-z:9090 9999999999999999", time.Minute)
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	if got := e.owner(u); got != "pod-a:9090 c1" {
 		t.Fatalf("entry %q", got)
 	}
@@ -430,7 +430,7 @@ func TestARenewalDoesNotBringBackASocketThatEndedMeanwhile(t *testing.T) {
 	e := newEnv(t)
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
 	u := e.user()
-	r.Claim(u, "c1", never)
+	r.Claim(u, "c1", 0, never)
 	r.afterSnapshot = func() { r.Release(u, "c1") } // ends between snapshot and write
 	r.RenewAll(context.Background())
 	if got := e.get(u); got != "" {
@@ -445,8 +445,8 @@ func TestARenewalDoesNotReplaceASocketTwice(t *testing.T) {
 	r := e.registry("pod-a:9090", e.addr, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
-	r.Claim(u, "c1", func() { replaced.Add(1) })
-	r.afterSnapshot = func() { r.Claim(u, "c2", never) }
+	r.Claim(u, "c1", 0, func(Loss) { replaced.Add(1) })
+	r.afterSnapshot = func() { r.Claim(u, "c2", 0, never) }
 	r.RenewAll(context.Background())
 	if got := e.owner(u); got != "pod-a:9090 c2" || replaced.Load() != 1 || r.Count() != 1 {
 		t.Fatalf("entry %q; c1 replaced %d times; %d held", got, replaced.Load(), r.Count())
@@ -467,7 +467,7 @@ func TestASlowRedisCostsASocketAtMostHalfASecond(t *testing.T) {
 		name string
 		run  func()
 	}{
-		{"claim", func() { r.Claim(u, "c1", never) }},
+		{"claim", func() { r.Claim(u, "c1", 0, never) }},
 		{"renewal", func() { r.RenewAll(context.Background()) }},
 		{"release", func() { r.Release(u, "c1") }},
 	} {
@@ -497,7 +497,7 @@ func TestEntriesComeBackWhenRedisDoes(t *testing.T) {
 	p.cut() // Redis unreachable: sockets still open, entries are not written
 	users := []string{e.user(), e.user(), e.user()}
 	for i, u := range users {
-		r.Claim(u, "c"+string(rune('1'+i)), never)
+		r.Claim(u, "c"+string(rune('1'+i)), 0, never)
 	}
 	if got := e.get(users[0]); got != "" {
 		t.Fatalf("written through a cut connection: %q", got)
@@ -548,7 +548,7 @@ func TestRenewalCoversEveryEntryAcrossBatches(t *testing.T) {
 	users := make([]string, 121)
 	for i := range users {
 		users[i] = e.user()
-		r.Claim(users[i], "c", never)
+		r.Claim(users[i], "c", 0, never)
 	}
 	keys := make([]string, len(users))
 	for i, u := range users {
@@ -681,4 +681,53 @@ func (p *proxy) restore() {
 	p.mu.Lock()
 	p.down = false
 	p.mu.Unlock()
+}
+
+// core-platform raises a user's generation when all their logins end. A socket
+// opened with an older token closes, at the latest at the next renewal; one of a
+// newer login stays.
+func TestASocketOfAnEndedLoginIsClosed(t *testing.T) {
+	e := newEnv(t)
+	r := e.registry("pod-a", e.addr, time.Minute)
+	ctx := context.Background()
+	u, other := e.user(), e.user()
+	t.Cleanup(func() { e.rdb.Del(ctx, generationKey(u), generationKey(other)) })
+	var lost []Loss
+	note := func(why Loss) { lost = append(lost, why) }
+	r.Claim(u, "old", 6, note)
+	r.Claim(other, "o", 0, never)
+	r.RenewAll(ctx)
+	if len(lost) != 0 {
+		t.Fatalf("closed for no reason: %v", lost)
+	}
+
+	e.rdb.Set(ctx, generationKey(u), 7, time.Minute)
+	r.RenewAll(ctx)
+	if len(lost) != 1 || lost[0] != LoginEnded {
+		t.Fatalf("lost %v, want LoginEnded once", lost)
+	}
+	if n := e.rdb.Exists(ctx, Key(u)).Val(); n != 0 {
+		t.Fatal("the entry must go too: core-platform would push offers to a closed socket")
+	}
+	if _, ok := r.Local(u); ok {
+		t.Fatal("the socket is still the user's socket")
+	}
+
+	// The same token again: refused at once, and it leaves no entry.
+	r.Claim(u, "again", 6, note)
+	if len(lost) != 2 || lost[1] != LoginEnded || e.rdb.Exists(ctx, Key(u)).Val() != 0 {
+		t.Fatalf("a reconnect with the old token: lost %v", lost)
+	}
+
+	r.Claim(u, "new", 7, never)
+	r.RenewAll(ctx)
+	if id, ok := r.Local(u); !ok || id != "new" {
+		t.Fatalf("the new login's socket is gone (%q, %v)", id, ok)
+	}
+
+	// An old socket must not end the entry of a newer one on another pod.
+	e.registry("pod-b", e.addr, time.Minute).Claim(u, "late", 6, func(Loss) {})
+	if got := e.rdb.Get(ctx, Key(u)).Val(); !strings.HasPrefix(got, "pod-a new ") {
+		t.Fatalf("entry %q, want the new login's", got)
+	}
 }

@@ -46,6 +46,11 @@ service LocationGatewayService {
   // in Redis and counts for all pods at once. If a pod does not answer, ask
   // another; repeat a stop until it is acknowledged.
   rpc SyncTripTracking(SyncTripTrackingRequest) returns (SyncTripTrackingResponse);
+
+  // Closes the socket of a user whose logins were ended: a ban, a new password,
+  // "log out everywhere". Goes to the pod in ws:conn:{user_id}. If the call is
+  // lost, the pod finds out from Redis (auth:gen:{user_id}) within 20 s.
+  rpc EndSession(EndSessionRequest) returns (EndSessionResponse);
 }
 
 // What happened to a push. An explicit status lets core-platform react without
@@ -209,5 +214,21 @@ message SyncTripTrackingResponse {
   // false: this trip was already stopped, so the start was refused. A call that
   // could not be saved fails with UNAVAILABLE instead; repeat it.
   bool acknowledged = 1;
+  string pod_id = 2;
+}
+
+// --- EndSession --------------------------------------------------------------
+
+message EndSessionRequest {
+  string user_id = 1;
+  // Of the logins that go on (claim "gen" of the access token). A socket of an
+  // older one is closed; the socket of somebody who has just logged in again
+  // stays, however late this call arrives.
+  int64 generation = 2;
+}
+
+message EndSessionResponse {
+  // DELIVERED: closed. OFFLINE: no socket here, or only one of a newer login.
+  DeliveryStatus status = 1;
   string pod_id = 2;
 }

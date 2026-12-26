@@ -1,6 +1,7 @@
 // Package rpc is the gateway's internal gRPC server (GRPC_PORT, 9090):
 // core-platform calls it to push ride offers and trip updates down a user's
-// socket, and to start and stop live tracking. The contract is
+// socket, to start and stop live tracking, and to close the socket of a user who
+// was logged out. The contract is
 // api/proto/dispatch/v1/dispatch.proto.
 //
 // It is not for the apps: Envoy never routes to it, and every call needs the
@@ -46,6 +47,7 @@ const (
 type Sockets interface {
 	Offer(ctx context.Context, driverID, offerID string, text []byte) (time.Time, error)
 	Send(userID string, text []byte) error
+	End(userID string, generation int64) error
 }
 
 // Tracking decides who sees a driver's live position (tracking.Tracker).
@@ -228,6 +230,18 @@ func (s *Server) SyncTripTracking(ctx context.Context, req *dispatchv1.SyncTripT
 	return &dispatchv1.SyncTripTrackingResponse{Acknowledged: done, PodId: s.opt.Pod}, nil
 }
 
+// EndSession closes a user's socket if it belongs to a login that was ended.
+func (s *Server) EndSession(_ context.Context, req *dispatchv1.EndSessionRequest) (*dispatchv1.EndSessionResponse, error) {
+	if !uuid.MatchString(req.GetUserId()) || req.GetGeneration() < 1 {
+		return nil, status.Error(codes.InvalidArgument, "user_id must be a UUID and generation at least 1")
+	}
+	st := dispatchv1.DeliveryStatus_DELIVERY_STATUS_DELIVERED
+	if err := s.opt.Sockets.End(req.GetUserId(), req.GetGeneration()); err != nil {
+		st = dispatchv1.DeliveryStatus_DELIVERY_STATUS_OFFLINE
+	}
+	return &dispatchv1.EndSessionResponse{Status: st, PodId: s.opt.Pod}, nil
+}
+
 // resultOf names a call's outcome for metrics and logs: the delivery status,
 // OK or REFUSED for tracking, else the gRPC error.
 func resultOf(resp any, err error) string {
@@ -272,6 +286,8 @@ func idsOf(req any) []any {
 	switch r := req.(type) {
 	case *dispatchv1.PushTripEventRequest:
 		add("user_id", r.GetTargetUserId())
+	case *dispatchv1.EndSessionRequest:
+		add("user_id", r.GetUserId())
 	case interface{ GetDriverId() string }:
 		add("user_id", r.GetDriverId())
 	}

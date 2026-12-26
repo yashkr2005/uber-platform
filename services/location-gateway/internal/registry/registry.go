@@ -27,6 +27,12 @@
 // in one Lua script). When a user reconnects through another pod, the old
 // socket's cleanup must not erase the new entry.
 //
+// The same script also looks whether the user's logins were ended since the
+// token was issued: core-platform notes the generation that goes on in
+// auth:gen:{<user id>}. The socket is then closed when it connects, or at the
+// next renewal at the latest. Normally core-platform's call EndSession closes
+// it at once; this is for the call that was lost.
+//
 // Redis being down never closes or refuses a socket. Sockets keep working,
 // and the failure is logged at most once per renewal period, not once per
 // socket. A Redis that restarted has forgotten everything, so each renewal
@@ -66,6 +72,12 @@ const (
 // Redis Cluster hash tag, so users spread over all shards.
 func Key(userID string) string { return "ws:conn:{" + userID + "}" }
 
+// generationKey is written by core-platform (auth/token/Sessions.java). The
+// same hash tag as Key: one script reads both.
+func generationKey(userID string) string { return "auth:gen:{" + userID + "}" }
+
+func keys(userID string) []string { return []string{Key(userID), generationKey(userID)} }
+
 // Pod returns the pod's address from the value of an entry.
 func Pod(value string) string {
 	pod, _, _ := strings.Cut(value, " ")
@@ -78,13 +90,22 @@ const (
 	extended     = 1 // the entry is ours; its TTL starts again
 	written      = 2 // there was no entry (new, Redis restarted, or expired in an outage)
 	tookOver     = 3 // the entry named an older socket; it now names ours
+	loginEnded   = 4 // the user was logged out everywhere since our token was issued
 )
 
 var (
-	// claim: ARGV[1] our value, ARGV[2] TTL in ms, ARGV[3] our claim time.
-	// An entry not in the three-field form counts as older.
+	// claim: KEYS[1] the entry, KEYS[2] the generation of logins that goes on.
+	// ARGV[1] our value, ARGV[2] TTL in ms, ARGV[3] our claim time, ARGV[4] our
+	// generation. An entry not in the three-field form counts as older.
 	claimScript = redis.NewScript(`
 local current = redis.call('GET', KEYS[1])
+local generation = tonumber(redis.call('GET', KEYS[2]) or '0')
+if generation and generation > tonumber(ARGV[4]) then
+  if current == ARGV[1] then
+    redis.call('DEL', KEYS[1])
+  end
+  return 4
+end
 if current == ARGV[1] then
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
   return 1
@@ -183,10 +204,21 @@ type Registry struct {
 }
 
 type entry struct {
-	connID   string
-	stamp    int64 // claim time, unix ms
-	replaced func()
+	connID     string
+	stamp      int64 // claim time, unix ms
+	generation int64 // of the login the socket belongs to
+	lost       func(Loss)
 }
+
+// Loss is why a socket is no longer its user's socket.
+type Loss int
+
+const (
+	// Replaced: the user opened a newer socket.
+	Replaced Loss = iota
+	// LoginEnded: the user was logged out everywhere.
+	LoginEnded
+)
 
 // New returns a Registry; call Run to renew its entries.
 func New(rdb *redis.Client, o Options) *Registry {
@@ -205,37 +237,41 @@ func New(rdb *redis.Client, o Options) *Registry {
 
 func (r *Registry) value(e entry) string { return fmt.Sprintf("%s %s %d", r.pod, e.connID, e.stamp) }
 
-func (r *Registry) claimArgs(e entry) []any { return []any{r.value(e), r.ttl.Milliseconds(), e.stamp} }
+func (r *Registry) claimArgs(e entry) []any {
+	return []any{r.value(e), r.ttl.Milliseconds(), e.stamp, e.generation}
+}
 
-// Claim records connID on this pod as the user's socket. replaced is
-// called (once, from any goroutine) when a newer socket of the same user
-// takes over: at once when it is on this pod, at the next renewal when it is
-// on another.
-func (r *Registry) Claim(userID, connID string, replaced func()) {
+// Claim records connID on this pod as the user's socket, opened with a token
+// of this generation. lost is called (once, from any goroutine) when a newer
+// socket of the same user takes over: at once when it is on this pod, at the
+// next renewal when it is on another. Also when the login was ended.
+func (r *Registry) Claim(userID, connID string, generation int64, lost func(Loss)) {
 	r.mu.Lock()
 	r.lastStamp = max(r.now().UnixMilli(), r.lastStamp+1)
-	mine := entry{connID: connID, stamp: r.lastStamp, replaced: replaced}
+	mine := entry{connID: connID, stamp: r.lastStamp, generation: generation, lost: lost}
 	old, had := r.local[userID]
 	r.local[userID] = mine
 	r.mu.Unlock()
 	if had && old.connID != connID {
-		old.replaced()
+		old.lost(Replaced)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	n, err := claimScript.Run(ctx, r.rdb, []string{Key(userID)}, r.claimArgs(mine)...).Int()
+	n, err := claimScript.Run(ctx, r.rdb, keys(userID), r.claimArgs(mine)...).Int()
 	switch {
 	case err != nil:
 		r.warn("write", err) // written at the next renewal
 	case n == newerHoldsIt: // the user connected again elsewhere while this handshake ran
-		r.drop(userID, mine)
+		r.drop(userID, mine, Replaced)
+	case n == loginEnded:
+		r.drop(userID, mine, LoginEnded)
 	}
 }
 
 // drop forgets e and closes its socket, unless it already ended or was
-// replaced on this pod (its replaced has then been called).
-func (r *Registry) drop(userID string, e entry) {
+// replaced on this pod (its lost has then been called).
+func (r *Registry) drop(userID string, e entry, why Loss) {
 	r.mu.Lock()
 	current, ok := r.local[userID]
 	ours := ok && current.connID == e.connID
@@ -244,7 +280,7 @@ func (r *Registry) drop(userID string, e entry) {
 	}
 	r.mu.Unlock()
 	if ours {
-		e.replaced()
+		e.lost(why)
 	}
 }
 
@@ -324,7 +360,7 @@ type claim struct {
 }
 
 // RenewAll renews every entry now and closes sockets that a newer socket
-// of the same user replaced on another pod. Run calls it; it is exported
+// of the same user replaced on another pod, or whose login was ended. Run calls it; it is exported
 // for tests.
 func (r *Registry) RenewAll(ctx context.Context) {
 	r.mu.Lock()
@@ -350,13 +386,13 @@ func (r *Registry) RenewAll(ctx context.Context) {
 
 	counts := map[int]int{}
 	var failed int
-	var replaced, wrote []claim
+	var replaced, ended, wrote []claim
 	for start := 0; start < len(all); start += r.batch {
 		batch := all[start:min(start+r.batch, len(all))]
 		batchCtx, cancel := context.WithTimeout(ctx, 4*callTimeout)
 		cmds, _ := r.rdb.Pipelined(batchCtx, func(p redis.Pipeliner) error {
 			for _, c := range batch {
-				claimScript.EvalSha(batchCtx, p, []string{Key(c.userID)}, r.claimArgs(c.entry)...)
+				claimScript.EvalSha(batchCtx, p, keys(c.userID), r.claimArgs(c.entry)...)
 			}
 			return nil
 		})
@@ -372,6 +408,8 @@ func (r *Registry) RenewAll(ctx context.Context) {
 				failed++
 			case n == newerHoldsIt:
 				replaced = append(replaced, c)
+			case n == loginEnded:
+				ended = append(ended, c)
 			case n == written || n == tookOver:
 				wrote = append(wrote, c)
 			}
@@ -382,7 +420,10 @@ func (r *Registry) RenewAll(ctx context.Context) {
 	}
 
 	for _, c := range replaced {
-		r.drop(c.userID, c.entry)
+		r.drop(c.userID, c.entry, Replaced)
+	}
+	for _, c := range ended {
+		r.drop(c.userID, c.entry, LoginEnded)
 	}
 	r.undoStale(ctx, wrote)
 	if failed > 0 {
@@ -393,7 +434,7 @@ func (r *Registry) RenewAll(ctx context.Context) {
 		cancel()
 	}
 	r.log.Debug("ws_registry_renewed", "extended", counts[extended], "written", counts[written],
-		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "failed", failed)
+		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "login_ended", counts[loginEnded], "failed", failed)
 }
 
 // undoStale deletes entries this renewal wrote for sockets that ended

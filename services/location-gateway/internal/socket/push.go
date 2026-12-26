@@ -7,7 +7,7 @@ import (
 )
 
 // What other services send down a user's socket: ride offers and trip updates
-// (internal/rpc) and the driver's live position for the rider
+// (internal/rpc), and the driver's live position for the rider
 // (internal/tracking).
 
 var (
@@ -60,6 +60,18 @@ func (h *Hub) Send(userID string, text []byte) error {
 		return ErrOffline
 	}
 	return c.queue(message{text: text})
+}
+
+// End closes the user's socket if its token belongs to a login of an older
+// generation: the user was logged out everywhere. A socket opened after that
+// stays, however late the message arrives.
+func (h *Hub) End(userID string, generation int64) error {
+	c := h.find(userID)
+	if c == nil || c.claims.Generation >= generation {
+		return ErrOffline
+	}
+	c.close(CodeLoginEnded, loginEndedReason)
+	return nil
 }
 
 // Offer shows a ride offer to a driver and returns when it was written to the

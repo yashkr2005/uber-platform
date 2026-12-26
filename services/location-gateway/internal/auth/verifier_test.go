@@ -135,6 +135,13 @@ func TestAValidTokenGivesItsClaims(t *testing.T) {
 	if c.UserID != userID || c.Role != "DRIVER" || c.CityID != "BLR" || time.Until(c.ExpiresAt) < 14*time.Minute {
 		t.Fatalf("claims %+v", c)
 	}
+	if c.Generation != 0 {
+		t.Fatalf("generation %d of a token that has none, want 0", c.Generation)
+	}
+	c, err = v.Verify(context.Background(), sign(t, k1, "k1", func(m jwt.MapClaims) { m["gen"] = 7 }))
+	if err != nil || c.Generation != 7 {
+		t.Fatalf("generation %d (%v), want 7", c.Generation, err)
+	}
 }
 
 func TestEveryBadTokenIsRefused(t *testing.T) {
@@ -252,8 +259,7 @@ func TestAFloodOfUnknownKeyIDsCausesAtMostOneFetch(t *testing.T) {
 func TestAFailedFetchKeepsTheOldKeysAndIsNotRetriedAtOnce(t *testing.T) {
 	k1, _ := keys(t)
 	ks := newKeyServer(t, jwkOf("k1", &k1.PublicKey))
-	v := newVerifier(t, ks, 300*time.Millisecond) // the last successful fetch ...
-	time.Sleep(350 * time.Millisecond)            // ... is now outside the gap
+	v := newVerifier(t, ks, time.Nanosecond) // the next fetch is allowed right away
 	ks.fail(http.StatusInternalServerError)
 	if err := v.Refresh(context.Background()); err == nil {
 		t.Fatal("a 500 must fail the refresh")
@@ -264,6 +270,7 @@ func TestAFailedFetchKeepsTheOldKeysAndIsNotRetriedAtOnce(t *testing.T) {
 
 	// The failed attempt starts the gap too, or every request with an
 	// unknown key ID would hit core-platform while it is failing.
+	v.cfg.MinFetchGap = time.Minute // longer than the rest of this test, however busy the machine is
 	unknown := sign(t, k1, "unknown")
 	hits := ks.hits.Load()
 	for i := 0; i < 50; i++ {

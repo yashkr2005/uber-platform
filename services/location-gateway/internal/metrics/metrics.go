@@ -27,11 +27,11 @@ var (
 		"UNAUTHENTICATED", "WEBSOCKET_REQUIRED", "GATEWAY_FULL", "HANDSHAKE_FAILED"}
 	messageResults = []string{"ack", "BAD_JSON", "UNKNOWN_TYPE", "FORBIDDEN", "INVALID_LOCATION", "IMPOSSIBLE_MOVE",
 		"NOT_ONLINE", "UNAVAILABLE"}
-	closeCodes   = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002"}
+	closeCodes   = []string{"none", "1000", "1001", "1002", "1003", "1007", "1008", "1009", "1011", "4001", "4002", "4003"}
 	registryOps  = []string{"write", "renew", "delete"}
 	kafkaResults = []string{"sent", "dropped", "failed"}
 	liveResults  = []string{"same_pod", "other_pod", "rider_offline", "failed"}
-	grpcMethods  = []string{"PushRideOffer", "PushTripEvent", "SyncTripTracking"}
+	grpcMethods  = []string{"PushRideOffer", "PushTripEvent", "SyncTripTracking", "EndSession"}
 	grpcResults  = []string{"DELIVERED", "OFFLINE", "BUFFER_FULL", "EXPIRED", "OK", "REFUSED", "UNAUTHENTICATED",
 		"INVALID_ARGUMENT", "FAILED_PRECONDITION", "DEADLINE_EXCEEDED", "CANCELLED", "UNAVAILABLE", "INTERNAL"}
 )

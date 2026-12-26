@@ -19,6 +19,8 @@
 //     means it is gone;
 //   - the socket closes when the access token expires (4001): the app
 //     reconnects with a fresh token, so a revoked user stays out;
+//   - it closes at once when the user is logged out everywhere: a ban, a new
+//     password (4003, see End);
 //   - one socket per user: a newer one replaces the older (4002), and the
 //     Registry records which pod holds it (Redis key ws:conn:{user id});
 //   - when the pod stops, the apps move to other pods one after the other
@@ -44,6 +46,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
 
 const (
@@ -67,7 +70,13 @@ const (
 	// one. The app must not reconnect on it: two phones signed in to one
 	// account would otherwise keep replacing each other.
 	CodeReplaced ws.StatusCode = 4002
+	// CodeLoginEnded closes the sockets of a user who was logged out everywhere.
+	// The app shows the login screen: reconnecting with the same token ends the
+	// same way.
+	CodeLoginEnded ws.StatusCode = 4003
 )
+
+const loginEndedReason = "this login was ended; log in again"
 
 // Verifier checks access tokens (auth.Verifier in production).
 type Verifier interface {
@@ -77,9 +86,9 @@ type Verifier interface {
 // Registry records which pod holds each user's socket (registry.Registry
 // in production; nil records nothing, and nothing can be pushed).
 type Registry interface {
-	// Claim makes connID the user's socket; replaced closes it when a
-	// newer socket of the same user takes over.
-	Claim(userID, connID string, replaced func())
+	// Claim makes connID the user's socket; lost closes it when a newer
+	// socket of the same user takes over, or the login was ended.
+	Claim(userID, connID string, generation int64, lost func(registry.Loss))
 	// Release forgets connID, leaving a newer socket's entry alone.
 	Release(userID, connID string)
 	// Local returns the user's current socket if it is on this pod.
@@ -256,7 +265,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Before the loops start, so Release (when the socket ends) always comes
 	// after Claim. A slow Redis delays the first frame by at most 500 ms.
 	if h.opt.Registry != nil {
-		h.opt.Registry.Claim(claims.UserID, c.id, func() {
+		h.opt.Registry.Claim(claims.UserID, c.id, claims.Generation, func(why registry.Loss) {
+			if why == registry.LoginEnded {
+				c.close(CodeLoginEnded, loginEndedReason)
+				return
+			}
 			c.close(CodeReplaced, "replaced by a newer connection for this account")
 		})
 	}

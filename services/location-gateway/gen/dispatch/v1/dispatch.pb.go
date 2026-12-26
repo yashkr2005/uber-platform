@@ -1101,6 +1101,114 @@ func (x *SyncTripTrackingResponse) GetPodId() string {
 	return ""
 }
 
+type EndSessionRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	UserId string                 `protobuf:"bytes,1,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	// Of the logins that go on (claim "gen" of the access token). A socket of an
+	// older one is closed; the socket of somebody who has just logged in again
+	// stays, however late this call arrives.
+	Generation    int64 `protobuf:"varint,2,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndSessionRequest) Reset() {
+	*x = EndSessionRequest{}
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndSessionRequest) ProtoMessage() {}
+
+func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndSessionRequest.ProtoReflect.Descriptor instead.
+func (*EndSessionRequest) Descriptor() ([]byte, []int) {
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *EndSessionRequest) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *EndSessionRequest) GetGeneration() int64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+type EndSessionResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// DELIVERED: closed. OFFLINE: no socket here, or only one of a newer login.
+	Status        DeliveryStatus `protobuf:"varint,1,opt,name=status,proto3,enum=dispatch.v1.DeliveryStatus" json:"status,omitempty"`
+	PodId         string         `protobuf:"bytes,2,opt,name=pod_id,json=podId,proto3" json:"pod_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndSessionResponse) Reset() {
+	*x = EndSessionResponse{}
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndSessionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndSessionResponse) ProtoMessage() {}
+
+func (x *EndSessionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndSessionResponse.ProtoReflect.Descriptor instead.
+func (*EndSessionResponse) Descriptor() ([]byte, []int) {
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *EndSessionResponse) GetStatus() DeliveryStatus {
+	if x != nil {
+		return x.Status
+	}
+	return DeliveryStatus_DELIVERY_STATUS_UNSPECIFIED
+}
+
+func (x *EndSessionResponse) GetPodId() string {
+	if x != nil {
+		return x.PodId
+	}
+	return ""
+}
+
 var File_dispatch_v1_dispatch_proto protoreflect.FileDescriptor
 
 const file_dispatch_v1_dispatch_proto_rawDesc = "" +
@@ -1172,6 +1280,14 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"\x06active\x18\x04 \x01(\bR\x06active\"U\n" +
 	"\x18SyncTripTrackingResponse\x12\"\n" +
 	"\facknowledged\x18\x01 \x01(\bR\facknowledged\x12\x15\n" +
+	"\x06pod_id\x18\x02 \x01(\tR\x05podId\"L\n" +
+	"\x11EndSessionRequest\x12\x17\n" +
+	"\auser_id\x18\x01 \x01(\tR\x06userId\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x02 \x01(\x03R\n" +
+	"generation\"`\n" +
+	"\x12EndSessionResponse\x123\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x1b.dispatch.v1.DeliveryStatusR\x06status\x12\x15\n" +
 	"\x06pod_id\x18\x02 \x01(\tR\x05podId*\xab\x01\n" +
 	"\x0eDeliveryStatus\x12\x1f\n" +
 	"\x1bDELIVERY_STATUS_UNSPECIFIED\x10\x00\x12\x1d\n" +
@@ -1187,11 +1303,13 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"\x0fRideCheckReason\x12!\n" +
 	"\x1dRIDE_CHECK_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bRIDE_CHECK_REASON_LONG_STOP\x10\x01\x12%\n" +
-	"!RIDE_CHECK_REASON_ROUTE_DEVIATION\x10\x022\xa9\x02\n" +
+	"!RIDE_CHECK_REASON_ROUTE_DEVIATION\x10\x022\xf8\x02\n" +
 	"\x16LocationGatewayService\x12V\n" +
 	"\rPushRideOffer\x12!.dispatch.v1.PushRideOfferRequest\x1a\".dispatch.v1.PushRideOfferResponse\x12V\n" +
 	"\rPushTripEvent\x12!.dispatch.v1.PushTripEventRequest\x1a\".dispatch.v1.PushTripEventResponse\x12_\n" +
-	"\x10SyncTripTracking\x12$.dispatch.v1.SyncTripTrackingRequest\x1a%.dispatch.v1.SyncTripTrackingResponseB\x86\x01\n" +
+	"\x10SyncTripTracking\x12$.dispatch.v1.SyncTripTrackingRequest\x1a%.dispatch.v1.SyncTripTrackingResponse\x12M\n" +
+	"\n" +
+	"EndSession\x12\x1e.dispatch.v1.EndSessionRequest\x1a\x1f.dispatch.v1.EndSessionResponseB\x86\x01\n" +
 	"\x19com.uber.grpc.dispatch.v1B\rDispatchProtoP\x01ZXgithub.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1;dispatchv1b\x06proto3"
 
 var (
@@ -1207,7 +1325,7 @@ func file_dispatch_v1_dispatch_proto_rawDescGZIP() []byte {
 }
 
 var file_dispatch_v1_dispatch_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_dispatch_v1_dispatch_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_dispatch_v1_dispatch_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_dispatch_v1_dispatch_proto_goTypes = []any{
 	(DeliveryStatus)(0),              // 0: dispatch.v1.DeliveryStatus
 	(CancelledBy)(0),                 // 1: dispatch.v1.CancelledBy
@@ -1224,12 +1342,14 @@ var file_dispatch_v1_dispatch_proto_goTypes = []any{
 	(*RideCheckAlert)(nil),           // 12: dispatch.v1.RideCheckAlert
 	(*SyncTripTrackingRequest)(nil),  // 13: dispatch.v1.SyncTripTrackingRequest
 	(*SyncTripTrackingResponse)(nil), // 14: dispatch.v1.SyncTripTrackingResponse
-	(*timestamppb.Timestamp)(nil),    // 15: google.protobuf.Timestamp
+	(*EndSessionRequest)(nil),        // 15: dispatch.v1.EndSessionRequest
+	(*EndSessionResponse)(nil),       // 16: dispatch.v1.EndSessionResponse
+	(*timestamppb.Timestamp)(nil),    // 17: google.protobuf.Timestamp
 }
 var file_dispatch_v1_dispatch_proto_depIdxs = []int32{
-	15, // 0: dispatch.v1.PushRideOfferRequest.expires_at:type_name -> google.protobuf.Timestamp
+	17, // 0: dispatch.v1.PushRideOfferRequest.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: dispatch.v1.PushRideOfferResponse.status:type_name -> dispatch.v1.DeliveryStatus
-	15, // 2: dispatch.v1.PushRideOfferResponse.delivered_at:type_name -> google.protobuf.Timestamp
+	17, // 2: dispatch.v1.PushRideOfferResponse.delivered_at:type_name -> google.protobuf.Timestamp
 	7,  // 3: dispatch.v1.PushTripEventRequest.driver_assigned:type_name -> dispatch.v1.DriverAssigned
 	8,  // 4: dispatch.v1.PushTripEventRequest.driver_arrived:type_name -> dispatch.v1.DriverArrived
 	9,  // 5: dispatch.v1.PushTripEventRequest.trip_started:type_name -> dispatch.v1.TripStarted
@@ -1237,21 +1357,24 @@ var file_dispatch_v1_dispatch_proto_depIdxs = []int32{
 	11, // 7: dispatch.v1.PushTripEventRequest.trip_cancelled:type_name -> dispatch.v1.TripCancelled
 	12, // 8: dispatch.v1.PushTripEventRequest.ride_check_alert:type_name -> dispatch.v1.RideCheckAlert
 	0,  // 9: dispatch.v1.PushTripEventResponse.status:type_name -> dispatch.v1.DeliveryStatus
-	15, // 10: dispatch.v1.DriverArrived.arrived_at:type_name -> google.protobuf.Timestamp
-	15, // 11: dispatch.v1.TripStarted.started_at:type_name -> google.protobuf.Timestamp
+	17, // 10: dispatch.v1.DriverArrived.arrived_at:type_name -> google.protobuf.Timestamp
+	17, // 11: dispatch.v1.TripStarted.started_at:type_name -> google.protobuf.Timestamp
 	1,  // 12: dispatch.v1.TripCancelled.cancelled_by:type_name -> dispatch.v1.CancelledBy
 	2,  // 13: dispatch.v1.RideCheckAlert.reason:type_name -> dispatch.v1.RideCheckReason
-	3,  // 14: dispatch.v1.LocationGatewayService.PushRideOffer:input_type -> dispatch.v1.PushRideOfferRequest
-	5,  // 15: dispatch.v1.LocationGatewayService.PushTripEvent:input_type -> dispatch.v1.PushTripEventRequest
-	13, // 16: dispatch.v1.LocationGatewayService.SyncTripTracking:input_type -> dispatch.v1.SyncTripTrackingRequest
-	4,  // 17: dispatch.v1.LocationGatewayService.PushRideOffer:output_type -> dispatch.v1.PushRideOfferResponse
-	6,  // 18: dispatch.v1.LocationGatewayService.PushTripEvent:output_type -> dispatch.v1.PushTripEventResponse
-	14, // 19: dispatch.v1.LocationGatewayService.SyncTripTracking:output_type -> dispatch.v1.SyncTripTrackingResponse
-	17, // [17:20] is the sub-list for method output_type
-	14, // [14:17] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	0,  // 14: dispatch.v1.EndSessionResponse.status:type_name -> dispatch.v1.DeliveryStatus
+	3,  // 15: dispatch.v1.LocationGatewayService.PushRideOffer:input_type -> dispatch.v1.PushRideOfferRequest
+	5,  // 16: dispatch.v1.LocationGatewayService.PushTripEvent:input_type -> dispatch.v1.PushTripEventRequest
+	13, // 17: dispatch.v1.LocationGatewayService.SyncTripTracking:input_type -> dispatch.v1.SyncTripTrackingRequest
+	15, // 18: dispatch.v1.LocationGatewayService.EndSession:input_type -> dispatch.v1.EndSessionRequest
+	4,  // 19: dispatch.v1.LocationGatewayService.PushRideOffer:output_type -> dispatch.v1.PushRideOfferResponse
+	6,  // 20: dispatch.v1.LocationGatewayService.PushTripEvent:output_type -> dispatch.v1.PushTripEventResponse
+	14, // 21: dispatch.v1.LocationGatewayService.SyncTripTracking:output_type -> dispatch.v1.SyncTripTrackingResponse
+	16, // 22: dispatch.v1.LocationGatewayService.EndSession:output_type -> dispatch.v1.EndSessionResponse
+	19, // [19:23] is the sub-list for method output_type
+	15, // [15:19] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_dispatch_v1_dispatch_proto_init() }
@@ -1273,7 +1396,7 @@ func file_dispatch_v1_dispatch_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dispatch_v1_dispatch_proto_rawDesc), len(file_dispatch_v1_dispatch_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   12,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

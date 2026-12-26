@@ -34,12 +34,14 @@ func TestCountersExistAtZeroBeforeAnythingHappens(t *testing.T) {
 		`gateway_ws_handshakes_total{result="GATEWAY_FULL"} 0`,
 		`gateway_ws_messages_total{result="ack"} 0`,
 		`gateway_ws_closed_total{code="4002"} 0`,
+		`gateway_ws_closed_total{code="4003"} 0`,
 		`gateway_registry_errors_total{operation="renew"} 0`,
 		`gateway_ws_frames_rate_limited_total 0`,
 		`gateway_ws_buffer_full_total 0`,
 		`gateway_tracking_positions_total{result="failed"} 0`,
 		`gateway_grpc_calls_total{method="PushRideOffer",result="UNAUTHENTICATED"} 0`,
 		`gateway_grpc_calls_total{method="SyncTripTracking",result="UNAVAILABLE"} 0`,
+		`gateway_grpc_calls_total{method="EndSession",result="DELIVERED"} 0`,
 	} {
 		has(t, body, line)
 	}

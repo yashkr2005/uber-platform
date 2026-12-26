@@ -1032,6 +1032,48 @@ func TestANewerSocketForTheSameAccountReplacesTheOlder(t *testing.T) {
 	}
 }
 
+// "Log out everywhere", a ban, a new password: core-platform calls End. A socket
+// that was opened with a newer token stays, however late the call arrives.
+func TestALoginThatWasEndedClosesTheSocket(t *testing.T) {
+	var rdb *redis.Client
+	e := setup(t, func(o *Options) {
+		rdb = withRegistry(t, o)
+		o.Verifier = fakeVerifier{"old": {UserID: driverID, Role: "DRIVER", CityID: "BLR", Generation: 3, ExpiresAt: time.Now().Add(time.Hour)},
+			"new": {UserID: driverID, Role: "DRIVER", CityID: "BLR", Generation: 4, ExpiresAt: time.Now().Add(time.Hour)}}
+	})
+	if err := e.hub.End(driverID, 4); !errors.Is(err, ErrOffline) {
+		t.Fatalf("nobody connected: %v", err)
+	}
+	phone := e.dial(t, "old")
+	acked(t, phone)
+	if err := e.hub.End(driverID, 3); !errors.Is(err, ErrOffline) {
+		t.Fatalf("a call that is older than the socket: %v", err)
+	}
+	if err := e.hub.End(driverID, 4); err != nil {
+		t.Fatal(err)
+	}
+	if got := phone.closed(); got != CodeLoginEnded {
+		t.Fatalf("close code %d, want 4003", got)
+	}
+	waitFor(t, "the entry to go", func() bool { return entry(rdb, driverID) == "" })
+
+	// The app that reconnects with the same token learns the same reason.
+	rdb.Set(context.Background(), "auth:gen:{"+driverID+"}", 4, time.Minute)
+	if got := e.dial(t, "old").closed(); got != CodeLoginEnded {
+		t.Fatalf("reconnected with the old token: close code %d, want 4003", got)
+	}
+	again := e.dial(t, "new")
+	acked(t, again)
+	waitFor(t, "the old sockets to end", func() bool { return e.hub.Count() == 1 })
+	if err := e.hub.End(driverID, 4); !errors.Is(err, ErrOffline) {
+		t.Fatalf("the new login's socket must stay: %v", err)
+	}
+	again.text(`{"type":"nonsense"}`)
+	if r := again.reply(); r["type"] != "error" {
+		t.Fatalf("the new login's socket does not answer: %v", r)
+	}
+}
+
 // slowRelease makes each Release take a while, so the test can tell
 // whether Shutdown waits for them.
 type slowRelease struct{ Registry }
@@ -1137,9 +1179,9 @@ func (s slowWriter) Write(p []byte) (int, error) {
 // slowClaim makes Claim take a while, as on a slow Redis.
 type slowClaim struct{ Registry }
 
-func (s slowClaim) Claim(userID, connID string, replaced func()) {
+func (s slowClaim) Claim(userID, connID string, generation int64, lost func(registry.Loss)) {
 	time.Sleep(100 * time.Millisecond)
-	s.Registry.Claim(userID, connID, replaced)
+	s.Registry.Claim(userID, connID, generation, lost)
 }
 
 // A socket that ends at once (the app closes right after the handshake)

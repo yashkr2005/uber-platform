@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -61,6 +62,13 @@ func (f *fakeSockets) Send(userID string, text []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.user, f.text = userID, string(text)
+	return f.err
+}
+
+func (f *fakeSockets) End(userID string, generation int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.user, f.text = userID, strconv.FormatInt(generation, 10)
 	return f.err
 }
 
@@ -169,8 +177,9 @@ func TestEveryCallNeedsTheToken(t *testing.T) {
 		_, err1 := e.client.PushRideOffer(ctx, anOffer(time.Now().Add(time.Minute)))
 		_, err2 := e.client.PushTripEvent(ctx, &dispatchv1.PushTripEventRequest{})
 		_, err3 := e.client.SyncTripTracking(ctx, &dispatchv1.SyncTripTrackingRequest{TripId: tripID, DriverId: driver, RiderId: rider, Active: true})
+		_, err4 := e.client.EndSession(ctx, &dispatchv1.EndSessionRequest{UserId: driver, Generation: 1})
 		cancel()
-		for _, err := range []error{err1, err2, err3} {
+		for _, err := range []error{err1, err2, err3, err4} {
 			if status.Code(err) != codes.Unauthenticated {
 				t.Errorf("token %s: %v", name, err)
 			}
@@ -180,12 +189,12 @@ func TestEveryCallNeedsTheToken(t *testing.T) {
 		t.Fatal("a call without the token did something")
 	}
 	if n := strings.Count(e.logs.String(), "grpc_token_rejected"); n != 1 {
-		t.Fatalf("%d log lines for 21 refused calls, want 1", n)
+		t.Fatalf("%d log lines for 28 refused calls, want 1", n)
 	}
 	if strings.Contains(e.logs.String(), token[:16]) {
 		t.Fatal("a token reached the logs")
 	}
-	if got := e.counted(); strings.Count(got, "=UNAUTHENTICATED") != 21 {
+	if got := e.counted(); strings.Count(got, "=UNAUTHENTICATED") != 28 {
 		t.Fatalf("counted %s", got)
 	}
 }
@@ -441,6 +450,33 @@ func TestTrackingStartsAndStops(t *testing.T) {
 		if _, err := call(r); status.Code(err) != codes.InvalidArgument || e.tracking.call != "" {
 			t.Errorf("%s: %v, called %q", name, err, e.tracking.call)
 		}
+	}
+}
+
+// --- ended logins --------------------------------------------------------------------
+
+func TestAnEndedLogin(t *testing.T) {
+	e := setup(t)
+	resp, err := e.client.EndSession(authed(t, 5*time.Second), &dispatchv1.EndSessionRequest{UserId: driver, Generation: 7})
+	if err != nil || resp.GetStatus() != dispatchv1.DeliveryStatus_DELIVERY_STATUS_DELIVERED || resp.GetPodId() != "gw-1" ||
+		e.sockets.user != driver || e.sockets.text != "7" {
+		t.Fatalf("%v %v, called with %q %q", resp, err, e.sockets.user, e.sockets.text)
+	}
+	e.sockets.err = socket.ErrOffline
+	resp, err = e.client.EndSession(authed(t, 5*time.Second), &dispatchv1.EndSessionRequest{UserId: driver, Generation: 7})
+	if err != nil || resp.GetStatus() != dispatchv1.DeliveryStatus_DELIVERY_STATUS_OFFLINE {
+		t.Fatalf("no socket here: %v %v", resp, err)
+	}
+	e.sockets.user = ""
+	for name, r := range map[string]*dispatchv1.EndSessionRequest{
+		"no user": {Generation: 7}, "no UUID": {UserId: "x} y", Generation: 7}, "no generation": {UserId: driver},
+	} {
+		if _, err := e.client.EndSession(authed(t, 5*time.Second), r); status.Code(err) != codes.InvalidArgument || e.sockets.user != "" {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if !strings.Contains(e.logs.String(), `"user_id":"`+driver+`"`) {
+		t.Error("the log must say whose socket it was")
 	}
 }
 

@@ -33,10 +33,13 @@ import (
 
 // Claims is what the gateway knows about the user on a socket.
 type Claims struct {
-	UserID    string
-	Role      string // RIDER, DRIVER or ADMIN
-	CityID    string
-	ExpiresAt time.Time
+	UserID string
+	Role   string // RIDER, DRIVER or ADMIN
+	CityID string
+	// Generation of the user's logins the token belongs to. Raised when all of
+	// them are ended (a ban, a new password): older tokens are then worthless.
+	Generation int64
+	ExpiresAt  time.Time
 }
 
 // Config names the key source and the values tokens must carry.
@@ -254,8 +257,9 @@ func parseKeySet(body []byte) (map[string]*rsa.PublicKey, error) {
 
 type accessClaims struct {
 	jwt.RegisteredClaims
-	Role   string `json:"role"`
-	CityID string `json:"city_id"`
+	Role       string `json:"role"`
+	CityID     string `json:"city_id"`
+	Generation int64  `json:"gen"` // missing in tokens from before it existed: 0
 }
 
 // Verify checks a token and returns its claims. The error wraps
@@ -293,10 +297,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 		return Claims{}, fmt.Errorf("%w: no valid city", ErrInvalidToken)
 	}
 	return Claims{
-		UserID:    claims.Subject,
-		Role:      claims.Role,
-		CityID:    claims.CityID,
-		ExpiresAt: claims.ExpiresAt.Time,
+		UserID:     claims.Subject,
+		Role:       claims.Role,
+		CityID:     claims.CityID,
+		Generation: claims.Generation,
+		ExpiresAt:  claims.ExpiresAt.Time,
 	}, nil
 }
 
