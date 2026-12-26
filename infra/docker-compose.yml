@@ -153,7 +153,7 @@ services:
         set -e
         KT="/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092"
         # topic              partitions  retention
-        # driver.location    12          2 h    (key: H3 res-8 cell)
+        # driver.location    12          2 h    (key: driver ID, so each driver's positions stay in order)
         # trip.events        12          7 d    (key: trip_id, written by the outbox relay)
         # trip.events.DLT    12          14 d   (same partition count as its source topic)
         # safety.alerts      12          30 d   (key: trip_id)
@@ -161,6 +161,11 @@ services:
         $$KT --create --if-not-exists --topic trip.events     --partitions 12 --replication-factor 1 --config retention.ms=604800000
         $$KT --create --if-not-exists --topic trip.events.DLT --partitions 12 --replication-factor 1 --config retention.ms=1209600000
         $$KT --create --if-not-exists --topic safety.alerts   --partitions 12 --replication-factor 1 --config retention.ms=2592000000
+        # Kafka deletes whole files, never the one being written, and starts a
+        # new one after 7 days by default: with little traffic, drivers' positions
+        # would stay for a week. 30-minute files make 2 h mean at most about 2.5 h.
+        # (--alter, so that topics created before this line get it too.)
+        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --alter --topic driver.location --add-config segment.ms=1800000
         echo "Kafka topics:"
         $$KT --list
     networks:

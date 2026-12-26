@@ -72,6 +72,8 @@ for t in driver.location trip.events trip.events.DLT safety.alerts; do
 done
 check "trip.events keeps 7 days and has 12 partitions" bash -c \
   "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic trip.events | grep -q 'PartitionCount: 12.*retention.ms=604800000'"
+check "driver.location forgets positions after 2 h (a new file every 30 min)" bash -c \
+  "docker exec uber-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic driver.location | grep 'PartitionCount: 12' | grep 'retention.ms=7200000' | grep -q 'segment.ms=1800000'"
 check "automatic topic creation is off" bash -c \
   "docker exec uber-kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all | grep -q 'auto.create.topics.enable=false'"
 
