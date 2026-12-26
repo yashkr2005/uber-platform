@@ -589,6 +589,101 @@ tests:
         alertname: PositionsLostForKafka
         exp_alerts: []
 
+  - name: LiveTrackingFailing fires
+    interval: 15s
+    input_series:
+      - series: 'gateway_tracking_positions_total{instance="g:1",result="failed"}'
+        values: '0+8x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LiveTrackingFailing
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "g:1" }
+            exp_annotations:
+              summary: "g:1 cannot pass drivers' positions on: riders do not see their car move"
+              action: "See live_tracking_failed in the gateway's log: Redis does not answer, or another pod lost its subscription"
+
+  - name: LiveTrackingFailing stays quiet for offline riders and the minute after a pod crashed
+    interval: 15s
+    input_series:
+      - series: 'gateway_tracking_positions_total{instance="g:1",result="rider_offline"}'
+        values: '0+100x40'
+      - series: 'gateway_tracking_positions_total{instance="g:1",result="failed"}'
+        values: '0x4 5 10 15 20x33'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LiveTrackingFailing
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: LiveTrackingFailing
+        exp_alerts: []
+      - eval_time: 4m15s
+        alertname: LiveTrackingFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: LiveTrackingFailing
+        exp_alerts: []
+
+  - name: GatewayCallsFailing fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="SyncTripTracking",result="UNAVAILABLE"}'
+        values: '0+2x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="INTERNAL"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayCallsFailing
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "g:1", method: "SyncTripTracking" }
+            exp_annotations:
+              summary: 'g:1 fails calls from core-platform (SyncTripTracking)'
+              action: "UNAVAILABLE: is uber-redis up? INTERNAL: see grpc_panicked in the gateway's log"
+
+  - name: GatewayCallsFailing stays quiet for drivers who are gone, slow or late
+    interval: 1m
+    input_series:
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="OFFLINE"}'
+        values: '0+50x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="EXPIRED"}'
+        values: '0+50x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="DEADLINE_EXCEEDED"}'
+        values: '0+50x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="INTERNAL"}'
+        values: '3x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayCallsFailing
+        exp_alerts: []
+
+  - name: GatewayCallsWithoutToken fires
+    interval: 1m
+    input_series:
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="UNAUTHENTICATED"}'
+        values: '0+1x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushTripEvent",result="UNAUTHENTICATED"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayCallsWithoutToken
+        exp_alerts:
+          - exp_labels: { severity: "critical", instance: "g:1" }
+            exp_annotations:
+              summary: 'g:1 refuses internal calls without the right token'
+              action: 'Is GATEWAY_GRPC_TOKEN the same in core-platform and the gateway? If yes, somebody else calls: see caller in the grpc_token_rejected log lines'
+
+  - name: GatewayCallsWithoutToken stays quiet when every call has the token
+    interval: 1m
+    input_series:
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="DELIVERED"}'
+        values: '0+500x20'
+      - series: 'gateway_grpc_calls_total{instance="g:1",method="PushRideOffer",result="UNAUTHENTICATED"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatewayCallsWithoutToken
+        exp_alerts: []
+
   - name: ManyImpossibleMoves fires
     interval: 1m
     input_series:

@@ -87,6 +87,8 @@ http_code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 check "admin reports LIVE" bash -c "curl -fsS http://localhost:9901/ready | grep -qx LIVE"
 check "unknown paths get 404 from Envoy itself" test "$(http_code http://localhost:8000/)" = 404
 check "/actuator is not reachable through the edge" test "$(http_code http://localhost:8000/actuator/health)" = 404
+check "the gateway's internal gRPC calls are not reachable through the edge" test \
+  "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/dispatch.v1.LocationGatewayService/SyncTripTracking)" = 404
 check "an /api/ call without an access token gets 401 UNAUTHENTICATED from Envoy" bash -c \
   "curl -s http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218 | grep -q '\"code\":\"UNAUTHENTICATED\"'"
 check "a forged access token gets 401 from Envoy" test \

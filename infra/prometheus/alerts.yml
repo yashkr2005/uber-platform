@@ -212,6 +212,35 @@ groups:
           summary: "{{ $labels.instance }} loses driver positions meant for Kafka ({{ $labels.result }})"
           action: "dropped: Kafka is down or too slow for longer than the buffer lasts. failed: see kafka_positions_failed in the gateway's log (topic missing?)"
 
+      # rider_offline is normal and not counted here. After a pod crashed its
+      # riders are looked for there for up to 60 s, and the 1 minute window
+      # shows that for 60 s more, hence the 3 minutes.
+      - alert: LiveTrackingFailing
+        expr: sum by (instance) (rate(gateway_tracking_positions_total{result="failed"}[1m])) > 0
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} cannot pass drivers' positions on: riders do not see their car move"
+          action: "See live_tracking_failed in the gateway's log: Redis does not answer, or another pod lost its subscription"
+
+      # Every such call is an offer nobody saw, or a stop that was not saved:
+      # the rider still sees the driver after the trip.
+      - alert: GatewayCallsFailing
+        expr: sum by (instance, method) (rate(gateway_grpc_calls_total{result=~"UNAVAILABLE|INTERNAL|other"}[2m])) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} fails calls from core-platform ({{ $labels.method }})"
+          action: "UNAVAILABLE: is uber-redis up? INTERNAL: see grpc_panicked in the gateway's log"
+
+      - alert: GatewayCallsWithoutToken
+        expr: sum by (instance) (rate(gateway_grpc_calls_total{result="UNAUTHENTICATED"}[2m])) > 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} refuses internal calls without the right token"
+          action: "Is GATEWAY_GRPC_TOKEN the same in core-platform and the gateway? If yes, somebody else calls: see caller in the grpc_token_rejected log lines"
+
       # A few drivers with fake GPS are normal; many at once are not cheats but
       # our fault: a broken app release, or Redis' clock.
       - alert: ManyImpossibleMoves
