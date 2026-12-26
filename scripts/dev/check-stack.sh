@@ -128,6 +128,23 @@ check "keeps its counters in its own Redis (redis-ratelimit), not the app's" \
 check "its Redis drops the soonest-expiring counters when full (volatile-ttl)" \
   bash -c "docker exec uber-redis-ratelimit redis-cli CONFIG GET maxmemory-policy | grep -qx volatile-ttl"
 
+echo "OSRM (routes on real roads; asked from inside the Envoy container)"
+if [[ -f "$ROOT/infra/osrm/data/map.osrm.properties" ]]; then
+  # The numbers are longitude,latitude; at most 1 km to the nearest road.
+  osrm_get() {
+    docker exec uber-envoy bash -c "exec 3<>/dev/tcp/osrm/5000 && printf 'GET /route/v1/driving/$1?overview=false&radiuses=1000;1000 HTTP/1.0\r\n\r\n' >&3 && timeout 2 cat <&3" | tail -1
+  }
+  osrm_km() { osrm_get "$1" | python3 -c 'import json, sys; print(round(json.load(sys.stdin)["routes"][0]["distance"] / 1000))'; }
+  check "uber-osrm is healthy" healthy uber-osrm
+  check "MG Road to the airport is 30 to 40 km by road" bash -c "(( $(osrm_km '77.5946,12.9716;77.7066,13.1989' || echo 0) / 10 == 3 ))"
+  check "a pickup in Delhi has no road nearby on this map" bash -c "grep -q NoSegment <<<'$(osrm_get '77.2090,28.6139;77.7066,13.1989')'"
+  check "its port is not published" test -z "$(docker port uber-osrm)"
+  # After the two routes above: OSRM logs every request, positions included, unless told not to.
+  check "it does not log where people go" bash -c "! docker logs uber-osrm 2>&1 | grep -q '/route/v1'"
+else
+  printf '  \033[33mSKIP\033[0m  no map yet: core-platform estimates distances (make osrm-map)\n'
+fi
+
 echo "Monitoring"
 M="$MONITOR_DB_PASSWORD"
 refuse "the exporters' database login cannot read a table" \

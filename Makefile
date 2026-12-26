@@ -1,12 +1,14 @@
 # Developer commands for the local stack. Run `make` to list them.
-COMPOSE := docker compose -f infra/docker-compose.yml
+COMPOSE_FILE_ONLY := docker compose -f infra/docker-compose.yml
+# OSRM starts only once its map exists (make osrm-map).
+COMPOSE := $(COMPOSE_FILE_ONLY) $(if $(wildcard infra/osrm/data/map.osrm.properties),--profile osrm)
 export PATH := $(PATH):$(HOME)/.docker/bin
 
 # Load POSTGRES_USER / POSTGRES_DB for the psql target (file is optional).
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password
+.PHONY: help env up osrm-map admin-create down ps logs check db-verify psql redis-cli sms-code reset core-test core-run proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -32,7 +34,7 @@ GATEWAY_DIR:= services/location-gateway
 GO_TOOLS   := go install $(BUF) && go install $(GEN_GO) && go install $(GEN_GO_GRPC)
 
 help: ## List the commands
-	@grep -E '^[a-z-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "} {printf "  make %-15s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*## ' Makefile | awk 'BEGIN {FS = ":.*## "} {printf "  make %-17s %s\n", $$1, $$2}'
 
 env: ## Create infra/.env, or add secrets it is missing (never changes existing ones)
 	@scripts/dev/ensure-env.sh
@@ -46,11 +48,14 @@ up: env ## Start everything and wait until it is healthy
 	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | awk '/^Kafka topics:/ {t = ""; next} !/^WARNING/ {t = t "  " $$0 "\n"} END {printf "%s", t}'
 	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"
 
+osrm-map: ## Build the road map of Bengaluru for OSRM, once (546 MB download, about 7 minutes)
+	@infra/osrm/setup-osrm.sh
+
 down: ## Stop everything (Postgres and Kafka data is kept)
 	@# rm -v also deletes the throwaway volumes the Kafka/Redis images declare,
 	@# which a plain `down` would leave behind on every restart.
-	$(COMPOSE) rm -fsv
-	$(COMPOSE) down
+	$(COMPOSE_FILE_ONLY) --profile osrm rm -fsv
+	$(COMPOSE_FILE_ONLY) --profile osrm down
 
 ps: ## Show containers and their health
 	$(COMPOSE) ps -a
@@ -149,5 +154,5 @@ gateway-call: ## Call the gateway like core-platform does: RPC=SyncTripTracking 
 
 reset: ## DELETE all local Postgres and Kafka data, then start fresh
 	@read -p "Delete ALL local Postgres and Kafka data? [y/N] " a; [ "$$a" = y ] || { echo "Cancelled."; exit 1; }
-	$(COMPOSE) down -v
+	$(COMPOSE_FILE_ONLY) --profile osrm down -v
 	$(MAKE) up

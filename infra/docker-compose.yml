@@ -191,18 +191,36 @@ services:
       - uber-net
 
   # ---------------------------------------------------------------------------
-  # 6. OSRM (Self-Hosted Shortest-Path Routing Engine)
-  # Started via profile so docker compose up doesn't crash before map data exists
+  # 6. OSRM: distance and time on real roads, from OpenStreetMap data of
+  # Bengaluru (built once with `make osrm-map`). Behind a profile, because it
+  # cannot start without its map; `make up` starts it as soon as the map exists.
+  # No port is published: only core-platform asks it, over uber-net. It has no
+  # login and answers anybody who reaches it.
   # ---------------------------------------------------------------------------
   osrm:
-    image: ghcr.io/project-osrm/osrm-backend:v5.27.1
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
     container_name: uber-osrm
     profiles: ["osrm"]
-    ports:
-      - "127.0.0.1:5000:5000"
     volumes:
-      - ./osrm/data:/data
-    command: osrm-routed --algorithm mld /data/map.osrm
+      - ./osrm/data:/data:ro
+    # MLD: a new map is ready in minutes, not hours as with CH. Idle connections
+    # live longer here (60 s) than in core-platform's client (30 s): the side
+    # that closes must be the client, or a request meets a closing connection.
+    command: osrm-routed --algorithm mld --keepalive-timeout 60 /data/map.osrm
+    environment:
+      DISABLE_ACCESS_LOGGING: "1"       # otherwise it logs where every trip starts and ends
+    user: "65534:65534"                 # nobody: it only reads the map
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m                     # the map takes about 280 MB
+    healthcheck:
+      # A real route in the city: a started server with a wrong map is not healthy.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5000 && printf 'GET /route/v1/driving/77.5946,12.9716;77.7066,13.1989?overview=false&radiuses=1000;1000 HTTP/1.0\\r\\n\\r\\n' >&3 && timeout 2 cat <&3 | grep -q '\"code\":\"Ok\"'"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
     networks:
       - uber-net
 
