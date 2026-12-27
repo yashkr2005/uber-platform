@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–22 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–23 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
@@ -159,6 +159,8 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 23: Safety, tracing, service goals
 
+**Done** on 27 December 2026. How it works is in the README: [safety](../README.md#safety-comubersafety), [tracing](../README.md#tracing-comubercommontracing-internaltracing), [service goals](../README.md#service-goals).
+
 **Built**
 - **RideCheck:** leaving the route, a long stop, a possible crash. Each must last a moment before it counts, so a traffic light is no emergency. The rider is asked, ops gets an alert.
 - **Fraud signals:** the same rider and driver again and again, trips that do not move, routes that do not fit the map. They flag a case for a person and block nobody by themselves.
@@ -171,6 +173,21 @@ A day is finished only when all of this is true. If something does not fit, it i
 **Done when**
 - Recorded rides, normal and dangerous, are played back: all dangerous ones are found, no normal one is flagged.
 - One trace shows a ride from the tap to the payment.
+
+**Shown by**
+- `RidePlaybackIT`: 480 normal rides (red lights, traffic jams, detours, bad GPS, dropped phones), nobody asked; 360 dangerous ones, all found.
+- A load test with 2,000 rides at once and 300,000 positions: exactly the 40 rides in trouble were found.
+- `RideTraceIT`, and a real ride through Envoy: one trace over three programs and Kafka, without a name, number, place or user ID in it.
+- Jaeger, OSRM and the app stopped, Postgres and Kafka frozen, during rides and at the moment of a crash: no case lost, no ride disturbed.
+
+**Found on the way**
+- One wrong position started the five minutes of a long stop again: 24 of 60 such rides were found late or never. Now a car has moved when three positions in a row say so.
+- A pothole just before a deploy or an outage of Kafka looked like a crash, because nothing came after it. Now Redis is asked whether the phone has said something since.
+- Envoy would have written addresses of clients, their programs and whole URLs into the traces, and an app could have decided what is recorded by sending a trace header. Both are stopped at the edge and tested.
+- A driver whose ride ended while everybody's state was being renewed (once a minute) was written down as busy again, and got no ride until the next minute. Found by running all integration tests in reverse order; built on Day 17.
+- The search for a driver was measured only from the moment it began. How late it began, the part a rider notices when pods are missing, was not in any number.
+
+**Left out, because it needs a paid service:** real masked calls. The stand-in connects nobody and does not start in production.
 
 ## Day 24: Hardening and security tests
 

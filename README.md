@@ -29,7 +29,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
   audit log)                                   called by core-platform, answers with
                                                signed webhooks through Envoy
 
- Jaeger collects traces from both services (OTLP).
+ Jaeger collects traces from Envoy and both services (OTLP).
  Prometheus collects metrics from every box above; Grafana draws them and
  Alertmanager mails when something is wrong.
 ```
@@ -61,6 +61,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
 | `ledger_transactions` / `ledger_entries` | Money movement | Double-entry: every transaction must balance (deferred constraint trigger); rows are immutable; idempotency key prevents double charges |
 | `reconciliations`, `reconciliation_differences`, `payment_statements` | The nightly comparison of trips, books and provider | One report per day; every difference with what was expected and what was found |
 | `trip_ratings`, `rating_totals` | Stars after a ride | Each side once per trip; 1 to 5 |
+| `safety_cases` | Rides somebody was asked about, and signs of fraud | One open case per ride and kind; where it happened is deleted 90 days after the case was closed |
 | `outbox_events` | Events waiting to be published | Numbered in the order they were written (`seq`); partial index on pending rows only; `published_at` required exactly when published; kept 7 days |
 
 IDs are UUIDv7 (time-ordered), which keeps B-tree inserts fast and lets a trip ID be used to find its partition.
@@ -155,7 +156,7 @@ All ports are bound to `127.0.0.1` only:
 ## Secrets
 
 - Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password, the token core-platform presents to location-gateway, the key that signs prices, the key ride PINs are calculated from, the API key and the webhook secret of the payment provider, the password of the read replica), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
-- `infra/.env.example` documents the variables with a placeholder value. Those for real messages (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `BREVO_SMTP_LOGIN`, `BREVO_SMTP_KEY`, `MAIL_FROM`) may stay empty: both services are free, and without them everything works on this machine alone.
+- `infra/.env.example` documents the variables with a placeholder value. Those for real messages (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `BREVO_SMTP_LOGIN`, `BREVO_SMTP_KEY`, `MAIL_FROM`) may stay empty: both services are free, and without them everything works on this machine alone. `SAFETY_OPS_MAIL` is who gets a mail when a ride needs a person.
 - Every push is searched for secrets, in the files and in the whole history (see [CI](#checks-on-every-push-githubworkflows)).
 - Docker Compose refuses to start if a required variable is missing.
 
@@ -348,7 +349,7 @@ without a driver
 
 ## Events (`com.uber.common.outbox`, `com.uber.common.kafka`)
 
-Every change of a trip is an event in the Kafka topic `trip.events`. The news for the phones and the payments read it; safety will.
+Every change of a trip is an event in the Kafka topic `trip.events`. The news for the phones, the payments and the search for [signs of fraud](#safety-comubersafety) read it.
 
 ```
 key 01a2b30e-…   {"type":"DriverAssigned","event_id":"…","trip_id":"01a2b30e-…","version":1,"status":"DRIVER_ASSIGNED","at_ms":1798300410578,
@@ -372,6 +373,71 @@ key 01a2b30e-…   {"type":"DriverAssigned","event_id":"…","trip_id":"01a2b30e
 | OSRM | drivers are chosen by estimated driving time |
 
 In that drill, one after the other within three minutes, 40 riders and 30 drivers finished 815 rides. Afterwards no driver and no rider had been on two trips at once, no driver was left busy without a trip, and Kafka held all 4,195 events, in order.
+
+## Safety (`com.uber.safety`)
+
+Every position of a car with a passenger is looked at (Kafka topic `driver.location`, `RideWatch` and `RideMonitor`). When something is not as it should be, the rider's phone asks "Is everything all right?". If the rider does not say yes, a person looks.
+
+| Noticed | When exactly | Rider has |
+|---|---|---|
+| Possible crash | an impact of 4 g while driving, felt by the driver's phone, and then the car stands for 45 s or the phone falls silent for 60 s | 30 s |
+| Left the way | a minute away from the line on the map, and from where the car is now the way is much longer than before, and a minute later longer still | 2 min |
+| Long stop | 5 minutes within 60 m, but not near the destination | 2 min |
+| Driver's phone silent | nothing for 5 minutes during the ride | 2 min |
+
+- **No alarm at first sight.** A red light, a traffic jam, a better way than the map's, a phone that falls down, a position that is wrong by a whole street: none of them is an emergency, and an alarm that cries wolf is switched off by the people who get it. Where a car stands is the average of several positions, and it has moved when three in a row say so.
+- **The definition of done was a playback:** 480 normal rides (red lights, jams, detours, bad GPS, dropped phones) and 360 dangerous ones through the same code as live positions. No normal one was asked about, all dangerous ones were found. The first version missed or was late for 24 of 60 long stops, because one wrong position started the five minutes again; the playback showed it.
+- **Answers:** `POST /api/v1/trips/{id}/ride-check` with `OK` or `HELP`. The button for help works at any time and for both sides. After "all is well" the same question is not asked again for 15 minutes.
+- **For the people who look:** a mail without names (`SAFETY_OPS_MAIL`), an event in `safety.alerts`, the alert `UrgentCaseWaits` when nobody comes within 2 minutes. `GET /api/v1/admin/safety/cases` lists the waiting ones, urgent first. Names and numbers are a request of their own (`POST …/contacts`), and that is written to the audit log.
+- **Signs of fraud** in finished trips (`TripSignals`): the same two people four times a day, a trip that did not move, one that ended far from its destination, one faster than a car. Honest people do all of this too, so each opens a case for a person and **nobody is blocked by a program**.
+- **Works without its neighbours:** without OSRM only "left the way" is not checked. A pod that takes over the cars of another reads the last ten minutes of their positions again, so a stop that began before is not forgotten. If Kafka was away, nobody is asked because of our silence: Redis knows whether the phone has said something since.
+- **Measured:** 2,000 rides at once with 300,000 positions, 40 of them in trouble: all 40 found, nobody else asked, although OSRM could not keep up. One pod read 7,600 positions a second, as many as 30,000 cars with a passenger send.
+- **It forgets.** Positions stay in Kafka for 2 hours, and the place of a closed case is deleted after 90 days.
+
+### Calls without real numbers (`com.uber.call`)
+
+`POST /api/v1/trips/{id}/call` gives rider and driver a number to reach each other that shows neither real one, from the moment a driver has accepted until the ride is over. Services that connect such calls cost money, so a stand-in answers here. Its numbers begin with +91 0, which no phone in India has, and the app refuses to start with it unless development integrations are allowed.
+
+## Tracing (`com.uber.common.tracing`, `internal/tracing`)
+
+One ride is one trace in Jaeger (http://localhost:16686), from the tap to the payment, through Envoy, Java, gRPC, Go and Kafka:
+
+```
+      0 ms   33 ms  envoy-edge        POST booking
+      5 ms   27 ms    core-platform     http post /api/v1/trips
+     35 ms   91 ms      core-platform     look for a driver
+     99 ms   27 ms        core-platform     dispatch.v1.LocationGatewayService/PushRideOffer
+    121 ms    1 ms          location-gateway  PushRideOffer
+    144 ms    4 ms      core-platform     trip DRIVER_ASSIGNED          the driver has said yes (link to that tap)
+    193 ms   21 ms        core-platform     trip-push reads trip.events   from Kafka, and on to the rider's phone
+    588 ms    4 ms      core-platform     trip COMPLETED
+    664 ms   88 ms        core-platform     payments reads trip.events
+   1531 ms   83 ms          core-platform     payment provider submit
+   1984 ms   12 ms          core-platform     payment charge succeeded
+```
+
+A real one, shortened: it has 64 steps, and the driver was a program that answers at once.
+
+- **How it holds together over minutes:** the booking saves its place in the trace (`traceparent`) with the trip. Each later step, each event in the outbox, each Kafka record and each order to the payment provider continues there, whichever pod does it. A tap of the driver has a trace of its own, with a link to it.
+- **One place decides.** Envoy begins every trace and says whether it is recorded (`sampling_percentage` in `envoy.yaml`: all of them here, a few percent in production). Everything behind it follows. Trace headers an app sends are thrown away: otherwise it could switch recording on for a flood, or put strangers' requests into one trace.
+- **No personal data:** a span holds the kind of step, its result, its times and the ID of the trip. No user IDs, names, numbers, places, PINs, addresses or URLs. Envoy and the libraries would write some of them by themselves; what they add is overwritten or cut, and tests look for it.
+- **Logs and traces belong together:** the lines of both services have the same `trace_id`, and Envoy's span has the `request_id`.
+- **Nothing waits for Jaeger.** If it is away, spans are lost and nothing else.
+
+## Service goals
+
+What people can count on, measured over 30 days. The rest is the error budget.
+
+| Way through the app | Goal | Bad is |
+|---|---|---|
+| Login, sign-up, codes | 99.5 % | an error on our side, counted at Envoy, so also when nobody is there to answer |
+| Booking | 99.5 % | an error on our side, or an answer after more than 1 s |
+| Dispatch | 99 % | nobody looked for a driver within 1 s after it was due |
+| Live position | 99.5 % | a position that was not taken or not passed on; a socket we could not open |
+| Payment | 99 % | not decided (paid or declined) within a minute |
+
+- **Alerts on how fast the budget is used up,** not on single errors: 2 % of it in an hour, or 5 % in six, wakes somebody (`ServiceGoalBurnsFast`); 10 % in three days is a mail without hurry (`ServiceGoalBurnsSlowly`). Each looks at a long and a short window together, so it ends soon after the trouble does, and at least 10 failures are needed, so that one failed test call at night is not "100 % of all bookings".
+- Dashboard 11 shows how much of each budget the last 7 days have used (Prometheus keeps no more here).
 
 ## Drivers (`com.uber.driver`, `com.uber.admin`)
 
@@ -597,9 +663,10 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Retries of API calls:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
 - **Untrusted clients:** every client is treated as external: its `x-envoy-*` headers (e.g. a longer timeout) are stripped and a faked `X-Forwarded-For` is ignored. Paths are cleaned before routing (`/api/../actuator` → 404), header names with underscores are refused, headers must arrive within 10 s, and open connections are capped at 60,000.
 - **Request IDs:** the app's `X-Request-Id` is kept if it is 1–64 letters, digits or `. _ : -` (the same rule as core-platform), refused with 400 otherwise, and created as a UUID when missing. It is returned on every answer, so Envoy's and core-platform's log lines always share one `request_id`.
+- **Traces begin here,** see [Tracing](#tracing-comubercommontracing-internaltracing). By default Envoy would decide from the request ID whether to record a request and write that decision into the ID; both are switched off, because the ID comes from the app.
 - **Access log:** one JSON line per request with the same field names as core-platform, plus `upstream_cluster`, `upstream_host`, `upstream_attempts`, `response_flags` (`RL` rate limited, `UO` overflow, `UT` timeout, `UH` no healthy backend, `NR` no route) and `edge_rejected` (which edge rule refused the request). Never the query string, headers or body.
 
-`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose, refuse connections, and serve a test JWKS), the rate limit service with its own Redis, and two client addresses in front, and checks every rule above: tokens that are missing, forged, expired, for another audience or issuer, or unsigned; the per-user and per-address global limits; 300 simultaneous requests against the circuit breaker; a login flood that must not slow logged-in calls; fail-open with the rate limit service stopped; retries while a pod refuses connections, and that pod being ejected; a pod answering 500 that keeps its share; a token in the URL being refused; and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
+`make edge-verify` (`scripts/edge/`) runs this exact file in a real Envoy, with three stub pods behind it (they can be slow, fail on purpose, refuse connections, and serve a test JWKS), the rate limit service with its own Redis, Jaeger, and two client addresses in front, and checks every rule above: forged trace headers; what a span may hold; tokens that are missing, forged, expired, for another audience or issuer, or unsigned; the per-user and per-address global limits; 300 simultaneous requests against the circuit breaker; a login flood that must not slow logged-in calls; fail-open with the rate limit service and Jaeger stopped; retries while a pod refuses connections, and that pod being ejected; a pod answering 500 that keeps its share; a token in the URL being refused; and a WebSocket kept silent for 20 s. `make check` also confirms the running Envoy is healthy and has these rules loaded.
 
 ## Database tests
 
@@ -635,16 +702,16 @@ GitHub runs these for every push to `main` and every pull request; the two scans
  Postgres, PgBouncer, 2x Redis, Kafka (through exporters)
         │  every 15 s
         ▼
-   Prometheus ──► Grafana   (10 dashboards, http://localhost:3000)
+   Prometheus ──► Grafana   (12 dashboards, http://localhost:3000)
         │  a rule is true for long enough
         ▼
    Alertmanager ──► Mailpit (mail inbox, http://localhost:8025)
 ```
 
-- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes, 10 Payments and history. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
-- **Alerts:** 53 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back, books that do not fit, payments that hang, a provider that disagrees, trips nobody charged, a read replica that is not used. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes, 10 Payments and history, 11 Service goals, 12 Safety. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
+- **Alerts:** 58 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back, books that do not fit, payments that hang, a provider that disagrees, trips nobody charged, a read replica that is not used, a safety case nobody looks at, rides nobody watches over, no table for the trips of the next months, and the two for the [service goals](#service-goals). Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
 - **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
-- **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; three metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
+- **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; four metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
 - **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
 - **Not public:** all metrics are on internal ports Envoy never routes to, and the four web pages are bound to 127.0.0.1. Prometheus, Alertmanager and Mailpit have no login, so a shared environment must put one in front.
 - **Alert mail stays here:** Mailpit catches mail and delivers none. For real notifications, change the receiver in `infra/alertmanager/alertmanager.yml`.
@@ -664,7 +731,7 @@ scripts/security/          scan for known vulnerabilities
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
-                           httpx, server, auth, socket, registry, location, kafka, tracking, rpc, metrics), gen/ holds the generated gRPC code
+                           httpx, server, auth, socket, registry, location, kafka, tracking, rpc, tracing, metrics), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 api/testdata/              examples both services are tested with: a driver position, points and their hexagons
 ```
@@ -695,7 +762,7 @@ api/testdata/              examples both services are tested with: a driver posi
 | 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, live position, trip state after a reconnect, silent drivers, support; repairs within seconds after a restart of Redis; four alerts | Done |
 | 21 | Codes by SMS and email over Kafka without their content in it, two free channels with spare providers; forgotten password, my account, deletion, every login ended at once, second factor for admins, blocking users; six alerts | Done |
 | 22 | Payments: one charge per trip whatever is repeated, signed webhooks, ledger with tax and platform fee, refunds, cancellation fees, nightly reconciliation, a simulated provider; trip history, receipts and earnings from a read replica, ratings; nine alerts | Done |
-| 23 | Safety checks and fraud signals, tracing across all services, service goals with alerts | Planned |
+| 23 | Safety: crashes, long stops, wrong ways and silent phones noticed from the driver's positions, the rider asked, then a person; signs of fraud; calls without real numbers; one ride is one trace through Envoy, Java, Go and Kafka; service goals; five alerts | Done |
 | 24 | Hardening: images, mTLS and TLS, least rights for every login, key rotation, security tests for every endpoint | Planned |
 | 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
 
