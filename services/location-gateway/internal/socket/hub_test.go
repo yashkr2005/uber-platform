@@ -810,13 +810,14 @@ func TestFramesFromManySourcesNeverInterleave(t *testing.T) {
 	c := e.dial(t, "driver-token")
 	const n = 200
 	window := make(chan struct{}, 8)
-	go func() {
+	var app sync.WaitGroup
+	app.Go(func() {
 		for i := 1; i <= n; i++ {
 			window <- struct{}{}
 			c.frame(ws.NewTextFrame([]byte(locationMsg(i, 12.97, 77.59))))
 			c.frame(ws.NewPingFrame([]byte(fmt.Sprintf("p%d", i))))
 		}
-	}()
+	})
 	acks := 0
 	for acks < n {
 		f, err := c.next()
@@ -836,6 +837,7 @@ func TestFramesFromManySourcesNeverInterleave(t *testing.T) {
 			t.Fatalf("unexpected %v %q", f.Header.OpCode, f.Payload)
 		}
 	}
+	app.Wait() // its last ping comes after the last ack: only then may the test hang up
 }
 
 // The HTTP server's read/write timeouts (10 s in production) must not end
