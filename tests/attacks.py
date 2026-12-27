@@ -61,7 +61,7 @@ def main():
                         "-drivers", str(riders), "-riders", str(BOTS), env=bed.keys())
         (pathlib.Path(bed.folder.name) / "tokens").write_text(tokens)
         started = []
-        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", "60s", "-for", f"{o.seconds + 20}s",
+        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", "150s", "-for", f"{o.seconds + 20}s",
                   log=lambda line: started.append(line))
         while not any(line.startswith("measuring") for line in started):
             assert bed.phones.poll() is None, started
@@ -89,7 +89,7 @@ def main():
         check(f"a booking takes {times['book']['p50_ms']:.0f} ms, 95 of 100 at most {times['book']['p95_ms']:.0f} ms (goal: under a second)", "" if times["book"]["p95_ms"] < 1000 else "too slow")
         bed.books(riders_saw)
         print("\nCPUs in use during the attack: " + ", ".join(f"{name} {cpus:.2f}" for name, (cpus, _) in sorted(used.items(), key=lambda x: -x[1][0])))
-        print(f"The attackers' program runs on the same computer. It kept {100 * pace.share():.0f} % of its speed")
+        print(f"The attackers' program runs on the same computer: {pace.computer()}. It kept {100 * pace.share():.0f} % of its speed")
     print(f"\n\033[31m{len(failed)} problems.\033[0m" if failed else "\n\033[32mThe attackers got nothing, and nobody who rides noticed them.\033[0m")
     sys.exit(bool(failed))
 

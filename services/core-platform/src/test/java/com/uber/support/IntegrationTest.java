@@ -419,6 +419,11 @@ public abstract class IntegrationTest {
         }
     }
 
+    /** Log lines without their times: whoever looks for the latitude 12.955 in them also finds it in 18:17:12.955. */
+    protected static String withoutTimes(String log) {
+        return log.replaceAll("\\d\\d:\\d\\d:\\d\\d\\.\\d+", "");
+    }
+
     /** Fails on purpose, to check what a client sees when something breaks. */
     @TestComponent
     @RestController

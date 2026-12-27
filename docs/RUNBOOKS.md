@@ -181,7 +181,7 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 ### CoreRefusingRequests
 
 **Means:** core-platform answers later than 1 s and therefore takes fewer requests at a time; the rest get a 503 `OVERLOADED` with "try again in 1 s" (3 to 10 s for new rides). Without that it would take on more than it can finish, and fall over. The app is protecting itself, so do not switch it off.
-**Look:** `kind`: `new_rides` (prices and bookings) are refused first, so that rides that are going on get to their end. That also happens when the search for drivers is more than 2 s late (`dispatch_overdue_seconds`, dashboard trips); then look at [the search](#driversearchslow) first. `rides` as well: it is serious. `logins` have separate places, so an attack on them does not stop rides. Then as in [CoreLatencyHigh](#corelatencyhigh). Memory: `docker stats --no-stream uber-core-platform`.
+**Look:** `kind`: `new_rides` (prices and bookings) are refused first, so that rides that are going on get to their end. That also happens when the search for drivers is more than 2 s late (`dispatch_overdue_seconds`, dashboard trips); then look at [the search](#dispatchoverdue) first. `rides` as well: it is serious. `logins` have separate places, so an attack on them does not stop rides. Then as in [CoreLatencyHigh](#corelatencyhigh). Memory: `docker stats --no-stream uber-core-platform`.
 **Do:** remove what is slow. If nothing is: more pods. The limit rises again by itself.
 
 ### LogLinesLost
@@ -402,7 +402,7 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 
 **Means:** one pod holds over 85 % of the phones it has memory for. A full one refuses new ones, and Envoy tries another.
 **Look:** dashboard location-gateway: all pods, or one? Many phones after an outage come back at once and spread out again.
-**Do:** more pods. Or more memory for this one, together with its limit: `GATEWAY_MEMORY` and `GATEWAY_SOCKETS` (48 KB for each phone and 48 MB for itself; it does not start with more than fits).
+**Do:** more pods. Or more memory for this one, together with its limit: `GATEWAY_MEMORY` and `GATEWAY_SOCKETS` (52 KB for each phone and 48 MB for itself; it does not start with more than fits).
 
 ### GatewayNoSigningKeys
 

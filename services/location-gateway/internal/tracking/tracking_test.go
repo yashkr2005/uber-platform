@@ -17,6 +17,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging/logtest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
 
@@ -400,7 +401,7 @@ func TestAPodThatDoesNotListenIsCountedAndLoggedOnce(t *testing.T) {
 	if n := strings.Count(e.logs.String(), "live_tracking_failed"); n != 1 {
 		t.Fatalf("%d log lines for 3 failures, want 1", n)
 	}
-	if strings.Contains(e.logs.String(), "12.9716") || strings.Contains(e.logs.String(), "77.5946") {
+	if logs := logtest.WithoutTimes(e.logs.String()); strings.Contains(logs, "12.9716") || strings.Contains(logs, "77.5946") {
 		t.Fatal("a position reached the logs")
 	}
 }

@@ -6,6 +6,7 @@
 
 Python standard library only; Java's own program "jfr" reads the file, in a container.
 """
+import datetime
 import json
 import pathlib
 import re
@@ -44,13 +45,24 @@ def table(title, counts, many=14):
 
 
 def show(file):
-    threads, parts, ours, leaves = {}, {}, {}, {}
-    for event in events(file, "jdk.ThreadCPULoad"):
+    threads, parts, ours, leaves, minutes = {}, {}, {}, {}, {}
+    loads, samples = events(file, "jdk.ThreadCPULoad"), events(file, "jdk.ExecutionSample")
+    at = lambda event: datetime.datetime.fromisoformat(event["values"]["startTime"][:26].rstrip("Z") + "+00:00").timestamp()  # noqa: E731
+    begin, end = min(map(at, loads)), max(map(at, loads))
+    for event in loads:
+        values, compiles = event["values"], re.search(THREADS[0][1], (event["values"].get("eventThread") or {}).get("osName") or "")
+        minute = minutes.setdefault(int((at(event) - begin) // 60), [0, 0])
+        minute[not compiles] += values["user"] + values["system"]
+    print("\nHow much of core-platform's CPU time Java needs to compile it, minute by minute since the start")
+    print("  " + "  ".join(f"{100 * c / ((c + o) or 1):.0f} %" for _, (c, o) in sorted(minutes.items())))
+    middle = (begin + end) / 2   # the tables are about a program that has been running for a while
+    loads, samples = [e for e in loads if at(e) > middle], [e for e in samples if at(e) > middle]
+    for event in loads:
         values = event["values"]
         name = (values.get("eventThread") or {}).get("osName") or (values.get("eventThread") or {}).get("javaName") or "?"
         group = next((g for g, pattern in THREADS if re.search(pattern, name)), "others: " + re.sub(r"[-#]?\d+", "", name))
         threads[group] = threads.get(group, 0) + values["user"] + values["system"]
-    for event in events(file, "jdk.ExecutionSample"):
+    for event in samples:
         frames = [f'{f["method"]["type"]["name"]}.{f["method"]["name"]}'.replace("/", ".") for f in ((event["values"].get("stackTrace") or {}).get("frames") or [])]
         if not frames:
             continue
@@ -59,7 +71,7 @@ def show(file):
         leaves[frames[0]] = leaves.get(frames[0], 0) + 1
         mine = next((f for f in frames if f.startswith("com.uber.") and "Filter" not in f and "RequestLimit" not in f and "$$" not in f), "none of our methods (web server, filters, libraries)")
         ours[mine] = ours.get(mine, 0) + 1
-    print("\nWhat core-platform used its CPU time for")
+    print("\nWhat core-platform used its CPU time for, in the second half of the test")
     table("by thread, everything included", threads)
     table("requests and jobs, by the library that did the work", parts)
     table("the same, by our method that asked for it", ours, 20)

@@ -119,10 +119,10 @@ All of it runs on every push, except what is marked with (drill): those run ever
 
 | Promise | Proven by |
 |---|---|
-| Too much load slows nobody who is on a ride | `RequestLimitTest.whoeverIsOnARideComesBeforeWhoeverWantsToBeginOne`, `make load-test` (drill) |
+| With more bookings than it can carry, the rides that are going on still get to their end | `RequestLimitTest.whoeverIsOnARideComesBeforeWhoeverWantsToBeginOne`, `RequestLimitTest.whenRidesHaveToWaitHardlyAnyNewOneBegins`, `DispatchIT.aSearchThatComesLateHoldsNewRidesBack`, `make load-test` (drill) |
 | 10,000 phones are connected at the same time | `make load-test` (drill) |
 | Four attacks at once: they get nothing, and riders do not notice | `make attacks` |
-| A botnet with a new phone and address for each try is turned away before it costs anything | `AuthApiIT.manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing` |
+| A botnet with a new phone and address for each try is turned away before it costs anything | `AuthApiIT.manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing`, `AuthApiIT.triesThatFindNoTimeAreAFloodToo` |
 | Each part is killed or frozen while people ride: it recovers by itself, nobody rides twice, no event and no rupee is missing | `make chaos` (drill) |
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |

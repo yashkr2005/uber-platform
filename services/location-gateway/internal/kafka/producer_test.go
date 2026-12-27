@@ -22,6 +22,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging/logtest"
 )
 
 // Tests run against a fake Kafka inside the test (kfake), or against a real
@@ -389,7 +390,7 @@ func TestAMissingTopicIsCountedAndLoggedOnce(t *testing.T) {
 	}
 	waitFor(t, "Kafka's refusal", func() bool { return e.counts.get(failed) == 100 })
 	closeWithin(p, time.Second)
-	logs := e.logs.String()
+	logs := logtest.WithoutTimes(e.logs.String())
 	if n := strings.Count(logs, "kafka_positions_failed"); n != 1 || !strings.Contains(logs, "UNKNOWN_TOPIC") {
 		t.Fatalf("%d log lines, want 1 with the reason: %s", n, logs)
 	}

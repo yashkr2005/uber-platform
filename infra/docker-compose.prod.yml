@@ -136,7 +136,7 @@ services:
       GATEWAY_GRPC_TOKEN: ${GATEWAY_GRPC_TOKEN}
       GATEWAY_GRPC_TOKEN_BEFORE: ${GATEWAY_GRPC_TOKEN_BEFORE:-}
       OTLP_TRACES_ADDR: jaeger:4317
-      WS_MAX_CONNECTIONS: ${GATEWAY_SOCKETS:-4000}   # they must fit into the memory below: 48 KB each and 48 MB for itself, or it does not start
+      WS_MAX_CONNECTIONS: ${GATEWAY_SOCKETS:-4000}   # they must fit into the memory below: 52 KB each and 48 MB for itself, or it does not start
     volumes: ["tls_location_gateway:/tls:ro"]
     stop_grace_period: 45s              # sends the phones to other pods first (5 s + 30 s), then the last positions to Kafka
     mem_limit: ${GATEWAY_MEMORY:-256m}

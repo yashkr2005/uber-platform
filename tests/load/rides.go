@@ -429,7 +429,10 @@ func (m *market) run(ctx context.Context, o options, address func(int) addrOf) e
 		sleep(ctx, 200*time.Millisecond)
 	}
 	fmt.Printf("warm-up: %s\n", o.warm)
-	m.arrive(ctx, people, o.rate, o.warm)
+	for step := range 4 { // a few at first: a crowd that meets a program that has just started is another test (chaos)
+		m.arrive(ctx, people, o.rate*float64(step+1)/5, o.warm/8)
+	}
+	m.arrive(ctx, people, o.rate, o.warm/2)
 	enough, over := context.WithCancel(ctx)
 	defer over()
 	go func() {

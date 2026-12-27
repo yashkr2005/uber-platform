@@ -199,7 +199,7 @@ class SafetyIT extends IntegrationTest {
         assertThat(road.events(caseId)).containsExactly("RiderAsked", "CaseClosed");
         String event = jdbc.queryForObject("SELECT payload::text FROM outbox_events WHERE aggregate_id = ? ORDER BY seq LIMIT 1", String.class, caseId);
         assertThat(event).as("no place and no person in Kafka").contains("LONG_STOP").doesNotContain("12.9", "77.6", rider.id().toString(), driver.id().toString());
-        assertThat(log.getAll()).doesNotContain("12.955", "77.61", "Asha", "Ravi");
+        assertThat(withoutTimes(log.getAll())).doesNotContain("12.955", "77.61", "Asha", "Ravi");
     }
 
     /** What a monitor remembers is lost with its pod. The next one reads the last minutes again. */
@@ -401,7 +401,7 @@ class SafetyIT extends IntegrationTest {
         is(api.post("/api/v1/admin/safety/cases/" + UuidV7.next() + "/contacts", admin.token(), Map.of()), 404, "CASE_NOT_FOUND");
         assertThat(jdbc.queryForList("SELECT action || coalesce(' ' || (details->>'outcome') || ': ' || (details->>'note'), '') FROM admin_audit_log WHERE admin_id = ? ORDER BY audit_id",
                 String.class, admin.id())).containsExactly("SAFETY_CONTACTS_SEEN", "SAFETY_CASE_CLOSED HELPED: called, flat tyre");
-        assertThat(log.getAll()).doesNotContain(rider.phone(), driver.phone(), "12.955", "flat tyre");
+        assertThat(withoutTimes(log.getAll())).doesNotContain(rider.phone(), driver.phone(), "12.955", "flat tyre");
     }
 
     /** No trace, no change. */

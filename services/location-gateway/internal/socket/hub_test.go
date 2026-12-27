@@ -27,6 +27,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging/logtest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
 
@@ -313,7 +314,7 @@ func TestADriverSendsALocationAndGetsAnAck(t *testing.T) {
 	if !strings.Contains(e.logs.String(), `"http_status":101`) {
 		t.Fatal("the handshake is not in the access log")
 	}
-	if strings.Contains(e.logs.String(), "12.9716") {
+	if strings.Contains(logtest.WithoutTimes(e.logs.String()), "12.9716") {
 		t.Fatal("a driver's position reached the logs")
 	}
 }

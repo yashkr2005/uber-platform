@@ -40,7 +40,7 @@ class RouteApiIT extends IntegrationTest {
         for (String lat : new String[]{"NaN", "91", "Infinity", "abc", "", "1e999"}) {
             assertThat(api.get(path(lat.isEmpty() ? "" : lat, "77.5946", "13.1989", "77.7066"), token).status()).as(lat).isEqualTo(400);
         }
-        assertThat(output.getAll()).as("where people go is nobody's business").doesNotContain("12.9716", "77.5946", "28.6139");
+        assertThat(withoutTimes(output.getAll())).as("where people go is nobody's business").doesNotContain("12.9716", "77.5946", "28.6139");
     }
 
     private static String path(String fromLat, String fromLng, String toLat, String toLng) {

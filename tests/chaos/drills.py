@@ -143,7 +143,7 @@ def main():
                 check(f"{name}: meanwhile people can {step}", "" if counts[step] >= 0.4 * expected else f"{counts[step]} in {seconds} s instead of about {expected:.0f}")
         print()
         bed.books(results, waiting=180)
-        print(f"\nThe computer kept {100 * pace.share():.0f} % of its speed" + ("; on a rested one the times above are shorter" if pace.share() < 0.7 else ""))
+        print(f"\n{pace.computer()}. It kept {100 * pace.share():.0f} % of its speed" + ("; on a rested one the times above are shorter" if pace.share() < 0.7 else ""))
         for what, n in sorted(results["counts"].items(), key=lambda x: -x[1])[:25]:
             print(f"  {n:6} {what}")
     print(f"\n\033[31m{len(failed)} problems.\033[0m" if failed else "\n\033[32mWhatever broke, nobody lost a ride or a rupee.\033[0m")

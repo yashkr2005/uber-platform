@@ -71,7 +71,7 @@ def rides(o):
             "nearly as many rides end as begin": done >= 0.8 * min(booked, o.rate),
             f"{WISHED} bookings a second": booked >= WISHED,
         }
-        print(f"\n  The computer kept {100 * share:.0f} % of its speed." + ("" if valid(share) else " Its times say something about the computer, not about the platform: the goals are not judged."))
+        print(f"\n  {pace.computer()}. It kept {100 * share:.0f} % of its speed." + ("" if valid(share) else " Its times say something about the computer, not about the platform: the goals are not judged."))
         for goal, met in goals.items() if valid(share) else ():
             print(f"  {'reached' if met else 'MISSED ':8} {goal}")
         print()
@@ -85,7 +85,7 @@ def sockets(o):
     many = o.sockets
     names, room = ["location-gateway", "envoy", "redis"], {}
     if many > 4000:   # more than production allows for one gateway: give it what it asks for
-        room = {"gateway": f"{(48 + many * 48 // 1024) * 5 // 4}m", "envoy": f"{(200 + many * 90 // 1024) * 5 // 4}m"}
+        room = {"gateway": f"{(48 + many * 52 // 1024) * 5 // 4}m", "envoy": f"{(200 + many * 100 // 1024) * 5 // 4}m"}
     with Testbed(many // 2, many - many // 2, stop=MONITORING, sockets=many, **room) as bed, Pace() as pace:
         empty = Usage(*names).start().stop()
         results, used = measured(bed, [*names, "load-phones"], "sockets", "-drivers", str(many // 2), "-riders", str(many - many // 2),
@@ -97,7 +97,7 @@ def sockets(o):
         check(f"{many} phones were connected all the time, and none was cut off", "" if not lost else {k: n for k, n in results["counts"].items() if k.startswith("socket")})
         ack = results["times"]["position to ack"]
         print(f"  {ack['per_second']:.0f} positions a second; half were confirmed within {ack['p50_ms']:.0f} ms, 99 of 100 within {ack['p99_ms']:.0f} ms"
-              f"\n  The computer kept {100 * pace.share():.0f} % of its speed." + ("" if valid(pace.share()) else " The times are not valid, the memory is."))
+              f"\n  {pace.computer()}. It kept {100 * pace.share():.0f} % of its speed." + ("" if valid(pace.share()) else " The times are not valid, the memory is."))
         return {"kind": "sockets", "sockets": many, "speed_kept": pace.share(), "times": results["times"], "problems": results["counts"], "kb_per_phone": each,
                 "cpus": {n: c for n, (c, _) in used.items()}, "memory_mb": {n: m / 2**20 for n, (_, m) in used.items()}}
 
@@ -113,7 +113,7 @@ def main():
     options.add_argument("--riders", type=int)
     options.add_argument("--sockets", type=int, help="only connect so many phones, and look at the memory")
     options.add_argument("--open", type=int, default=100, help="phones that connect per second, with --sockets")
-    options.add_argument("--warm", type=int, default=75, help="seconds before measuring: Java compiles its busiest code first")
+    options.add_argument("--warm", type=int, default=240, help="seconds before measuring, with more and more bookings: a Java program that has just started spends almost half of its CPU time on compiling itself")
     options.add_argument("--seconds", type=int, default=45)
     options.add_argument("--traces", action="store_true", help="Jaeger stays on")
     options.add_argument("--json", help="file for the numbers")

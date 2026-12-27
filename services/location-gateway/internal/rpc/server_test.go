@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"math"
 	"net"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +28,7 @@ import (
 
 	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging/logtest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracing"
 )
@@ -280,7 +280,7 @@ func TestAnOfferReachesTheDriversApp(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s...", e.sockets.text, want)
 	}
 	// The log says which offer went where, not whose address it was.
-	logs := e.logs.String()
+	logs := logtest.WithoutTimes(e.logs.String())
 	if !strings.Contains(logs, `"grpc_call_completed"`) || !strings.Contains(logs, tripID) || !strings.Contains(logs, driver) ||
 		!strings.Contains(logs, `"result":"DELIVERED"`) {
 		t.Fatalf("log: %s", logs)
@@ -402,8 +402,6 @@ func TestBadOffersAreRefused(t *testing.T) {
 
 // --- trip updates ------------------------------------------------------------------
 
-var timestamps = regexp.MustCompile(`"@timestamp":"[^"]*"`)
-
 func TestEveryTripEventReachesTheApp(t *testing.T) {
 	at := timestamppb.New(time.UnixMilli(1798254935994))
 	head := `,"event_id":"` + offerID + `","trip_id":"` + tripID + `"`
@@ -448,8 +446,7 @@ func TestEveryTripEventReachesTheApp(t *testing.T) {
 		if e.sockets.user != rider || e.sockets.text != tc.want {
 			t.Errorf("for %s:\ngot  %s\nwant %s", e.sockets.user, e.sockets.text, tc.want)
 		}
-		// Without the timestamps: one in a thousand has "4821" among its nanoseconds.
-		if logs := timestamps.ReplaceAllString(e.logs.String(), ""); strings.Contains(logs, "4821") || strings.Contains(logs, "Ravi") {
+		if logs := logtest.WithoutTimes(e.logs.String()); strings.Contains(logs, "4821") || strings.Contains(logs, "Ravi") {
 			t.Fatal("the PIN or the driver's name reached the logs")
 		}
 	}

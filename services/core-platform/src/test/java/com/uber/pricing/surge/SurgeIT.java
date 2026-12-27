@@ -229,7 +229,7 @@ class SurgeIT extends IntegrationTest {
         awaitSeen(List.of(drivers.get(2)));
         await(() -> positions("unreadable") - unreadable == broken.size() + 1 && positions("old") - old == 2);
         assertThat(seen()).containsOnlyKeys(drivers.get(2).toString());
-        assertThat(log.getAll()).contains("surge_positions_unreadable").doesNotContain("12.9716", "77.5946", drivers.get(2).toString());
+        assertThat(withoutTimes(log.getAll())).contains("surge_positions_unreadable").doesNotContain("12.9716", "77.5946", drivers.get(2).toString());
     }
 
     /** After an outage of hours nobody works through hours of positions first. */

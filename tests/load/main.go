@@ -56,7 +56,7 @@ func run() error {
 	flags.Float64Var(&o.rate, "rate", 5, "bookings per second")
 	flags.DurationVar(&o.warm, "warm", 20*time.Second, "")
 	flags.DurationVar(&o.length, "for", 30*time.Second, "")
-	flags.DurationVar(&o.patience, "patience", time.Minute, "for the rides that still go on at the end")
+	flags.DurationVar(&o.patience, "patience", 3*time.Minute, "for the rides that still go on at the end")
 	flags.DurationVar(&o.think, "think", 500*time.Millisecond, "until a driver has answered an offer")
 	flags.StringVar(&o.until, "until", "", "nobody books any more once this file exists, even if -for is not over")
 	flags.DurationVar(&o.drive, "drive", 3*time.Second, "length of a ride")

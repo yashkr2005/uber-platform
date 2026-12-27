@@ -144,7 +144,7 @@ func Load(getenv func(string) string) (Config, error) {
 // What a full pod needs, measured with 10,000 phones (make load-test).
 const (
 	memoryForItself = 48 << 20
-	memoryPerSocket = 48 << 10
+	memoryPerSocket = 52 << 10
 )
 
 // checkMemory refuses a limit of sockets that the container has no room for.

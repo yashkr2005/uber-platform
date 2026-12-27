@@ -67,9 +67,9 @@ class Testbed:
                                  "  location-gateway:\n    environment:\n      OTLP_TRACES_ADDR: !reset null\n")
         if ours and self.profile:
             files.append(pathlib.Path(self.folder.name) / "profile.yml")
-            # It begins when the app runs and people are on their way. As arguments, not in JAVA_TOOL_OPTIONS:
+            # As arguments, not in JAVA_TOOL_OPTIONS:
             # the health check is a Java program too, and wrote its own recording over this one.
-            files[-1].write_text(f'services:\n  core-platform:\n    volumes: ["{self.folder.name}:/out"]\n    command: ["-XX:StartFlightRecording=delay=100s,settings=profile,dumponexit=true,filename=/out/core.jfr", '
+            files[-1].write_text(f'services:\n  core-platform:\n    volumes: ["{self.folder.name}:/out"]\n    command: ["-XX:StartFlightRecording=delay=5s,settings=profile,dumponexit=true,filename=/out/core.jfr", '
                                  '"-XX:FlightRecorderOptions=repository=/out,stackdepth=200", "com.uber.CorePlatformApplication"]\n')
         profiles = ["stand-ins"] + (["osrm"] if (ROOT / "infra/osrm/data/map.osrm.properties").exists() else [])
         return docker("compose", *(w for f in files for w in ("-f", str(ROOT / f))), *(w for p in profiles for w in ("--profile", p)), *words,
@@ -324,6 +324,14 @@ class Pace:
     def __exit__(self, *_):
         self.going = False
         self.thread.join()
+
+    def computer(self):
+        """Times mean little without it: GitHub's machines are not all the same, and the slower ones need half as long again."""
+        try:
+            name = next(line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
+        except (OSError, StopIteration):
+            name = run("sysctl", "-n", "machdep.cpu.brand_string")[1].strip() or "unknown"
+        return f"{os.cpu_count()} CPUs ({name}), each {self.best / 1e6:.0f} million steps a second while all of them work"
 
     def share(self):
         """1.0: as fast all the time as it can be with all CPUs at work; the slowest tenth of the time counts"""

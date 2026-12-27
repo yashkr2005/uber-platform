@@ -31,6 +31,7 @@ import (
 
 	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging/logtest"
 )
 
 type syncBuffer struct {
@@ -625,8 +626,8 @@ func TestATripAcrossTwoPods(t *testing.T) {
 	wantMetrics(t, bodyOf(t, pod2.Admin, "/metrics"), `gateway_grpc_calls_total{method="SyncTripTracking",result="OK"} 2`)
 	for _, g := range []*gateway{pod1, pod2} {
 		for _, secret := range []string{"4821", "12.97", serviceToken} {
-			if strings.Contains(g.out.String(), secret) {
-				t.Fatalf("%q reached the logs", secret)
+			if logs := logtest.WithoutTimes(g.out.String()); strings.Contains(logs, secret) {
+				t.Fatalf("%q reached the logs: %s", secret, logs)
 			}
 		}
 	}

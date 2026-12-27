@@ -145,7 +145,8 @@ func TestTheSocketsMustFitIntoTheMemory(t *testing.T) {
 		{256, "", false},
 		{256, "4000", true},
 		{256, "4500", false},
-		{1024, "20000", true},
+		{1024, "20000", false},
+		{1100, "20000", true},
 		{32, "1", false},
 	} {
 		containerMemory = func() int64 { return c.memoryMB << 20 }
