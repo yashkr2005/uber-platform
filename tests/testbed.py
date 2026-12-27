@@ -48,7 +48,7 @@ class Testbed:
         sockets: how many one gateway takes, if not what production allows;
         memory: core, gateway, envoy, e.g. gateway="1g"; without it, what production has"""
         self.drivers, self.riders, self.stopped = drivers, riders, [f"uber-{name}" for name in stop]
-        self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-", ignore_cleanup_errors=True)
+        self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-")
         self.env = {"STAND_INS": "yes", "TESTBED": self.folder.name, "TESTBED_JAVA": java, **{f"{name.upper()}_MEMORY": size for name, size in memory.items()}}
         self.phones, self.captcha, self.profile = None, captcha, os.environ.get("PROFILE") == "yes"
         if sockets:
@@ -119,7 +119,10 @@ class Testbed:
         sql(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)", ENV["POSTGRES_DB"])
         for name in self.stopped:
             run("docker", "start", name)
-        self.folder.cleanup()
+        try:
+            self.folder.cleanup()
+        except OSError:   # on Linux, files of the containers belong to root (and macOS' Python 3.9 has no ignore_cleanup_errors)
+            pass
 
     def services(self, ours=True):
         self.compose("up", "-d", "--wait", "--no-deps", "pgbouncer", "core-platform", ours=ours)
