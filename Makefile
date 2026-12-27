@@ -61,7 +61,9 @@ up: env ## Start everything and wait until it is healthy
 	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"
 
 images: ## Build the images of core-platform and location-gateway (small, no shell, no rights)
-	$(PROD) build
+	@# Without the attestations (when and where it was built) the same content is the same image, and
+	@# prod-up restarts only what has changed. A variable, because older Compose has no setting for it.
+	BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build
 
 prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins)
 	@# The services started from source (make core-run, make gateway-run) have the same names.

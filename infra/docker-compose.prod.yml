@@ -64,7 +64,7 @@ services:
   core-platform:
     image: ${IMAGES:-uber}/core-platform:${VERSION:-local}
     container_name: uber-core-platform
-    build: { context: .., dockerfile: services/core-platform/Dockerfile, provenance: false }   # else every build is a "new" image and restarts it
+    build: { context: .., dockerfile: services/core-platform/Dockerfile }
     <<: *ours
     depends_on:
       certs: { condition: service_completed_successfully }
@@ -118,7 +118,7 @@ services:
   location-gateway:
     image: ${IMAGES:-uber}/location-gateway:${VERSION:-local}
     container_name: uber-location-gateway
-    build: { context: .., dockerfile: services/location-gateway/Dockerfile, provenance: false }   # else every build is a "new" image and restarts it
+    build: { context: .., dockerfile: services/location-gateway/Dockerfile }
     <<: *ours
     depends_on:
       certs: { condition: service_completed_successfully }
