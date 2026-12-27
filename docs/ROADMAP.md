@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–21 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–22 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
@@ -11,7 +11,7 @@ Days 1–21 are done (see [Progress](../README.md#progress)). The rest was plann
 | [19](#day-19-booking-trips-events) | Booking, trips, events (done) | quotes (18) |
 | [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state (done) | trips (19), drivers and routes (17) |
 | [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security (done) | – |
-| [22](#day-22-payments-ledger-history) | Payments, ledger, history | trip events (19) |
+| [22](#day-22-payments-ledger-history) | Payments, ledger, history (done) | trip events (19) |
 | [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals | the whole trip (19–22) |
 | [24](#day-24-hardening-and-security-tests) | Hardening and security tests | every endpoint (17–23) |
 | [25](#day-25-load-attacks-chaos-release) | Load, attacks, chaos, release | the hardened system (24) |
@@ -130,6 +130,8 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 22: Payments, ledger, history
 
+**Done** on 27 December 2026. How it works is in the README: [payments](../README.md#payments-comuberpayment), [history](../README.md#history-receipts-earnings-comubercommondbreadreplica).
+
 **Built**
 - **Payments** started by the trip's event: one charge per trip, whatever is repeated. A simulated payment provider that answers late, twice, wrongly or not at all.
 - **Webhooks:** signature checked on the raw body, older than 5 minutes refused, each one processed once.
@@ -143,6 +145,17 @@ A day is finished only when all of this is true. If something does not fit, it i
 **Done when**
 - Every message and every webhook delivered three times and out of order: one charge, and all accounts add up to zero.
 - With the replica stopped, history still works.
+
+**Shown by**
+- `PaymentsIT` and a load test with 2,000 trips, every event and every webhook three times in random order: 2,000 charges, sum of all accounts zero.
+- The app killed while the provider worked, the provider stopped, Postgres and Kafka frozen, the replica stopped: each trip paid once, history kept working.
+
+**Found on the way**
+- After an outage of the provider that lasted longer than a few seconds, no payment would have been sent again until a restart: the worker looked at the state of the circuit breaker, which only changes when somebody asks for permission. The load test showed it; there is a test for it now.
+- With a second reader of `trip.events`, each replay of the dead letters would have doubled those that still fail. A replayed record now names the reader it is for.
+- The first rate limit for webhooks (600 a minute) refused most of them in the load test; now 6,000.
+
+**Left out, because it needs a real provider and a registered business:** payouts to drivers, saved cards.
 
 ## Day 23: Safety, tracing, service goals
 

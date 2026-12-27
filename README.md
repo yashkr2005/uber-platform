@@ -22,9 +22,12 @@ A ride-hailing backend built step by step as a learning project: riders request 
      │        (trip.events, driver.location,  (live driver
      ▼         safety.alerts, trip.events.DLT) positions, socket registry,
                                                Bloom filters)
- PostgreSQL 16                                 OSRM: roads of Bengaluru,
- (users, drivers, trips, ledger, outbox,       asked by core-platform
-  audit log)
+ PostgreSQL 16 ──► read replica                OSRM: roads of Bengaluru,
+ (users, drivers,  (history, receipts,         asked by core-platform
+  trips, payments,  earnings)
+  ledger, outbox,                              Payment provider (here: a simulator):
+  audit log)                                   called by core-platform, answers with
+                                               signed webhooks through Envoy
 
  Jaeger collects traces from both services (OTLP).
  Prometheus collects metrics from every box above; Grafana draws them and
@@ -34,6 +37,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
 - **Envoy** is the only way in for the apps (:8000): `/api/*` goes to core-platform, `/ws/*` to location-gateway, everything else gets 404. It sheds overload, ejects failing pods and cuts off hung requests before they reach the database (see [Envoy](#envoy-edge-proxy)).
 - **PostgreSQL** is the source of truth. Schema changes are Flyway migrations (`V1__…`, `V2__…`), never hand-edited tables.
 - **PgBouncer** (transaction pooling, SCRAM-SHA-256) sits in front of Postgres so thousands of app connections share a small pool. Flyway and admin tools connect to Postgres directly.
+- **The read replica** is a second Postgres that follows the first within milliseconds. Long lists of the past are read there, so they never slow down a booking; without it the main database answers (see [History](#history-receipts-earnings-comubercommondbreadreplica)).
 - **Kafka** carries events. Topics are created explicitly at startup; auto-create is off, so a typo in a topic name fails instead of creating a new topic.
 - **Transactional outbox**: a trip update and its event are written in the same database transaction (`outbox_events`), then a relay publishes them to Kafka, so an event is never lost or sent for a rolled-back change.
 - **Redis** holds fast-changing data that does not belong in Postgres: driver locations, sessions, and which gateway pod holds each user's socket. It keeps nothing on disk (`--save ""`): after a crash an old snapshot would bring back what was deleted since, such as a signed-out session or a suspended driver on the map. So after a Redis restart everyone signs in again; who is on duty, whose phone hangs on which pod, who sees which car, and the filter of known users come back by themselves within seconds.
@@ -51,7 +55,12 @@ A ride-hailing backend built step by step as a learning project: riders request 
 | `booking_requests` | Which request created which trip | Unique per rider and `Idempotency-Key`, and per quote: a repeated request finds its trip, a price books only once. Kept 2 days |
 | `tracking_stops` | Live positions that still have to be switched off | Written in the transaction that ends the trip, deleted when a gateway has confirmed |
 | `leases` | Which pod does a job that only one may do | Runs out by itself when the pod dies |
+| `payments` | What a trip costs its rider, and how it is shared | One per trip (unique column), whatever arrives twice; tax, platform fee and driver's share must add up to the amount; at most the amount can be refunded |
+| `payment_orders` | What the payment provider has to do: charge, refund | At most one open and one successful charge per payment; the ID is made before the first call and kept until the provider has decided |
+| `payment_webhooks` | Which message of the provider did what | Unique per event ID; kept 90 days |
 | `ledger_transactions` / `ledger_entries` | Money movement | Double-entry: every transaction must balance (deferred constraint trigger); rows are immutable; idempotency key prevents double charges |
+| `reconciliations`, `reconciliation_differences`, `payment_statements` | The nightly comparison of trips, books and provider | One report per day; every difference with what was expected and what was found |
+| `trip_ratings`, `rating_totals` | Stars after a ride | Each side once per trip; 1 to 5 |
 | `outbox_events` | Events waiting to be published | Numbered in the order they were written (`seq`); partial index on pending rows only; `published_at` required exactly when published; kept 7 days |
 
 IDs are UUIDv7 (time-ordered), which keeps B-tree inserts fast and lets a trip ID be used to find its partition.
@@ -71,6 +80,7 @@ make core-run    # runs core-platform on the stack: API on :8080, health on :808
 make dlt-replay TOPIC=trip.events   # sends the events nobody could process back, once their problem is fixed
 make admin-create PHONE=+91... EMAIL=... NAME="Asha Rao" CITY=BLR  # creates an ops account; asks for its password
 make admin-password PHONE=+91...  # gives an ops account a new password and ends all its logins
+make replica-rebuild # copies the read replica anew (after it was stopped for too long)
 make sms-code PHONE=+91...  # shows the last message the local app "texted" to that number; mails are at http://localhost:8025
 make proto-lint      # checks the .proto contracts against Buf's style rules
 make proto-breaking  # fails if a .proto change would break services still on the last commit
@@ -135,6 +145,8 @@ All ports are bound to `127.0.0.1` only:
 | location-gateway health / probes | 8091 |
 | location-gateway gRPC (core-platform's calls) | 9090, inside the Docker network only |
 | OSRM (routes) | 5000, inside the Docker network only |
+| Read replica (through PgBouncer as `uber_core_replica`) | 5432, inside the Docker network only |
+| Payment simulator (needs its API key) | 8095 |
 | Grafana (dashboards) | 3000 |
 | Prometheus | 9090 |
 | Alertmanager | 9093 |
@@ -142,7 +154,7 @@ All ports are bound to `127.0.0.1` only:
 
 ## Secrets
 
-- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password, the token core-platform presents to location-gateway, the key that signs prices, the key ride PINs are calculated from), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
+- Real credentials live only in `infra/.env`, which is git-ignored. `make env` creates it with a random database password and random auth secrets (phone-hash pepper, PII encryption key, RS256 signing key, the monitoring login's password, Grafana's admin password, the token core-platform presents to location-gateway, the key that signs prices, the key ride PINs are calculated from, the API key and the webhook secret of the payment provider, the password of the read replica), and adds any secret a later day introduces without changing existing ones. Nothing is printed.
 - `infra/.env.example` documents the variables with a placeholder value. Those for real messages (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `BREVO_SMTP_LOGIN`, `BREVO_SMTP_KEY`, `MAIL_FROM`) may stay empty: both services are free, and without them everything works on this machine alone.
 - Every push is searched for secrets, in the files and in the whole history (see [CI](#checks-on-every-push-githubworkflows)).
 - Docker Compose refuses to start if a required variable is missing.
@@ -180,7 +192,7 @@ All ports are bound to `127.0.0.1` only:
 - **Errors** are `application/problem+json` with a stable `code` and the `request_id`; validation errors list the fields, never the rejected values.
 - **Outages:** logins and refreshes need Redis (sessions, risk counters) and stop while it is down, with a 503 `DEPENDENCY_UNAVAILABLE` and `Retry-After: 5`. A **circuit breaker** (Resilience4j) wraps every Redis command: the first calls each wait for Redis' 500 ms command timeout, and once half of the last 10 calls (at least 5) failed it opens, so for the next 5 s every call fails in a few milliseconds without touching Redis, and request threads do not pile up waiting. Then 3 trial calls decide whether it closes again. Only connection failures and timeouts count, never a script or data error. Its state is logged (`redis_circuit_breaker_state_changed`) and exported as the metric `redis.circuit.state`. A refresh never answers 401 because of an outage, so apps keep their tokens. Requests with a valid access token keep working. The database down gives the same 503 within about 2 s, also when it is frozen and answers nothing at all; only requests that are in the middle of a query at that moment end in Envoy's 504. A bug gives a plain 500 `INTERNAL_ERROR` with no detail; the full stack trace is in the log under the same `request_id`.
 - **Logs** carry user IDs only: never phone numbers, addresses, codes, names, passwords or tokens (integration tests search the output, and all of Kafka and Redis, for them). Postgres answers with the whole row when it refuses one, so the driver (`logServerErrorDetail: false`) and the server (`log_error_verbosity=terse`) leave it out.
-- **Development shortcuts cannot reach production:** Cloudflare's three public test CAPTCHA secrets, the dev SMS outbox, the Telegram chat and mail without TLS stop the app at startup unless `uber.auth.dev-integrations-allowed` is true, which only the `local` profile and the tests set.
+- **Development shortcuts cannot reach production:** Cloudflare's three public test CAPTCHA secrets, the dev SMS outbox, the Telegram chat, mail without TLS and the payment simulator stop the app at startup unless `uber.auth.dev-integrations-allowed` is true, which only the `local` profile and the tests set.
 
 ## Messages (`com.uber.auth.message`)
 
@@ -268,6 +280,7 @@ without a driver
 | rider, driver | `POST /api/v1/trips/{id}/cancel` | `{"reason": "CHANGED_MIND"}`: one of a list, no free text, because reasons go through Kafka and people write phone numbers into text fields |
 | driver | `POST /api/v1/driver/offers/{id}/accept`, `/decline` | answers an offer |
 | driver | `POST /api/v1/trips/{id}/arrive`, `/start` (`{"pin": "0427"}`), `/complete` | the steps of the ride |
+| rider, driver | `POST /api/v1/trips/{id}/rating` | `{"stars": 5}`: once per side, within a week, no free text for the same reason as above |
 | admin | `POST /api/v1/admin/trips/{id}/end` | ends a trip that hangs, with a reason that goes into the audit log |
 
 - **One booking, however often it is sent.** A double tap, or a phone that lost the answer in a tunnel, sends the same `Idempotency-Key` again and gets the same trip (200 instead of 201). 100 identical requests at once create one trip. The same key with other content is 422 `IDEMPOTENCY_KEY_REUSED`. A rider has one running trip at a time (409 `TRIP_ALREADY_ACTIVE`).
@@ -277,8 +290,50 @@ without a driver
 - **What the other side learns** is the first name, for the rider also the car, its plate and the driver's rating. Never a full name or a phone number.
 - **The rider sees the car** on the map from "assigned" to the end. The end is written down in the same transaction as the trip's, and repeated until a gateway has confirmed it: otherwise a former passenger could follow a driver home. After a restart of Redis the position is switched on again within seconds.
 - **News on the phone** (`TripPushes`): the other side hears of a change through the socket, about 0.1 s later. That is a convenience, never the only way: an app also asks `/api/v1/me/trip` when it reconnects and every few seconds during a ride. News older than two minutes is not shown.
+- **Cancelling late costs a fee** (30 rupees in Bengaluru, `cancellation-fee` per city): when the rider cancels more than 3 minutes after a driver has accepted, or when the driver has waited 5 minutes at the pickup and nobody came. Never if the driver is over 5 minutes later than promised, and never if the driver or the system cancels for another reason. The app sees until when it is free (`freeCancellationUntil`). The fee is paid like a fare and goes to the driver, less tax and platform fee.
+- **Ratings** are averages that start as if there were ten times five stars, so that one angry passenger does not ruin a new driver. Two ratings at the same moment both count: Postgres adds, not the app.
 - **If the driver cancels after accepting, the trip ends** and the rider books again. Searching on by itself would hold the rider to a price and a waiting time they agreed to before.
 - **Measured** on this Mac, one pod, 60 riders and 90 drivers riding all the time, without Envoy: booking 9 ms (median) and 0.28 s (p99), accepting 11 ms, and the rider knew the driver 0.13 s after the tap. The most this laptop does, with load generator, database and Kafka on it, is about 30 complete rides per second and pod; answers then take 0.15 s (median) and up to 2 s.
+
+## Payments (`com.uber.payment`)
+
+```
+ trip.events: TripCompleted, or TripCancelled with a fee
+      │  one transaction: payment + ledger + order to the provider
+      ▼
+ PENDING ──► provider ──► webhook, signed ──► PAID ──► refund by support
+      ▲                          │
+      └── rider pays again ◄── FAILED (declined; no new trip until it is paid) ──► WAIVED by support
+```
+
+| Who | Request | |
+|---|---|---|
+| rider, driver | `GET /api/v1/trips/{id}/receipt` | each sees their own side: how the rider pays is not the driver's business, and what the driver keeps is not the rider's |
+| rider | `POST /api/v1/trips/{id}/pay` | tries a declined payment again |
+| driver | `GET /api/v1/driver/earnings?from=…&to=…` | per day, at most 62 days |
+| admin | `GET /api/v1/admin/trips/{id}/payment`, `POST …/refund` | `{"alreadyRefunded": 0, "amount": 5000, "driverPays": false, "note": "…"}`; the note goes into the audit log |
+| admin | `GET /api/v1/admin/reconciliations/{day}` | what the nightly comparison has found |
+| provider | `POST /api/v1/webhooks/payments` | signed, without an access token |
+
+- **One charge per trip, whatever happens.** A trip has at most one payment (a unique column). The order to the provider gets its ID *before* the first call and keeps it until the provider has decided. No answer means "nobody knows whether the money moved", so the same ID is asked again, never a new one. Tested by delivering every event and every webhook three times and out of order, and by killing the app while the provider was at work.
+- **Webhooks prove who sent them:** `Payment-Signature: t=<seconds>,v1=<HMAC-SHA256>` over the bytes as they came, compared in constant time, at most 5 minutes old; else 401 `INVALID_SIGNATURE`. Each event ID counts once, in the same transaction as what it changes. A message that says another amount, currency or kind than we asked for changes nothing and raises an alert. "Declined" after "paid" is ignored; "paid" after "declined" is booked, because the money has arrived, and is sent back if the rider has paid with another order meanwhile.
+- **No webhook is no problem:** after 30 s we ask the provider, then after 1, 2, 4 … 15 minutes. While the provider is down rides still end, and a circuit breaker lets only 3 trial calls through every 5 s; when it is back, everything that waited goes on by itself.
+- **The books** are double-entry and only ever get new lines. A ride of 210.00: the rider owes 210.00; 10.00 of that is tax (5% inside the price), 40.00 the platform's fee (20% of the rest), 160.00 the driver's. The money itself arrives in a second transaction. So the driver has earned the ride even if the card is declined: that risk is the platform's. Integers in paise; what rounding leaves over goes to the driver, and many small refunds take back exactly what one large one would.
+- **Whoever has not paid for a trip pays before the next one:** 402 `PAYMENT_DUE`. Not while a payment is merely waiting for the provider.
+- **A refund happens once:** the admin sends along what was already refunded on their screen. If a colleague was faster, the answer is 409 `ALREADY_REFUNDED` instead of a second refund. A refund that the bank refuses goes out again an hour later.
+- **Every night at 04:00** the day before is compared: trips, payments, ledger, and the provider's own list, with ten kinds of differences, from "trip not charged" to "the provider knows a charge that we do not". After an outage of three days, all three are caught up. One difference is enough for the alert `BooksDoNotFit`.
+- **No real money moves.** A real provider needs a registered business, so there is a simulator that behaves like one, and badly on request: late, twice, wrong amount, lost answer, no webhook, a change of mind. In production the app refuses to start with it. For the same reason there are no payouts to drivers and no saved cards. The percentages are examples, not tax advice.
+- **Not in any log:** names, amounts per person, signatures and keys.
+- **Tested under load:** 2,000 trips at once, every event three times and every webhook three times, in random order: 2,000 charges, 4,000 ledger transactions, sum zero.
+
+## History, receipts, earnings (`com.uber.common.db.ReadReplica`)
+
+`GET /api/v1/me/trips?limit=20&after=…` lists a rider's or driver's trips, newest first. The answer holds `next` for the following page: a position, not a page number, so a trip that is added meanwhile neither repeats nor hides one.
+
+- **Read from the replica,** so that somebody who scrolls through three years does not slow down a booking.
+- **Everybody sees their own latest change.** The replica is a few milliseconds behind. Whoever changes something leaves a note with the time in Redis; a read goes to the replica only if that has everything up to then. Each pod finds this out every second, by asking the main database how far its log is and the replica how far it has read. (The usual "time of the last change on the replica" cannot tell a broken replica from a quiet night.)
+- **Without the replica, or if it is over 5 s behind,** the main database answers, at most 5 such reads at a time per pod; the rest get 503 `HISTORY_BUSY`. Otherwise the failure of a copy that protects bookings would bring the bookings down. Tested live: with the replica stopped, history took 0.8 s at most, and about half a minute after its start it was in use again.
+- **The replica's login** may copy the database and nothing else, from inside the Docker network only.
 
 ## Finding a driver (`com.uber.dispatch`)
 
@@ -293,7 +348,7 @@ without a driver
 
 ## Events (`com.uber.common.outbox`, `com.uber.common.kafka`)
 
-Every change of a trip is an event in the Kafka topic `trip.events`; payments, history and safety will read it.
+Every change of a trip is an event in the Kafka topic `trip.events`. The news for the phones and the payments read it; safety will.
 
 ```
 key 01a2b30e-…   {"type":"DriverAssigned","event_id":"…","trip_id":"01a2b30e-…","version":1,"status":"DRIVER_ASSIGNED","at_ms":1798300410578,
@@ -304,7 +359,7 @@ key 01a2b30e-…   {"type":"DriverAssigned","event_id":"…","trip_id":"01a2b30e
 - **In order for each trip.** One pod sends at a time (a lease of 15 s), and of each trip only the oldest waiting event. An event that cannot be sent holds up its own trip and no other.
 - **Repeated is normal.** Whoever reads must ignore an `event_id`, or a `version` of a trip, it has already seen.
 - **No names, places or PINs** are in the events, only IDs, status, price and reason.
-- **A record nobody can process does not stop the others.** It is tried again after 1, 2 and 4 s and then moved to `trip.events.DLT`, an unreadable one at once; the alert `DeadLetters` mails. Once the cause is fixed, `make dlt-replay TOPIC=trip.events` sends them back. During an outage of Postgres or Redis the reader waits instead: then no record works, and moving them all would only make a second queue.
+- **A record nobody can process does not stop the others.** It is tried again after 1, 2 and 4 s and then moved to `trip.events.DLT`, an unreadable one at once; the alert `DeadLetters` mails. Once the cause is fixed, `make dlt-replay TOPIC=trip.events` sends them back, and only to the reader that had failed: the header `only-for` names it, and the others skip the record. (Without that, each replay of a record that still fails for one reader would come back once for every reader.) During an outage of Postgres or Redis the reader waits instead: then no record works, and moving them all would only make a second queue.
 - **Tested** by killing the relay again and again under load: every committed event arrives, in order.
 
 | Stopped or killed during rides | What happens |
@@ -415,7 +470,7 @@ core-platform decides, the gateway holds the phones. So core-platform looks up a
 | Call | What the app gets | Answer |
 |---|---|---|
 | `PushRideOffer` | `{"type":"ride_offer","offer_id":…,"trip_id":…,"pickup":{"lat":…,"lng":…,"address":…},"drop":{…},"fare_minor_units":24500,"currency":"INR","pickup_eta_seconds":240,"expires_in_ms":14870}` | `DELIVERED` with the time, `OFFLINE`, `BUFFER_FULL` or `EXPIRED` |
-| `PushTripEvent` | `{"type":"driver_assigned","event_id":…,"trip_id":…,…}`; also `driver_arrived`, `trip_started`, `trip_completed`, `trip_cancelled`, `ride_check` | the same, without `EXPIRED` |
+| `PushTripEvent` | `{"type":"driver_assigned","event_id":…,"trip_id":…,…}`; also `driver_arrived`, `trip_started`, `trip_completed`, `trip_cancelled` (with the fee, if there is one), `payment_updated`, `ride_check` | the same, without `EXPIRED` |
 | `SyncTripTracking` | the driver's position, see the next section | `acknowledged` |
 
 - **Every call needs the shared token** (`authorization: Bearer …`, `GATEWAY_GRPC_TOKEN`), and the gateway does not start without one. Otherwise anything on the internal network could show drivers false offers or follow a driver around. The token still travels unencrypted inside that network; mTLS comes with the hardening (Day 24).
@@ -528,9 +583,9 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 `infra/envoy/envoy.yaml`, Envoy 1.40. Backends are found by name on the Docker network (`core-platform`, `location-gateway`), as a Kubernetes Service name would be; until they run, Envoy answers 503.
 
 - **Routing:** `/api/*` → core-platform :8080 (REST), `/ws/*` → location-gateway :8090 (WebSockets only there). Anything else, including `/actuator`, gets 404 from Envoy itself.
-- **Access tokens at the edge:** every `/api/*` and `/ws/*` request except `/api/v1/auth/*` needs a valid access token. Envoy checks the RS256 signature against core-platform's public key (fetched from `/.well-known/jwks.json` at startup and every 5 minutes), the issuer, the audience and expiry, and answers 401 itself for a missing, forged, expired or unsigned token, so nothing reaches the app. The token is read from the `Authorization: Bearer` header only; one in the URL (`?access_token=`) is ignored, because URLs end up in logs, browser history and proxies. The token is still forwarded and core-platform checks it again. Envoy adds no identity headers (a client could fake those); the verified claims stay in Envoy's request metadata.
+- **Access tokens at the edge:** every `/api/*` and `/ws/*` request except `/api/v1/auth/*` and `/api/v1/webhooks/*` (whose senders sign their messages) needs a valid access token. Envoy checks the RS256 signature against core-platform's public key (fetched from `/.well-known/jwks.json` at startup and every 5 minutes), the issuer, the audience and expiry, and answers 401 itself for a missing, forged, expired or unsigned token, so nothing reaches the app. The token is read from the `Authorization: Bearer` header only; one in the URL (`?access_token=`) is ignored, because URLs end up in logs, browser history and proxies. The token is still forwarded and core-platform checks it again. Envoy adds no identity headers (a client could fake those); the verified claims stay in Envoy's request metadata.
 - **Local rate limit (per Envoy pod, per client address):** a token bucket of 200 requests refilled with 100 per second turns floods away first. Over it: 429 with `Retry-After: 1`. Generous on purpose, because many phones share one carrier address.
-- **Global rate limits (all Envoy pods, counters in Redis):** the `envoyproxy/ratelimit` service (`infra/ratelimit/config/uber-edge.yaml`) counts 60 requests a minute per **user** (the verified token's subject, so changing addresses does not help) and 30 sign-up/login calls a minute per **client address**. Over it: 429 with `x-ratelimit-limit/-remaining/-reset`. The counters live in their own Redis (`redis-ratelimit`: 64 MB, evicts the counters closest to expiry when full, no persistence), so a flood of counters can never push sessions out of the main Redis, and a rate-limit restart loses only a minute of counts. If the service or its Redis is down or slower than 100 ms, Envoy lets requests through (fails open): a Redis blip must not stop rides, and the local limit still applies.
+- **Global rate limits (all Envoy pods, counters in Redis):** the `envoyproxy/ratelimit` service (`infra/ratelimit/config/uber-edge.yaml`) counts 60 requests a minute per **user** (the verified token's subject, so changing addresses does not help), 30 sign-up/login calls a minute per **client address**, and 6,000 webhooks a minute per address (a provider sends those about all trips from a few addresses). Over it: 429 with `x-ratelimit-limit/-remaining/-reset`. The counters live in their own Redis (`redis-ratelimit`: 64 MB, evicts the counters closest to expiry when full, no persistence), so a flood of counters can never push sessions out of the main Redis, and a rate-limit restart loses only a minute of counts. If the service or its Redis is down or slower than 100 ms, Envoy lets requests through (fails open): a Redis blip must not stop rides, and the local limit still applies.
 - **Priority load shedding:** logged-in calls use the HIGH circuit-breaker pool (192 in flight), sign-up and login the DEFAULT pool (64). A login flood fills only its own pool and gets 503 there, while riders and drivers who are already logged in keep theirs; HIGH is only reachable with a verified token.
 - **Errors Envoy writes itself** (401, 403, 429) use the same `application/problem+json` format and `code` as core-platform (`UNAUTHENTICATED`, `FORBIDDEN`, `RATE_LIMITED`).
 - **ID checks:** `/api/v1/trips/{id}`, `/api/v1/drivers/{id}`, `/api/v1/users/{id}` and `/api/v1/driver/offers/{id}` must carry a UUID; anything else (`abc123`, `1' OR 1=1`) gets 400 `INVALID_ID_FORMAT` from Envoy and never costs a cache or database lookup. Done by route matching (RE2 regex, linear time), not a script.
@@ -580,14 +635,14 @@ GitHub runs these for every push to `main` and every pull request; the two scans
  Postgres, PgBouncer, 2x Redis, Kafka (through exporters)
         │  every 15 s
         ▼
-   Prometheus ──► Grafana   (9 dashboards, http://localhost:3000)
+   Prometheus ──► Grafana   (10 dashboards, http://localhost:3000)
         │  a rule is true for long enough
         ▼
    Alertmanager ──► Mailpit (mail inbox, http://localhost:8025)
 ```
 
-- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
-- **Alerts:** 44 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes, 10 Payments and history. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
+- **Alerts:** 53 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back, books that do not fit, payments that hang, a provider that disagrees, trips nobody charged, a read replica that is not used. Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
 - **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
 - **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; three metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
 - **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
@@ -599,7 +654,7 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 ```
 .github/workflows/         tests and scans on every push; exceptions, with reasons, in .gitleaks.toml and .grype.yaml
 docs/ROADMAP.md            what is still to come, day by day
-infra/                     docker-compose stack, PgBouncer, pg_hba, Envoy, global rate limit rules (ratelimit/), Prometheus
+infra/                     docker-compose stack, PgBouncer, pg_hba, read replica and logins (postgres/), Envoy, global rate limit rules (ratelimit/), Prometheus
                            (rules and their tests), Alertmanager, Grafana dashboards, OSRM
 scripts/db/                migration + guardrail test runner
 scripts/dev/               stack health checks, restart of containers whose configuration changed
@@ -639,7 +694,7 @@ api/testdata/              examples both services are tested with: a driver posi
 | 19 | Booking, trips, events: one trip however often a booking is sent, every step checked, nobody sees another's trip, events to Kafka that are neither lost nor out of order, dead-letter topics with a replay command; four alerts | Done |
 | 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, live position, trip state after a reconnect, silent drivers, support; repairs within seconds after a restart of Redis; four alerts | Done |
 | 21 | Codes by SMS and email over Kafka without their content in it, two free channels with spare providers; forgotten password, my account, deletion, every login ended at once, second factor for admins, blocking users; six alerts | Done |
-| 22 | Payments with signed webhooks, ledger, refunds, reconciliation; history and ratings from a read replica | Planned |
+| 22 | Payments: one charge per trip whatever is repeated, signed webhooks, ledger with tax and platform fee, refunds, cancellation fees, nightly reconciliation, a simulated provider; trip history, receipts and earnings from a read replica, ratings; nine alerts | Done |
 | 23 | Safety checks and fraud signals, tracing across all services, service goals with alerts | Planned |
 | 24 | Hardening: images, mTLS and TLS, least rights for every login, key rotation, security tests for every endpoint | Planned |
 | 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
