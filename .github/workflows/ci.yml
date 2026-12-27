@@ -51,8 +51,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - run: make gateway-test
-      # Again with the real Redis and Kafka of docker-compose.yml.
-      - run: make env && docker compose -f infra/docker-compose.yml up -d --wait redis kafka
+      # Again with the real Redis and Kafka of docker-compose.yml, encrypted and with the gateway's rights.
+      - run: make env && docker compose -f infra/docker-compose.yml up -d --wait redis kafka && docker compose -f infra/docker-compose.yml up --no-deps --exit-code-from kafka-init kafka-init
       - run: make gateway-it
 
   configuration:
@@ -72,6 +72,27 @@ jobs:
       - run: make proto-breaking AGAINST="$BEFORE"
         env:
           BEFORE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
+
+  production:
+    name: Images, production profile, attacks
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # With what only pretends to work, it must refuse to start.
+      - run: make prod-refuses
+      # The whole stack as on a server: our two images, one open port. Then everything it
+      # should do, and everything it should not let anybody do.
+      - run: make prod-up STAND_INS=yes
+      - run: make check
+      - run: make audit
+      - if: failure()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          for c in core-migrate core-platform location-gateway envoy alertmanager; do echo "== $c"; docker logs --tail 40 "uber-$c" 2>&1 | cut -c1-1500; done
+      - run: make vuln-scan ONLY=ours
 
   secrets:
     name: Secrets in files or history
