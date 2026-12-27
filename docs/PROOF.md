@@ -127,6 +127,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | Each part is killed or frozen while people ride: it recovers by itself, nobody rides twice, no event and no rupee is missing | `make chaos` (drill) |
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
 | When Redis has forgotten everything, every driver is found again within seconds | `TestARestartDuringARenewalIsNoticedToo`, `TestDeadConnectionsAreNoOutage`, `RedisRoundsTest.aRedisThatRestartsDuringTheWorkIsNotToldThatAllIsWell`, `RedisConfigIT.afterALongOutageItIsBackWithinASecond` |
+| Kafka gets a new container while people ride, as in an update: every event is still there, every ride is paid | `make chaos` (drill), `make check` |
 | Only notes that can be made again skip the wait for the disk; bookings, rides and money never do | `WithoutWaitingForTheDiskIT.nothingElseGetsThroughWithoutTheDisk`, `WithoutWaitingForTheDiskIT.theGuardWatchesEveryTableButTheLeases` |
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |
 | A backup that has quietly stopped is noticed | `BackupAgeIT.withoutAnyBackupTheAgeGrowsFromTheFirstDay`, `BackupAgeIT.theNewestCountsAndOneThatWasNeverRestoredIsNotProven` |

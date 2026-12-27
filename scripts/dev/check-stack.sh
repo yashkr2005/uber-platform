@@ -18,7 +18,10 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "Missing infra/.env. Run: make env" >&2
   exit 1
 fi
-set -a; . "$ENV_FILE"; set +a
+set -a
+# shellcheck source=/dev/null  # not in Git
+. "$ENV_FILE"
+set +a
 U="$POSTGRES_USER"; DB="$POSTGRES_DB"; PW="$POSTGRES_PASSWORD"
 
 passed=0; failed=0
@@ -148,6 +151,7 @@ check "driver.location forgets positions after 2 h (a new file every 30 min)" to
 check "auth.otp.dispatch forgets after 5 min (a new file every minute)" topic auth.otp.dispatch retention.ms=300000 segment.ms=60000
 check "... and Kafka looks every minute" has log.retention.check.interval.ms=60000 "$broker"
 check "automatic topic creation is off" has auto.create.topics.enable=false "$broker"
+check "its events are in its volume, not in the container, which an update throws away" has trip.events-0 "$(docker run --rm --network none -v uber-platform_kafka_data:/data:ro "$(docker inspect -f '{{.Config.Image}}' uber-kafka)" ls /data)"
 
 echo "Envoy (the apps' entry point)"
 check "admin reports LIVE" has LIVE "$(inside uber-envoy 127.0.0.1 9901 /ready)"

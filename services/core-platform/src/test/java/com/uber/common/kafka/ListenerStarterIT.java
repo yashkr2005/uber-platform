@@ -9,6 +9,7 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
@@ -32,6 +33,16 @@ class ListenerStarterIT extends IntegrationTest {
     private final CountDownLatch received = new CountDownLatch(1);
     @Autowired
     private KafkaListenerEndpointRegistry listenersOfTheApp;
+    @Autowired
+    private KafkaProperties settings;
+
+    /** Payments and news for the phones go through Kafka. When it is back, so are they: every connection tries once a second. */
+    @Test
+    void afterAnOutageNobodyWaitsLongForTheNextTry() {
+        for (Map<String, Object> client : List.of(settings.buildConsumerProperties(), settings.buildProducerProperties())) {
+            assertThat(Long.parseLong(client.get("reconnect.backoff.max.ms").toString())).isLessThanOrEqualTo(1_000);
+        }
+    }
 
     @Test
     void aListenerStartsOnceKafkaCanBeFound() throws Exception {

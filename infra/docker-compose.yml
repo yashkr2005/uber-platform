@@ -281,6 +281,12 @@ services:
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
+      # Into the volume below. The image's own place is /tmp: a new container, after an update, began with nothing. The
+      # topics were gone, and so were all events nobody had read yet, and rides that had just ended were never paid.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # After a crash the new process may not begin before the old one counts as gone. That took 9 s.
+      KAFKA_BROKER_SESSION_TIMEOUT_MS: 3000
+      KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 1000
       KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,EXTERNAL://:9092
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL

@@ -140,8 +140,9 @@ spring:
         request.timeout.ms: 5000
         delivery.timeout.ms: 10000    # then the event is failed, and tried again later (OutboxRelay)
     properties:
-      # While Kafka is down: one attempt every 10 s, not one per second.
-      reconnect.backoff.max.ms: 10000
+      # While Kafka is down: one attempt a second. It was one every 10 s, to keep the log quiet (see "logging"). But after
+      # an outage the connections come one after the other, and nobody could pay for half a minute after Kafka was back.
+      reconnect.backoff.max.ms: 1000
 
 # --- Accounts and tokens (com.uber.auth, Day 8) -------------------------------
 # Most keys have a second setting, "...other-keys", empty most of the time: keys that are
@@ -467,3 +468,4 @@ logging:
   level:
     root: INFO
     org.apache.kafka.common.config: WARN   # else every client writes all its settings, 5 KB each
+    org.apache.kafka.clients.NetworkClient: ERROR   # else each client says every second that Kafka is down; the outbox says it once, and alerts do

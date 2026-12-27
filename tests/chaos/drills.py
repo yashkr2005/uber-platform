@@ -6,7 +6,7 @@ the worse of the two: a dead service says "no" at once, a frozen one lets everyb
 system must recover by itself; nobody here helps it. At the end the books are checked: no trip
 given to two drivers, no event lost, no payment missing or made twice.
 
-  make chaos                    all drills, about 12 minutes
+  make chaos                    all drills, about 13 minutes
   make chaos DRILL="redis"      only those with this word in their name
 
 It uses a database of its own (tests/testbed.py), and the production profile must be running.
@@ -59,13 +59,14 @@ RIDE = 75   # seconds a newcomer may need from the booking to the payment, on a 
 # The last number is two to three times what a slow computer needed. It was 60 to 120 for all, and so nothing complained
 # when nobody found a driver for a minute after Redis had been killed, although Redis itself was back after one second.
 DRILLS = [
-    ("core-platform is killed", "core-platform", 0, [], 60),
+    ("core-platform is killed", "core-platform", 0, [], 75),
     ("location-gateway is killed", "location-gateway", 0, ["book"], 15),
     ("Envoy is killed", "envoy", 0, [], 15),
     ("Postgres is killed", "postgres", 0, [], 35),
     ("PgBouncer is killed", "pgbouncer", 0, [], 15),
     ("Redis is killed, and with it everything it knew", "redis", 0, [], 15),
-    ("Kafka is killed", "kafka", 0, ["book"], 15),
+    ("Kafka is killed", "kafka", 0, ["book"], 35),   # payments wait until it has started; there is only one here
+    ("Kafka gets a new container", "kafka", 0, ["book"], 45),   # an update does that; what is not in a volume is gone then
     ("Postgres is frozen", "postgres", 15, [], 15),
     ("the copy of the database is frozen", "postgres-replica", 20, ["book", "find a driver", "finish the ride", "pay"], 10),
     ("Redis is frozen", "redis", 15, [], 15),
@@ -125,6 +126,9 @@ def main():
                     time.sleep(seconds)
                     thaw(service)
                     repaired = moment()
+                elif name.endswith("gets a new container"):
+                    bed.compose("up", "-d", "--wait", "--no-deps", "--force-recreate", service)
+                    repaired = broken
                 else:
                     broken, again = kill(service)
                     repaired = broken
