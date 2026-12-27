@@ -48,7 +48,7 @@ class PaymentWebhookController {
         this.payments = payments;
         this.jdbc = jdbc;
         this.json = json;
-        this.signature = new WebhookSignature(properties.provider().webhookSecret());
+        this.signature = new WebhookSignature(properties.provider().webhookSecret(), properties.provider().webhookOtherSecrets());
         this.meters = meters;
         for (String result : new String[]{"accepted", "repeated", "forged", "too_old", "unreadable"}) {
             count(result);

@@ -21,7 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class QuoteTokensTest {
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
-    private final QuoteTokens tokens = new QuoteTokens(key(32), JSON);
+    private final QuoteTokens tokens = new QuoteTokens(key(32), List.of(), JSON);
     private final Quote quote = new Quote(UUID.randomUUID(), UUID.randomUUID(), "BLR", new GeoPoint(12.9716, 77.5946),
             new GeoPoint(13.1989, 77.7066), "8860145b49fffff", "INR",
             new EnumMap<>(Map.of(VehicleTier.MINI, 49800L, VehicleTier.PREMIER, 98500L)), 140, 34416, 2207, false, 1_798_300_000_000L);
@@ -77,17 +77,35 @@ class QuoteTokensTest {
 
     @Test
     void anotherKeySignsForNobody() {
-        refused(new QuoteTokens(key(32), JSON).sign(quote), "another key");
+        refused(new QuoteTokens(key(32), List.of(), JSON).sign(quote), "another key");
+    }
+
+    /** docs/KEYS.md: accept the new one everywhere, then swap, then forget the old one. Two steps are live at once while pods restart. */
+    @Test
+    void theKeyChangesWithoutLosingAQuote() {
+        String before = key(32);
+        String after = key(32);
+        List<QuoteTokens> steps = List.of(new QuoteTokens(before, List.of(), JSON), new QuoteTokens(before, List.of(after), JSON),
+                new QuoteTokens(after, List.of(before), JSON), new QuoteTokens(after, List.of(), JSON));
+        for (int i = 0; i + 1 < steps.size(); i++) {
+            if (i < 2) {   // in the last step quotes of the old key have expired
+                assertThat(steps.get(i + 1).read(steps.get(i).sign(quote))).isEqualTo(quote);
+            }
+            assertThat(steps.get(i).read(steps.get(i + 1).sign(quote))).as("a pod of step %d gets a quote of step %d", i, i + 1).isEqualTo(quote);
+        }
+        assertThatThrownBy(() -> steps.getLast().read(steps.getFirst().sign(quote))).as("the old key is worth nothing in the end").isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> new QuoteTokens(after, List.of(key(31)), JSON)).as("a weak one among the others")
+                .hasMessageContaining("uber.pricing.quote.signing-key (one of the others)");
     }
 
     /** A forgotten or weak key stops the start; its value is in no message and no settings dump. */
     @Test
     void aBadKeyStopsTheStart() {
         for (String bad : new String[]{"", key(31), "dev-only-change-me-32-byte-hmac-key!!"}) {
-            assertThatThrownBy(() -> new QuoteTokens(bad, JSON)).as(bad).isInstanceOf(IllegalArgumentException.class)
+            assertThatThrownBy(() -> new QuoteTokens(bad, List.of(), JSON)).as(bad).isInstanceOf(IllegalArgumentException.class)
                     .satisfies(e -> assertThat(bad.isEmpty() || !e.getMessage().contains(bad)).isTrue());
         }
-        assertThat(new PricingProperties.QuoteSettings("s3cret", java.time.Duration.ofMinutes(3)).toString()).doesNotContain("s3cret");
+        assertThat(new PricingProperties.QuoteSettings("s3cret", List.of(), java.time.Duration.ofMinutes(3)).toString()).doesNotContain("s3cret");
     }
 
     private void refused(String token, String why) {

@@ -8,8 +8,10 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Is this message really from the payment provider? Its header says
@@ -28,10 +30,12 @@ final class WebhookSignature {
 
     enum Check { VALID, FORGED, TOO_OLD }
 
-    private final SecretKeySpec key;
+    private final List<SecretKeySpec> keys;
 
-    WebhookSignature(String secret) {
-        this.key = new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+    /** @param others accepted too, while the provider changes to a new one */
+    WebhookSignature(String secret, List<String> others) {
+        this.keys = Stream.concat(Stream.of(secret), others.stream())
+                .map(key -> new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256")).toList();
     }
 
     Check check(String header, byte[] body, Instant now) {
@@ -40,14 +44,15 @@ final class WebhookSignature {
             return Check.FORGED;
         }
         // Compared in constant time: how long a wrong answer takes must not tell how much of it was right.
-        if (!MessageDigest.isEqual(HexFormat.of().parseHex(parts.group(2)), sign(parts.group(1), body))) {
+        byte[] theirs = HexFormat.of().parseHex(parts.group(2));
+        if (keys.stream().noneMatch(key -> MessageDigest.isEqual(theirs, sign(key, parts.group(1), body)))) {
             return Check.FORGED;
         }
         Duration age = Duration.between(Instant.ofEpochSecond(Long.parseLong(parts.group(1))), now).abs();   // a clock may also be ahead
         return age.compareTo(MAX_AGE) <= 0 ? Check.VALID : Check.TOO_OLD;
     }
 
-    private byte[] sign(String seconds, byte[] body) {
+    private static byte[] sign(SecretKeySpec key, String seconds, byte[] body) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(key);

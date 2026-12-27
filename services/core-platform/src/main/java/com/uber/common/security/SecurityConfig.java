@@ -3,6 +3,11 @@ package com.uber.common.security;
 import com.uber.auth.AuthProperties;
 import com.uber.auth.token.AccessTokens;
 import com.uber.auth.token.Sessions;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.jwk.source.ImmutableJWKSet;
+import com.nimbusds.jose.proc.JWSVerificationKeySelector;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jwt.proc.DefaultJWTProcessor;
 import com.uber.common.web.ProblemResponses;
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest;
 import org.springframework.context.annotation.Bean;
@@ -17,7 +22,6 @@ import org.springframework.security.oauth2.core.OAuth2Error;
 import org.springframework.security.oauth2.core.OAuth2ErrorCodes;
 import org.springframework.security.oauth2.core.OAuth2TokenValidator;
 import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
-import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.jwt.JwtClaimNames;
 import org.springframework.security.oauth2.jwt.JwtClaimValidator;
@@ -98,9 +102,11 @@ public class SecurityConfig {
      */
     @Bean
     JwtDecoder jwtDecoder(AccessTokens accessTokens, AuthProperties properties, Sessions sessions) {
-        NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey(accessTokens.publicKey())
-                .signatureAlgorithm(SignatureAlgorithm.RS256)
-                .build();
+        // More than one key only while it is being changed. The token names its key; it does not choose how it is checked.
+        DefaultJWTProcessor<SecurityContext> processor = new DefaultJWTProcessor<>();
+        processor.setJWSKeySelector(new JWSVerificationKeySelector<>(JWSAlgorithm.RS256, new ImmutableJWKSet<>(accessTokens.publicKeys())));
+        processor.setJWTClaimsSetVerifier((claims, context) -> { });   // the validators below do that
+        NimbusJwtDecoder decoder = new NimbusJwtDecoder(processor);
         OAuth2TokenValidator<Jwt> audience = new JwtClaimValidator<List<String>>(JwtClaimNames.AUD,
                 aud -> aud != null && aud.contains(properties.audience()));
         OAuth2TokenValidator<Jwt> loginGoesOn = token -> sessions.isOver(token.getSubject(), generation(token))

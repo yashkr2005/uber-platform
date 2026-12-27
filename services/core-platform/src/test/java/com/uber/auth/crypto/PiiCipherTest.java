@@ -6,6 +6,7 @@ import com.uber.support.TestKeys;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -41,6 +42,19 @@ class PiiCipherTest {
     void dataCopiedToAnotherUsersRowDoesNotDecrypt() {
         byte[] sealed = cipher.encrypt("+919876543210", owner);
         assertThatThrownBy(() -> cipher.decrypt(sealed, UuidV7.next())).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void whileTheKeyIsBeingChangedTheOldOneStillReads() {
+        TestKeys before = TestKeys.generate();
+        TestKeys after = TestKeys.generate();
+        byte[] old = new PiiCipher(AuthPropertiesFixture.with(before)).encrypt("+919876543210", owner);
+        PiiCipher changing = new PiiCipher(AuthPropertiesFixture.whileChanging(after, List.of(), 2, List.of(before.piiKey())));
+        assertThat(changing.decrypt(old, owner)).isEqualTo("+919876543210");
+        assertThat(changing.keyVersion()).isEqualTo((short) 2);
+        PiiCipher afterwards = new PiiCipher(AuthPropertiesFixture.whileChanging(after, List.of(), 2, List.of()));
+        assertThat(afterwards.decrypt(changing.encrypt("+919876543210", owner), owner)).as("written with the new one").isEqualTo("+919876543210");
+        assertThatThrownBy(() -> afterwards.decrypt(old, owner)).isInstanceOf(IllegalStateException.class);
     }
 
     @Test

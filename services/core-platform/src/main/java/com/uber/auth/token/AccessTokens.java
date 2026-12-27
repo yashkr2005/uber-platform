@@ -1,6 +1,7 @@
 package com.uber.auth.token;
 
 import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.RSAKey;
@@ -25,6 +26,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -40,8 +42,9 @@ import java.util.Map;
  * would fail on the other.
  *
  * <p>Each token names its key ({@code kid}, the key's RFC 7638 thumbprint), and
- * {@link #publicJwks()} publishes the public key under that name, so a new key
- * can later be added alongside the old one and rotated in.
+ * {@link #publicJwks()} publishes the public key under that name. Several can be
+ * published while one signs, so the key can be changed without logging anybody out
+ * (docs/KEYS.md): Envoy and the gateway know the new one before its first token.
  */
 @Component
 public class AccessTokens {
@@ -50,13 +53,20 @@ public class AccessTokens {
     public static final String GENERATION = "gen";
 
     private final RSAKey signingKey;
+    /** Of the signing key and of those being phased in or out. */
+    private final JWKSet publicKeys;
     private final JwtEncoder encoder;
     private final String issuer;
     private final String audience;
     private final Duration ttl;
 
     public AccessTokens(AuthProperties properties) {
-        this.signingKey = loadSigningKey(properties.jwtPrivateKey());
+        this.signingKey = loadSigningKey(properties.jwtPrivateKey(), "uber.auth.jwt-private-key");
+        List<JWK> all = new ArrayList<>(List.of(signingKey.toPublicJWK()));
+        for (String other : properties.jwtOtherKeys()) {
+            all.add(loadSigningKey(other, "uber.auth.jwt-other-keys").toPublicJWK());
+        }
+        this.publicKeys = new JWKSet(all);
         this.encoder = new NimbusJwtEncoder(new ImmutableJWKSet<SecurityContext>(new JWKSet(signingKey)));
         this.issuer = properties.issuer();
         this.audience = properties.audience();
@@ -83,26 +93,23 @@ public class AccessTokens {
         return new Issued(token, ttl);
     }
 
-    public RSAPublicKey publicKey() {
-        try {
-            return signingKey.toRSAPublicKey();
-        } catch (JOSEException e) {
-            throw new IllegalStateException(e);
-        }
+    /** The public halves only: what tokens are checked with. */
+    public JWKSet publicKeys() {
+        return publicKeys;
     }
 
-    /** The JWK Set with the public key only, as served at /.well-known/jwks.json. */
+    /** The same as it is served at /.well-known/jwks.json. */
     public Map<String, Object> publicJwks() {
-        return new JWKSet(signingKey.toPublicJWK()).toJSONObject();
+        return publicKeys.toJSONObject();
     }
 
-    private static RSAKey loadSigningKey(String base64Pkcs8) {
+    private static RSAKey loadSigningKey(String base64Pkcs8, String setting) {
         try {
             KeyFactory rsa = KeyFactory.getInstance("RSA");
             RSAPrivateCrtKey privateKey = (RSAPrivateCrtKey) rsa.generatePrivate(
                     new PKCS8EncodedKeySpec(Base64.getDecoder().decode(base64Pkcs8)));
             if (privateKey.getModulus().bitLength() < 2048) {
-                throw new IllegalStateException("uber.auth.jwt-private-key must be an RSA key of at least 2048 bits");
+                throw new IllegalStateException(setting + " must be an RSA key of at least 2048 bits");
             }
             RSAPublicKey publicKey = (RSAPublicKey) rsa.generatePublic(
                     new RSAPublicKeySpec(privateKey.getModulus(), privateKey.getPublicExponent()));
@@ -113,7 +120,7 @@ public class AccessTokens {
                     .keyIDFromThumbprint()
                     .build();
         } catch (GeneralSecurityException | JOSEException | ClassCastException | IllegalArgumentException e) {
-            throw new IllegalStateException("uber.auth.jwt-private-key is not a base64 PKCS#8 RSA private key", e);
+            throw new IllegalStateException(setting + " is not a base64 PKCS#8 RSA private key", e);
         }
     }
 }

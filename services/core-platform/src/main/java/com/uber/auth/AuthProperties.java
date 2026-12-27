@@ -34,16 +34,29 @@ public record AuthProperties(
         @NotNull @DurationMax(minutes = 1) Duration refreshReuseGrace,
         /* RS256 signing key: base64 of a PKCS#8 DER RSA private key (2048 bits or more). */
         @NotBlank String jwtPrivateKey,
-        /* HMAC-SHA256 key for users.phone_hash: base64, at least 32 bytes. */
+        /* Published and accepted too, while the key is being changed (docs/KEYS.md); same form. */
+        @NotNull List<String> jwtOtherKeys,
+        /* HMAC-SHA256 key for users.phone_hash: base64, at least 32 bytes. The one key that cannot be
+           changed: with another one, nobody would be found by their number any more. */
         @NotBlank String phonePepper,
-        /* AES-256-GCM key for users.phone_encrypted (key version 1): base64, 32 bytes. */
+        /* AES-256-GCM key for numbers and mail addresses: base64, 32 bytes. */
         @NotBlank String piiKey,
+        /* Its number, in users.pii_key_version: each new key gets the next one. */
+        @Positive short piiKeyVersion,
+        /* Can still be read, until PiiReencryption has written everything with the new one. */
+        @NotNull List<String> piiOtherKeys,
         @Valid @NotNull PasswordHashing passwordHashing,
         @Valid @NotNull Captcha captcha,
         @Valid @NotNull UserBloomFilter userBloomFilter,
         @Valid @NotNull Otp otp,
         /* Allows test integrations (Cloudflare test secrets, a chat instead of SMS, mail without TLS). Local runs and tests only. */
         boolean devIntegrationsAllowed) {
+
+    /** Without the keys: settings end up in logs. */
+    @Override
+    public String toString() {
+        return "AuthProperties[issuer=" + issuer + ", audience=" + audience + "]";
+    }
 
     /** At most {@code maxConcurrent} Argon2id hashes at once (0 = half the CPUs). */
     public record PasswordHashing(@PositiveOrZero int maxConcurrent, @NotNull Duration maxWait) {
@@ -57,6 +70,11 @@ public record AuthProperties(
             @NotNull Duration phoneWindow,
             @Positive int ipFailThreshold,
             @NotNull Duration ipWindow) {
+
+        @Override
+        public String toString() {
+            return "Captcha[" + verifyUrl + "]";
+        }
     }
 
     public record UserBloomFilter(@Positive long capacity, @Positive double errorRate) {

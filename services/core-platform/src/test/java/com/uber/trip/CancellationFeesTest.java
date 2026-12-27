@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -19,7 +20,7 @@ class CancellationFeesTest {
 
     private final CancellationFees fees = new CancellationFees(
             new PricingProperties(null, null, Map.of("BLR", new PricingProperties.City("INR", 100, 3_000, Map.of()))),
-            new TripProperties("key", Duration.ofMinutes(3),
+            new TripProperties("key", List.of(), Duration.ofMinutes(3),
                     new TripProperties.Cancellation(Duration.ofMinutes(3), Duration.ofMinutes(5), Duration.ofMinutes(5))));
 
     private static Trip trip(Instant assignedAt, Instant arrivedAt) {

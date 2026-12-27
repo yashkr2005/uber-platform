@@ -15,6 +15,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 /** Settings under {@code uber.pricing} (application.yml). */
@@ -25,8 +26,11 @@ public record PricingProperties(
         @Valid @NotNull SurgeSettings surge,
         @NotEmpty Map<String, @Valid City> cities) {
 
-    /** @param signingKey at least 32 random bytes in base64; whoever has it can write any price */
-    public record QuoteSettings(@NotBlank String signingKey,
+    /**
+     * @param signingKey at least 32 random bytes in base64; whoever has it can write any price
+     * @param otherKeys  accepted too, while the key is being changed (docs/KEYS.md)
+     */
+    public record QuoteSettings(@NotBlank String signingKey, @NotNull List<String> otherKeys,
                                 @NotNull @DurationMin(seconds = 10) @DurationMax(minutes = 15) Duration ttl) {
 
         /** Without the key: records print all their fields, and settings end up in logs. */

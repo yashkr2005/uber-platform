@@ -147,7 +147,7 @@ class QuoteApiIT extends IntegrationTest {
     @Test
     void anExpiredQuoteIsRefusedAndAKindOfCarItDoesNotHaveToo() {
         UUID rider = UUID.randomUUID();
-        QuoteTokens ours = new QuoteTokens(pricing.quote().signingKey(), json);
+        QuoteTokens ours = new QuoteTokens(pricing.quote().signingKey(), List.of(), json);
         long now = System.currentTimeMillis();
         refused("QUOTE_EXPIRED", 409, ours.sign(quote(rider, now - 1)), rider, VehicleTier.MINI);
         String valid = ours.sign(quote(rider, now + 60_000));

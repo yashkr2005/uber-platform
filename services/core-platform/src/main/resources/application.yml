@@ -120,6 +120,10 @@ spring:
       reconnect.backoff.max.ms: 10000
 
 # --- Accounts and tokens (com.uber.auth, Day 8) -------------------------------
+# Most keys have a second setting, "...other-keys", empty most of the time: keys that are
+# accepted too, separated by commas. With it a key is changed while people use the app, and
+# nobody is logged out (docs/KEYS.md).
+#
 # The four secrets have no default: the app refuses to start without them.
 # Locally they come from infra/.env (created by `make env`); in production from
 # the secret store.
@@ -134,8 +138,11 @@ uber:
     # counting as theft (see RefreshTokens).
     refresh-reuse-grace: 10s
     jwt-private-key: ${AUTH_JWT_PRIVATE_KEY}
-    phone-pepper: ${AUTH_PHONE_PEPPER}
-    pii-key: ${AUTH_PII_KEY_V1}
+    jwt-other-keys: ${AUTH_JWT_OTHER_KEYS:}
+    phone-pepper: ${AUTH_PHONE_PEPPER}      # the one that cannot be changed
+    pii-key: ${AUTH_PII_KEY}
+    pii-key-version: ${AUTH_PII_KEY_VERSION:1}
+    pii-other-keys: ${AUTH_PII_OTHER_KEYS:}
     password-hashing:
       max-concurrent: 0         # Argon2id hashes at once; 0 = half the CPUs, so a login rush
                                 # leaves the other half to users already logged in
@@ -222,6 +229,7 @@ uber:
   pricing:
     quote:
       signing-key: ${QUOTE_SIGNING_KEY}   # no default: whoever knows it can write any price
+      other-keys: ${QUOTE_OTHER_KEYS:}
       ttl: 3m
     cities:
       BLR:
@@ -253,6 +261,7 @@ uber:
   # --- Trips (com.uber.trip, Days 19-20) -------------------------------------------
   trips:
     pin-key: ${RIDE_PIN_KEY}    # no default: whoever knows it can calculate every ride PIN
+    pin-other-keys: ${RIDE_PIN_OTHER_KEYS:}
     search-time: 3m             # nobody found: the trip ends with NO_DRIVER_FOUND
     cancellation:               # when it costs the rider something (CancellationFees); how much: pricing.cities
       free-for: 3m              # after a driver has accepted
@@ -282,6 +291,7 @@ uber:
       url: ${PAYMENT_PROVIDER_URL:http://localhost:8095}
       api-key: ${PAYMENT_API_KEY}                 # no default, like every secret
       webhook-secret: ${PAYMENT_WEBHOOK_SECRET}   # whoever knows it can say that a trip is paid
+      webhook-other-secrets: ${PAYMENT_WEBHOOK_OTHER_SECRETS:}
       poll: 1s                  # how often open orders are looked at
       timeout: 3s               # for a whole call
       answer-within: 30s        # no webhook so long: we ask, then after 1, 2, 4 ... 15 minutes

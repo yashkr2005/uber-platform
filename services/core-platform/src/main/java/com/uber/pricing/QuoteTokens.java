@@ -1,6 +1,6 @@
 package com.uber.pricing;
 
-import com.uber.common.crypto.HmacKey;
+import com.uber.common.crypto.HmacKeys;
 import com.uber.common.web.ApiException;
 import org.springframework.http.HttpStatus;
 import tools.jackson.core.JacksonException;
@@ -9,6 +9,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.List;
 
 /**
  * Turns a quote into text the rider's phone can keep, and back:
@@ -16,8 +17,8 @@ import java.util.Base64;
  *   v1.&lt;the quote as JSON, base64url&gt;.&lt;HMAC-SHA256 of everything before the last dot, base64url&gt;
  * </pre>
  * Everybody can read it; nobody without the key can change a single character
- * of it. "v1" names the format and the key, so both can be replaced later while
- * older quotes are still valid.
+ * of it. "v1" names the format. The key can be changed while older quotes are still
+ * valid: see HmacKeys.
  */
 final class QuoteTokens {
 
@@ -27,17 +28,17 @@ final class QuoteTokens {
     private static final Base64.Encoder ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder DECODER = Base64.getUrlDecoder();
 
-    private final HmacKey key;
+    private final HmacKeys keys;
     private final JsonMapper json;
 
-    QuoteTokens(String signingKey, JsonMapper json) {
-        this.key = new HmacKey(signingKey, "uber.pricing.quote.signing-key");
+    QuoteTokens(String signingKey, List<String> otherKeys, JsonMapper json) {
+        this.keys = new HmacKeys(signingKey, otherKeys, "uber.pricing.quote.signing-key");
         this.json = json;
     }
 
     String sign(Quote quote) {
         String signed = PREFIX + ENCODER.encodeToString(json.writeValueAsBytes(quote));
-        return signed + '.' + ENCODER.encodeToString(key.sign(signed));
+        return signed + '.' + ENCODER.encodeToString(keys.sign(signed));
     }
 
     /**
@@ -54,8 +55,8 @@ final class QuoteTokens {
         }
         String signed = token.substring(0, dot);
         // Our signature as text, not theirs as bytes: base64 has several spellings of the same bytes.
-        byte[] ours = ENCODER.encode(key.sign(signed));
-        if (!MessageDigest.isEqual(ours, token.substring(dot + 1).getBytes(StandardCharsets.UTF_8))) {
+        byte[] theirs = token.substring(dot + 1).getBytes(StandardCharsets.UTF_8);
+        if (keys.signatures(signed).stream().noneMatch(ours -> MessageDigest.isEqual(ENCODER.encode(ours), theirs))) {
             throw invalid();
         }
         try {

@@ -46,7 +46,7 @@ public record TestKeys(KeyPair signing, KeyPair stranger, String phonePepper, St
         }
     }
 
-    private static String randomBase64(int bytes) {
+    public static String randomBase64(int bytes) {
         byte[] raw = new byte[bytes];
         new SecureRandom().nextBytes(raw);
         return Base64.getEncoder().encodeToString(raw);

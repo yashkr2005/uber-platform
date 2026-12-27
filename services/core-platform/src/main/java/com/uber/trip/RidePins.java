@@ -1,6 +1,6 @@
 package com.uber.trip;
 
-import com.uber.common.crypto.HmacKey;
+import com.uber.common.crypto.HmacKeys;
 import org.springframework.stereotype.Component;
 
 import java.nio.ByteBuffer;
@@ -25,18 +25,31 @@ public class RidePins {
 
     public static final int MAX_ATTEMPTS = 5;
 
-    private final HmacKey key;
+    private final HmacKeys keys;
 
     public RidePins(TripProperties properties) {
-        this.key = new HmacKey(properties.pinKey(), "uber.trips.pin-key");
+        this.keys = new HmacKeys(properties.pinKey(), properties.pinOtherKeys(), "uber.trips.pin-key");
     }
 
     public String pin(UUID tripId, int version) {
-        long number = ByteBuffer.wrap(key.sign(tripId + ":" + version)).getLong();
-        return String.format(Locale.ROOT, "%04d", Long.remainderUnsigned(number, 10_000));
+        return digits(keys.sign(text(tripId, version)));
     }
 
+    /** While the key is being changed, also the PIN that was on the rider's screen before. */
     boolean matches(String entered, UUID tripId, int version) {
-        return MessageDigest.isEqual(pin(tripId, version).getBytes(StandardCharsets.UTF_8), entered.getBytes(StandardCharsets.UTF_8));
+        byte[] given = entered.getBytes(StandardCharsets.UTF_8);
+        boolean right = false;
+        for (byte[] signature : keys.signatures(text(tripId, version))) {
+            right |= MessageDigest.isEqual(digits(signature).getBytes(StandardCharsets.UTF_8), given);
+        }
+        return right;
+    }
+
+    private static String text(UUID tripId, int version) {
+        return tripId + ":" + version;
+    }
+
+    private static String digits(byte[] signature) {
+        return String.format(Locale.ROOT, "%04d", Long.remainderUnsigned(ByteBuffer.wrap(signature).getLong(), 10_000));
     }
 }

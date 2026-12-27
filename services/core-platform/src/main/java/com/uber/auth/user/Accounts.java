@@ -90,7 +90,7 @@ public class Accounts {
             passwords.matches(hash, passwordHash);
             transaction.executeWithoutResult(status -> {
                 status.setRollbackOnly();
-                users.saveAndFlush(UserEntity.create(nobody, Role.RIDER, hash, pii.encrypt(hash, nobody), null, null, PiiCipher.KEY_VERSION,
+                users.saveAndFlush(UserEntity.create(nobody, Role.RIDER, hash, pii.encrypt(hash, nobody), null, null, pii.keyVersion(),
                         "Nobody", passwordHash, "BLR"));
             });
         } catch (DataAccessException | TransactionException e) {
@@ -123,7 +123,7 @@ public class Accounts {
         UUID id = UuidV7.next();
         bloom.add(id);   // before the INSERT: a failed INSERT only leaves a harmless "maybe" in the filter
         UserEntity user = UserEntity.create(id, role, phoneHash, pii.encrypt(phone, id),
-                emailHash, email == null ? null : pii.encrypt(email, id), PiiCipher.KEY_VERSION, account.fullName().strip(), passwordHash, account.cityId().toUpperCase(Locale.ROOT));
+                emailHash, email == null ? null : pii.encrypt(email, id), pii.keyVersion(), account.fullName().strip(), passwordHash, account.cityId().toUpperCase(Locale.ROOT));
         try {
             transaction.executeWithoutResult(status -> {
                 users.saveAndFlush(user);

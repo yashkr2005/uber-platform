@@ -64,4 +64,9 @@ public class PhoneNumbers {
             throw new IllegalStateException("HmacSHA256 unavailable", e);
         }
     }
+
+    /** See KeyFingerprints. No number looks like this text, so it is nobody's hash. */
+    String fingerprint() {
+        return hash("fingerprint");
+    }
 }

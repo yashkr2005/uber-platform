@@ -48,7 +48,7 @@ public class Quotes {
         this.hexagons = hexagons;
         this.surge = surge;
         this.demand = demand;
-        this.tokens = new QuoteTokens(properties.quote().signingKey(), json);
+        this.tokens = new QuoteTokens(properties.quote().signingKey(), properties.quote().otherKeys(), json);
         this.meters = meters;
         for (String result : new String[]{"ok", "expired", "invalid"}) {
             meters.counter("pricing.quotes.checked", "result", result);

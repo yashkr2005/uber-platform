@@ -150,10 +150,10 @@ public class MyAccount {
             Sessions.Ended end = sessions.end(id, Sessions.Why.DELETED);
             jdbc.sql("""
                             UPDATE users SET deleted_at = now(), full_name = 'Deleted user', password_hash = 'deleted',
-                                phone_hash = encode(sha256(gen_random_uuid()::text::bytea), 'hex'), phone_encrypted = decode(repeat('00', 28), 'hex'),
+                                phone_hash = encode(sha256(gen_random_uuid()::text::bytea), 'hex'), phone_encrypted = :nothing,
                                 email_hash = NULL, email_encrypted = NULL
                             WHERE id = :id""")
-                    .param("id", id).update();
+                    .param("nothing", PiiCipher.nothing()).param("id", id).update();
             return end;
         });
         sessions.announce(ended);

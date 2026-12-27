@@ -9,17 +9,19 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
 import java.time.Duration;
+import java.util.List;
 
 /**
  * Settings under {@code uber.trips} (application.yml).
  *
  * @param pinKey       at least 32 random bytes in base64; whoever has it can calculate every ride PIN
+ * @param pinOtherKeys accepted too, while the key is being changed (docs/KEYS.md)
  * @param searchTime   how long a driver is searched before the trip ends with NO_DRIVER_FOUND
  * @param cancellation when a cancelled trip costs the rider something, see {@link CancellationFees}
  */
 @ConfigurationProperties("uber.trips")
 @Validated
-public record TripProperties(@NotBlank String pinKey, @NotNull @DurationMin(seconds = 1) @DurationMax(minutes = 15) Duration searchTime,
+public record TripProperties(@NotBlank String pinKey, @NotNull List<String> pinOtherKeys, @NotNull @DurationMin(seconds = 1) @DurationMax(minutes = 15) Duration searchTime,
                              @Valid @NotNull Cancellation cancellation) {
 
     /**

@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
 
@@ -57,13 +58,26 @@ class RidePinsTest {
         }
     }
 
+    /** The rider has seen a PIN, then the key is changed, then the car arrives. */
+    @Test
+    void whileTheKeyIsBeingChangedThePinOnTheScreenStillWorks() {
+        String old = Base64.getEncoder().encodeToString(key(7));
+        RidePins changing = new RidePins(new TripProperties(Base64.getEncoder().encodeToString(key(8)), List.of(old), Duration.ofMinutes(3), null));
+        UUID trip = UUID.fromString("019b0000-0000-7000-8000-000000000001");
+        String onTheScreen = pins(key(7)).pin(trip, 1);
+        assertThat(changing.pin(trip, 1)).isEqualTo(pins(key(8)).pin(trip, 1)).isNotEqualTo(onTheScreen);
+        assertThat(changing.matches(onTheScreen, trip, 1)).isTrue();
+        assertThat(changing.matches(changing.pin(trip, 1), trip, 1)).isTrue();
+        assertThat(pins(key(8)).matches(onTheScreen, trip, 1)).as("afterwards").isFalse();
+    }
+
     @Test
     void aBadKeyStopsTheStartWithoutShowingIt() {
         for (String bad : new String[]{"not base64 secret!", Base64.getEncoder().encodeToString(new byte[31])}) {
-            assertThatThrownBy(() -> new RidePins(new TripProperties(bad, Duration.ofMinutes(3), null)))
+            assertThatThrownBy(() -> new RidePins(new TripProperties(bad, List.of(), Duration.ofMinutes(3), null)))
                     .hasMessageContaining("uber.trips.pin-key").hasMessageNotContaining(bad);
         }
-        assertThat(new TripProperties("the key", Duration.ofMinutes(3), null).toString()).doesNotContain("the key");
+        assertThat(new TripProperties("the key", List.of(), Duration.ofMinutes(3), null).toString()).doesNotContain("the key");
     }
 
     private static byte[] key(int fill) {
@@ -73,6 +87,6 @@ class RidePinsTest {
     }
 
     private static RidePins pins(byte[] key) {
-        return new RidePins(new TripProperties(Base64.getEncoder().encodeToString(key), Duration.ofMinutes(3), null));
+        return new RidePins(new TripProperties(Base64.getEncoder().encodeToString(key), List.of(), Duration.ofMinutes(3), null));
     }
 }
