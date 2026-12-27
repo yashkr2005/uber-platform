@@ -51,7 +51,7 @@ extendedKeyUsage=serverAuth,clientAuth
 subjectAltName=DNS:$name,DNS:localhost,IP:127.0.0.1${CERT_EXTRA_NAME:+,DNS:$CERT_EXTRA_NAME}
 EOF
   openssl req -new -key $work/tls.key -subj "/O=uber-platform/CN=$name" -out $work/csr
-  openssl x509 -req -in $work/csr -CA $CA/ca.crt -CAkey $CA/ca.key -set_serial 0x$(openssl rand -hex 16) -sha256 \
+  openssl x509 -req -in $work/csr -CA $CA/ca.crt -CAkey $CA/ca.key -set_serial "0x$(openssl rand -hex 16)" -sha256 \
     -days "$DAYS" -extfile $work/ext -out $work/tls.crt 2>/dev/null
   cat $work/tls.key $work/tls.crt > $work/tls.pem   # both in one file, as Kafka wants it
   cp $CA/ca.crt $work/ca.crt

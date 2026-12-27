@@ -21,7 +21,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from testbed import MONITORING, Pace, Testbed, Usage  # noqa: E402
+from testbed import MONITORING, Pace, Testbed, Usage, sql  # noqa: E402
 from apps import check, failed, inspect  # noqa: E402
 
 SERVICES = ["core-platform", "location-gateway", "envoy", "postgres", "pgbouncer", "redis", "kafka", "osrm", "ratelimit", "payment-simulator", "load-phones"]

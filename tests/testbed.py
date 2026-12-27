@@ -312,7 +312,7 @@ class Pace:
     def once():
         """Steps per second of CPU time: how busy the computer is does not matter, only how fast."""
         start, n = time.thread_time(), 0
-        for n in range(1, 100_000):
+        for n in range(1, 100_000):  # noqa: B007  # counting is the work
             pass
         return n / (time.thread_time() - start)
 

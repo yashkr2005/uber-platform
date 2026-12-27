@@ -14,7 +14,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check audit dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check scripts-check audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -35,6 +35,8 @@ BUF        := github.com/bufbuild/buf/cmd/buf@v1.76.0
 GEN_GO     := google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 GEN_GO_GRPC:= google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
 GOVULNCHECK:= golang.org/x/vuln/cmd/govulncheck@v1.11.0
+RUFF       := ghcr.io/astral-sh/ruff:0.14.10-alpine@sha256:32dc2ec54b84613805e48195cda8affb8d945df03990478bd3df767ae332888b
+SHELLCHECK := koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d
 GITLEAKS   := zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 GITLEAKS_ENV := -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo
 GRPCURL    := fullstorydev/grpcurl:v1.9.3
@@ -119,6 +121,12 @@ monitoring-verify: ## Test the alert rules and check the monitoring configuratio
 
 docs-check: ## Look whether every link in the documents leads somewhere
 	@scripts/dev/check-links.py
+
+scripts-check: ## Look for unknown names and other mistakes in the shell and Python scripts, without running them
+	@# A drill of 40 minutes once failed in its last line, because of an import that was missing.
+	docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo $(RUFF) ruff check --no-cache --quiet --select F,E9,B --target-version py39 scripts tests
+	docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo $(SHELLCHECK) --severity=warning $$(git ls-files '*.sh')
+	@echo "The scripts have no mistake that can be seen without running them."
 
 dashboards: ## Regenerate the Grafana dashboards from scripts/monitoring/dashboards.py
 	@scripts/monitoring/dashboards.py

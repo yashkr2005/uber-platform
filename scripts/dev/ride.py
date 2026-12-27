@@ -68,7 +68,7 @@ def ride(rider, driver, admin):
         for phone in phones:
             phone.hang_up()
     log = redis("ACL", "LOG", "128").split("\nentry-id\n")   # one entry per login and command, not per try
-    ours = [e for e in log if (m := re.search(r"\nusername\n(core|gateway)\n", e)) and int(re.search(r"timestamp-last-updated\n(\d+)|$", e)[1] or 0) >= STARTED * 1000]
+    ours = [e for e in log if re.search(r"\nusername\n(core|gateway)\n", e) and int(re.search(r"timestamp-last-updated\n(\d+)|$", e)[1] or 0) >= STARTED * 1000]
     check("Redis has refused nothing to our services", [re.findall(r"\n(?:reason|object|username)\n(.*)", e) for e in ours])
     return {str(degrees) for place in (pickup, drop, *(at for _, at in car.trace)) for degrees in place}
 

@@ -139,6 +139,7 @@ SQL
 stop_it() { if [[ -f "$1/postmaster.pid" ]]; then pg_ctl -D "$1" -m "$2" -s -w -t 600 stop; fi; }
 
 # --- The proof -------------------------------------------------------------------
+# shellcheck disable=SC2120  # its argument comes from the command line (alone, below)
 prove() {
   local work=$ROOT/.proof begun=$SECONDS right=yes
   stop_it "$work" immediate
