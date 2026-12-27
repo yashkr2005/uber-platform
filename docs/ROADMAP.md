@@ -208,7 +208,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 **Shown by**
 - 508 Java tests, in the usual order and in reverse, against Postgres, PgBouncer, Redis and Kafka with certificates and the rights of production; all Go tests with the race detector, and again against the real Redis and Kafka.
-- The production profile started with its stand-ins, here and on GitHub: 98 checks of the services, and `make audit`: 82 attacks and searches, none got through. A whole ride with two phones is part of it. On the laptop's setup 109 and 79.
+- The production profile started with its stand-ins, here and on GitHub: 98 checks of the services (94 there, without a road map), and `make audit`: 82 attacks and searches, none got through. A whole ride with two phones is part of it. On the laptop's setup 109 and 79.
 - `EveryEndpointIT`: an endpoint taken out of its table fails the build, and so does one that lets in too many.
 - The keys for tokens, personal data and prices of the running system were changed: whoever was logged in stayed logged in, and every phone number was written again with the new key.
 - About fifty protections were taken out one at a time (Java, Go, Envoy, alert rules, rights in the running stack): a test or the audit noticed each. Four needed a better test first.
