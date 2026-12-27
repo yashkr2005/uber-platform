@@ -21,6 +21,7 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.MetadataUtils;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import io.opentelemetry.api.trace.Tracer;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,6 +71,7 @@ public class GatewayClient {
     private final GatewayProperties properties;
     private final StringRedisTemplate redis;
     private final MeterRegistry meters;
+    private final TracedCalls traced;
     private final Metadata token = new Metadata();
     /** One connection per pod, shared by all calls. Pods come and go: closed after 10 minutes without a call. */
     private final Cache<String, ManagedChannel> channels = Caffeine.newBuilder()
@@ -77,9 +79,10 @@ public class GatewayClient {
             .evictionListener((String address, ManagedChannel channel, RemovalCause cause) -> channel.shutdown())
             .build();
 
-    public GatewayClient(GatewayProperties properties, StringRedisTemplate redis, MeterRegistry meters) {
+    public GatewayClient(GatewayProperties properties, StringRedisTemplate redis, Tracer tracer, MeterRegistry meters) {
         this.properties = properties;
         this.redis = redis;
+        this.traced = new TracedCalls(tracer);
         this.meters = meters;
         token.put(AUTHORIZATION, "Bearer " + properties.grpcToken());
         for (String method : new String[]{"offer", "event", "tracking", "end_session"}) {   // all from the start: a graph shows 0, not a gap
@@ -160,7 +163,7 @@ public class GatewayClient {
         Duration limit = channel.getState(true) == ConnectivityState.READY ? properties.timeout() : properties.connectTimeout();
         try {
             result = work.apply(LocationGatewayServiceGrpc.newBlockingStub(channel)
-                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token))
+                    .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(token), traced)
                     .withDeadlineAfter(limit.toMillis(), TimeUnit.MILLISECONDS));
         } catch (StatusRuntimeException e) {
             // The code only: a description can repeat what was sent.

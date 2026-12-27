@@ -16,10 +16,12 @@ import java.util.UUID;
  * @param asked      IDs of drivers who declined or did not answer, separated by commas
  * @param offerId    of the driver asked last, whose time is up; null if nobody is asked
  * @param over       nobody has been found for long enough
+ * @param lateMs     how long ago somebody should have looked for a driver
+ * @param traceParent of the booking, see {@link com.uber.common.tracing.Tracing}
  */
 record Search(UUID tripId, String cityId, VehicleTier vehicleTier, double pickupLat, double pickupLng, double dropLat, double dropLng,
               long estimatedFare, String currency, Instant nextStepAt, String asked,
-              UUID offerId, UUID offerDriverId, boolean over) {
+              UUID offerId, UUID offerDriverId, boolean over, String traceParent, long lateMs) {
 
     GeoPoint pickup() {
         return new GeoPoint(pickupLat, pickupLng);

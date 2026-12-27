@@ -6,6 +6,7 @@ import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
 import com.uber.support.FakeGateway;
 import com.uber.support.IntegrationTest;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -41,7 +42,8 @@ class GatewayClientIT extends IntegrationTest {
     }
 
     private GatewayClient client(String address, String token) {
-        return new GatewayClient(new GatewayProperties(address, token, Duration.ofMillis(300), Duration.ofSeconds(1)), redis, new SimpleMeterRegistry());
+        return new GatewayClient(new GatewayProperties(address, token, Duration.ofMillis(300), Duration.ofSeconds(1)), redis,
+                OpenTelemetry.noop().getTracer("it"), new SimpleMeterRegistry());
     }
 
     private PushRideOfferRequest offer() {

@@ -8,11 +8,12 @@ import java.util.UUID;
  * @param orderId     also the key that makes a repeated call one order at the provider
  * @param chargeId    for a refund: the charge whose money goes back
  * @param providerRef null as long as we have no answer that the provider knows it
+ * @param traceParent of the ride, see {@link com.uber.common.tracing.Tracing}
  */
 record PaymentOrder(UUID orderId, UUID paymentId, Kind kind, UUID chargeId, String currency, long amount, Status status,
-                    String providerRef, int tries) {
+                    String providerRef, int tries, String traceParent) {
 
-    static final String COLUMNS = "order_id, payment_id, kind, charge_id, currency, amount, status, provider_ref, tries";
+    static final String COLUMNS = "order_id, payment_id, kind, charge_id, currency, amount, status, provider_ref, tries, trace_parent";
 
     enum Kind {
         CHARGE,

@@ -2,6 +2,7 @@ package com.uber.trip;
 
 import com.uber.common.background.RedisRounds;
 import com.uber.gateway.GatewayClient;
+import io.opentelemetry.context.Context;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -44,7 +45,7 @@ class LiveTracking {
     private final StringRedisTemplate redis;
     private final GatewayClient gateway;
     private final RedisRounds rounds;
-    private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService threads = Context.taskWrapping(Executors.newVirtualThreadPerTaskExecutor());   // stays in the trace of the ride
 
     LiveTracking(JdbcClient jdbc, StringRedisTemplate redis, GatewayClient gateway, RedisRounds rounds) {
         this.jdbc = jdbc;

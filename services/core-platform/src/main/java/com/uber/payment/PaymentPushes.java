@@ -1,6 +1,7 @@
 package com.uber.payment;
 
 import com.uber.common.id.UuidV7;
+import com.uber.common.tracing.Tracing;
 import com.uber.gateway.GatewayClient;
 import com.uber.grpc.dispatch.v1.PaymentUpdated;
 import com.uber.grpc.dispatch.v1.PushTripEventRequest;
@@ -24,7 +25,7 @@ class PaymentPushes {
     /** On a thread of its own: the provider that has sent the webhook is waiting for our answer. */
     @EventListener
     void tell(PaymentDecided decided) {
-        Thread.ofVirtual().name("payment-push").start(() -> gateway.event(PushTripEventRequest.newBuilder()
+        Tracing.start("payment-push", () -> gateway.event(PushTripEventRequest.newBuilder()
                 .setEventId(UuidV7.next().toString()).setTripId(decided.tripId().toString()).setTargetUserId(decided.riderId().toString())
                 .setPaymentUpdated(PaymentUpdated.newBuilder().setPaid(decided.status().equals("PAID"))
                         .setAmountMinorUnits(decided.amount()).setCurrency(decided.currency()))

@@ -117,15 +117,15 @@ public class MessageWorkers {
     }
 
     // "earliest": a new group must not skip a code that is waiting; old ones are recognised by their time.
-    // A batch may take long while Redis is away, hence the ten minutes.
+    // A batch may take long while Redis is away, hence the ten minutes; and its connection must not be closed meanwhile.
     @KafkaListener(id = "messages-sms", topics = MessageQueue.TOPIC, batch = "true", concurrency = "2",
-            properties = {"auto.offset.reset=earliest", "max.poll.records=200", "max.poll.interval.ms=600000"})
+            properties = {"auto.offset.reset=earliest", "max.poll.records=200", "max.poll.interval.ms=600000", "connections.max.idle.ms=660000"})
     void sms(List<String> tickets) {
         deliverAll(Channel.SMS, tickets);
     }
 
     @KafkaListener(id = "messages-email", topics = MessageQueue.TOPIC, batch = "true", concurrency = "2",
-            properties = {"auto.offset.reset=earliest", "max.poll.records=200", "max.poll.interval.ms=600000"})
+            properties = {"auto.offset.reset=earliest", "max.poll.records=200", "max.poll.interval.ms=600000", "connections.max.idle.ms=660000"})
     void email(List<String> tickets) {
         deliverAll(Channel.EMAIL, tickets);
     }

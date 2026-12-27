@@ -2,6 +2,7 @@ package com.uber.dispatch;
 
 import com.uber.common.web.ApiException;
 import com.uber.dispatch.DriverSearch.Candidate;
+import com.uber.common.tracing.Tracing;
 import com.uber.driver.DriverPresence;
 import com.uber.grpc.dispatch.v1.DeliveryStatus;
 import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
@@ -16,6 +17,8 @@ import com.uber.support.TestApi.Account;
 import com.uber.trip.Trip;
 import com.uber.trip.TripStatus;
 import com.uber.trip.Trips;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -36,6 +39,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
@@ -52,7 +56,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DispatchIT extends IntegrationTest {
 
     @Autowired
+    MeterRegistry meters;
+    @Autowired
     Road road;
+    @Autowired
+    Tracing tracing;
     @Autowired
     Trips trips;
     @Autowired
@@ -273,7 +281,7 @@ class DispatchIT extends IntegrationTest {
             end.await();
             return List.of();
         });
-        Dispatcher other = new Dispatcher(client, slow, offers, trips, presence, properties, new SimpleMeterRegistry());
+        Dispatcher other = new Dispatcher(client, slow, offers, trips, presence, tracing, properties, new SimpleMeterRegistry());
         try {
             road.book(rider);
             for (int i = 0; i < 2000 && hangs.getCount() > 0; i++) {
@@ -291,6 +299,19 @@ class DispatchIT extends IntegrationTest {
         }
     }
 
+    /** The goal for the search counts from when it was due. The time it took itself would look fine while all pods are too busy to start. */
+    @Test
+    void theDelayCountsFromTheMomentSomebodyShouldHaveLooked() {
+        Timer delay = meters.get("dispatch.delay").timer();
+        double before = delay.totalTime(TimeUnit.SECONDS);
+        UUID trip = road.book(rider).tripId();   // nobody drives, so it is looked at again and again
+        jdbc.update("UPDATE active_trips SET next_step_at = now() - interval '40 seconds' WHERE trip_id = ?", trip);
+        for (int i = 0; i < 100 && delay.totalTime(TimeUnit.SECONDS) - before < 40; i++) {
+            pause(50);
+        }
+        assertThat(delay.totalTime(TimeUnit.SECONDS) - before).isBetween(40.0, 60.0);
+    }
+
     /** The pod was not dead, it only hung for longer than its lease. When it wakes up, the trip is not its any more. */
     @Test
     void aPodThatWakesUpTooLateChangesNothing() {
@@ -299,7 +320,7 @@ class DispatchIT extends IntegrationTest {
         jdbc.update("UPDATE active_trips SET next_step_at = now() + interval '1 minute' WHERE trip_id = ?", trip);
         double done = offers.count(Offers.Result.MADE).count();
         Search late = new Search(trip, "BLR", VehicleTier.MINI, PICKUP.lat(), PICKUP.lng(), PICKUP.lat(), PICKUP.lng(), 100, "INR",
-                Instant.now().minusSeconds(3), "", null, null, false);
+                Instant.now().minusSeconds(3), "", null, null, false, null, 0);
         assertThat(offers.make(late, new Candidate(driver, 60))).isEqualTo(Offers.Result.TRIP_GONE);
         assertThat(GATEWAY.offers).isEmpty();
         assertThat(offers.count(Offers.Result.MADE).count()).isEqualTo(done);

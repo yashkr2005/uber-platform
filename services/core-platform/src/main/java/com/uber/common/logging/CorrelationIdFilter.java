@@ -25,9 +25,12 @@ import java.util.regex.Pattern;
  * {@code request_id} field, and one search in the log tool shows the whole
  * request. The ID is also returned in the {@code X-Request-Id} response header,
  * so a rider's support ticket can quote it.
+ *
+ * <p>It runs right after Spring's filter that begins the span of a request (at
+ * {@code HIGHEST_PRECEDENCE + 1}), so the line about the request has its {@code trace_id} too.
  */
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
+@Order(Ordered.HIGHEST_PRECEDENCE + 2)
 public class CorrelationIdFilter extends OncePerRequestFilter {
 
     public static final String REQUEST_ID_HEADER = "X-Request-Id";

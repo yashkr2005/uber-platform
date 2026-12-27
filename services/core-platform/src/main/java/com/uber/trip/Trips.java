@@ -4,6 +4,7 @@ import com.uber.common.db.ReadReplica;
 import com.uber.common.db.Sql;
 import com.uber.common.id.UuidV7;
 import com.uber.common.outbox.Outbox;
+import com.uber.common.tracing.Tracing;
 import com.uber.common.web.ApiException;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -58,18 +59,20 @@ public class Trips {
     private final Outbox outbox;
     private final CancellationFees fees;
     private final ReadReplica replica;
+    private final Tracing tracing;
     private final ApplicationEventPublisher events;
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
     private final Timer timeToDriver;
 
-    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, CancellationFees fees, ReadReplica replica, ApplicationEventPublisher events,
-                 MeterRegistry meters, PlatformTransactionManager transactions) {
+    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, CancellationFees fees, ReadReplica replica, Tracing tracing,
+                 ApplicationEventPublisher events, MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.pins = pins;
         this.outbox = outbox;
         this.fees = fees;
         this.replica = replica;
+        this.tracing = tracing;
         this.events = events;
         this.meters = meters;
         this.transaction = new TransactionTemplate(transactions);
@@ -93,7 +96,7 @@ public class Trips {
     // --- Reading ---------------------------------------------------------------------
 
     /** Found in one monthly partition: the time a trip was created is part of its ID. */
-    Optional<Trip> find(UUID tripId) {
+    public Optional<Trip> find(UUID tripId) {
         if (tripId.version() != 7) {
             return Optional.empty();
         }
@@ -141,7 +144,7 @@ public class Trips {
                             WHERE trip_id = :trip""")
                     .param("driver", driverId).param("trip", active.tripId()).update();
             Trip before = find(active.tripId()).orElseThrow();
-            Trip after = write(before, TripStatus.DRIVER_ASSIGNED, Party.DRIVER, "assigned_at = :at, driver_id = :driver",
+            Trip after = write(before, active, TripStatus.DRIVER_ASSIGNED, Party.DRIVER, "assigned_at = :at, driver_id = :driver",
                     Map.of("driver", driverId), Map.of());
             return new Done(after, active, () -> timeToDriver.record(Duration.between(after.createdAt(), after.assignedAt())));
         });
@@ -151,7 +154,7 @@ public class Trips {
         return change(() -> {
             Locked trip = lockAs(tripId, driverId);
             return trip.is(TripStatus.DRIVER_ARRIVED) ? trip.unchanged()
-                    : trip.done(write(trip.trip(), TripStatus.DRIVER_ARRIVED, trip.party(), "arrived_at = :at", Map.of(), Map.of()));
+                    : trip.done(write(trip.trip(), trip.active(), TripStatus.DRIVER_ARRIVED, trip.party(), "arrived_at = :at", Map.of(), Map.of()));
         });
     }
 
@@ -183,7 +186,7 @@ public class Trips {
                         "This is not the rider's PIN; tries left: " + left);
                 return trip.unchanged();
             }
-            Trip after = write(trip.trip(), TripStatus.IN_PROGRESS, trip.party(), "started_at = :at", Map.of(), Map.of());
+            Trip after = write(trip.trip(), trip.active(), TripStatus.IN_PROGRESS, trip.party(), "started_at = :at", Map.of(), Map.of());
             return new Done(after, trip.active(), () -> pinEntries("ok").increment());
         });
         if (refused[0] != null) {
@@ -214,7 +217,7 @@ public class Trips {
                 return trip.unchanged();
             }
             Trip before = trip.trip();
-            Trip after = write(before, TripStatus.COMPLETED, trip.party(), "completed_at = :at, final_fare = estimated_fare", Map.of(),
+            Trip after = write(before, trip.active(), TripStatus.COMPLETED, trip.party(), "completed_at = :at, final_fare = estimated_fare", Map.of(),
                     Map.of("fare", before.estimatedFare(), "currency", before.currency()));
             end(after);
             return trip.done(after);
@@ -265,7 +268,7 @@ public class Trips {
             details.put("fare", fee);   // starts the payment, see TripCharges
             details.put("currency", trip.trip().currency());
         }
-        Trip after = write(trip.trip(), TripStatus.CANCELLED, who,
+        Trip after = write(trip.trip(), trip.active(), TripStatus.CANCELLED, who,
                 "cancelled_at = :at, cancelled_by = :by, cancellation_reason = :reason, final_fare = :fee",
                 Map.of("by", who.name(), "reason", reason.name(), "fee", fee), details);
         end(after);
@@ -278,9 +281,9 @@ public class Trips {
     private record Done(Trip trip, Active active, Runnable then) {
     }
 
-    /** A row of active_trips. offerOpen: by the clock of the database. */
+    /** A row of active_trips. offerOpen: by the clock of the database. traceParent: see {@link Tracing}. */
     private record Active(UUID tripId, UUID driverId, UUID offerId, UUID offerDriverId, boolean offerOpen, int pinVersion, int pinAttempts,
-                          Integer pickupEtaSeconds) {
+                          Integer pickupEtaSeconds, String traceParent) {
     }
 
     private record Locked(Trip trip, Active active, Party party) {
@@ -309,7 +312,7 @@ public class Trips {
         if (done.then() != null) {
             done.then().run();
         }
-        tell(new TripChanged(trip, done.active().offerId(), done.active().offerDriverId()));
+        Tracing.in(done.active().traceParent(), () -> tell(new TripChanged(trip, done.active().offerId(), done.active().offerDriverId())));
         return trip;
     }
 
@@ -331,7 +334,7 @@ public class Trips {
     private Optional<Active> lock(String condition, UUID id) {
         return jdbc.sql("""
                         SELECT trip_id, driver_id, offer_id, offer_driver_id, coalesce(offer_expires_at > now(), false) AS offer_open,
-                               pin_version, pin_attempts, pickup_eta_seconds
+                               pin_version, pin_attempts, pickup_eta_seconds, trace_parent
                         FROM active_trips WHERE\s""" + condition + " FOR UPDATE")
                 .param("id", id).query(Active.class).optional();
     }
@@ -350,8 +353,13 @@ public class Trips {
         }
     }
 
-    private Trip write(Trip before, TripStatus to, Party who, String set, Map<String, Object> params, Map<String, ?> details) {
+    private Trip write(Trip before, Active active, TripStatus to, Party who, String set, Map<String, Object> params, Map<String, ?> details) {
         requireStep(before, to, who);
+        return tracing.step("trip " + to, active == null ? null : active.traceParent(), before.tripId(),
+                () -> write(before, to, set, params, details));
+    }
+
+    private Trip write(Trip before, TripStatus to, String set, Map<String, Object> params, Map<String, ?> details) {
         // Never earlier than the step before, even if this pod's clock is a little behind the other's.
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         Instant at = now.isBefore(before.changedAt()) ? before.changedAt() : now;

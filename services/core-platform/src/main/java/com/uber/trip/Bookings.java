@@ -2,6 +2,7 @@ package com.uber.trip;
 
 import com.uber.common.db.Sql;
 import com.uber.common.id.UuidV7;
+import com.uber.common.tracing.Tracing;
 import com.uber.common.web.ApiException;
 import com.uber.pricing.Quote;
 import com.uber.pricing.Quotes;
@@ -99,6 +100,7 @@ public class Bookings {
         checks.forEach(check -> check.mayBook(riderId));
         Quote quote = quotes.check(quoteToken, riderId, tier);
         UUID tripId = UuidV7.next();
+        Tracing.note("trip_id", tripId);
         Result result = transaction.execute(status -> {
             Result r = save(tripId, riderId, key, hash, quote, quoteToken, tier);
             if (r != Result.CREATED) {
@@ -150,10 +152,10 @@ public class Bookings {
                 .param("surge", BigDecimal.valueOf(quote.surgePercent(), 2)).param("quoteHash", sha256(quoteToken))
                 .query(Trip.class).single();
         int first = jdbc.sql("""
-                        INSERT INTO active_trips (rider_id, trip_id, trip_created_at, search_ends_at)
-                        VALUES (:rider, :trip, :created, now() + :search * interval '1 millisecond') ON CONFLICT (rider_id) DO NOTHING""")
+                        INSERT INTO active_trips (rider_id, trip_id, trip_created_at, search_ends_at, trace_parent)
+                        VALUES (:rider, :trip, :created, now() + :search * interval '1 millisecond', :here) ON CONFLICT (rider_id) DO NOTHING""")
                 .param("rider", riderId).param("trip", tripId).param("created", Sql.time(created))
-                .param("search", properties.searchTime().toMillis()).update();
+                .param("search", properties.searchTime().toMillis()).param("here", Tracing.here()).update();   // everything that follows belongs to this tap
         if (first == 0) {
             return Result.TRIP_ACTIVE;
         }

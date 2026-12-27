@@ -14,6 +14,16 @@ spring:
     user: ${POSTGRES_USER}
     password: ${POSTGRES_PASSWORD}
 
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+  opentelemetry:
+    tracing:
+      export:
+        otlp:
+          endpoint: ${OTLP_TRACES_URL:http://localhost:4318/v1/traces}   # Jaeger: http://localhost:16686
+
 # Local development only: allows Cloudflare's test CAPTCHA secret (from infra/.env), the
 # dev SMS outbox (`make sms-code PHONE=+91...` shows a code), and Mailpit, which keeps every
 # mail on this machine (http://localhost:8025). With Brevo's login in infra/.env, mails go

@@ -1,6 +1,7 @@
 package com.uber.payment;
 
 import com.uber.common.resilience.CircuitBreakers;
+import com.uber.common.tracing.Tracing;
 import com.uber.payment.PaymentProvider.OrderState;
 import com.uber.payment.PaymentProvider.Unavailable;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
@@ -45,16 +46,18 @@ class PaymentOrders {
     private final PaymentProvider provider;
     private final PaymentProperties.Provider config;
     private final CircuitBreaker breaker;
+    private final Tracing tracing;
     private final MeterRegistry meters;
     private volatile double oldestSeconds;
     private volatile boolean failing;
 
-    PaymentOrders(JdbcClient jdbc, Payments payments, PaymentProvider provider, PaymentProperties properties, MeterRegistry meters) {
+    PaymentOrders(JdbcClient jdbc, Payments payments, PaymentProvider provider, PaymentProperties properties, Tracing tracing, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.payments = payments;
         this.provider = provider;
         this.config = properties.provider();
         this.breaker = CircuitBreakers.create("payment.provider", config.circuitBreaker(), e -> e instanceof Unavailable, meters);
+        this.tracing = tracing;
         this.meters = meters;
         Gauge.builder("payments.orders.oldest.seconds", this, o -> o.oldestSeconds)
                 .description("How long the oldest order has been waiting for its end").baseUnit("seconds").register(meters);
@@ -95,7 +98,7 @@ class PaymentOrders {
                         + " ORDER BY next_step_at LIMIT :limit FOR UPDATE SKIP LOCKED) RETURNING " + PaymentOrder.COLUMNS)
                 .param("ours", OURS.toMillis()).param("limit", limit).query(PaymentOrder.class).list();
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
-            orders.forEach(order -> pool.submit(() -> step(order)));
+            orders.forEach(order -> pool.submit(() -> tracing.step("payment order", order.traceParent(), null, () -> step(order))));
         }   // waits for all
         return orders.size();
     }
@@ -151,7 +154,8 @@ class PaymentOrders {
         long started = System.nanoTime();
         String result = "failed";
         try {
-            T answer = breaker.executeSupplier(work);
+            // Its ID is not sent along: the provider is another company.
+            T answer = tracing.step("payment provider " + name, Tracing.here(), null, () -> breaker.executeSupplier(work));
             result = "ok";
             return answer;
         } finally {

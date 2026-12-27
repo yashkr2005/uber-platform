@@ -19,6 +19,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.TransactionException;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -78,7 +79,7 @@ class OutboxRelay {
                 .description("Age of the oldest event that is not in Kafka yet").register(meters);
     }
 
-    record Event(UUID eventId, UUID aggregateId, String eventType, String topic, String payload) {
+    record Event(UUID eventId, UUID aggregateId, String eventType, String topic, String payload, String traceParent) {
     }
 
     @Scheduled(fixedDelay = 200)
@@ -104,7 +105,8 @@ class OutboxRelay {
     /** The first waiting event of each trip, if it is due. */
     List<Event> next() {
         return jdbc.sql("""
-                        SELECT event_id, aggregate_id, event_type, topic, payload::text AS payload FROM outbox_events e
+                        SELECT event_id, aggregate_id, event_type, topic, payload::text AS payload,
+                               headers->>'traceparent' AS trace_parent FROM outbox_events e
                         WHERE status = 'PENDING' AND next_attempt_at <= now() AND NOT EXISTS (
                             SELECT 1 FROM outbox_events p
                             WHERE p.status = 'PENDING' AND p.aggregate_id = e.aggregate_id AND p.seq < e.seq)
@@ -121,6 +123,9 @@ class OutboxRelay {
         for (Event event : batch) {
             try {
                 ProducerRecord<String, String> record = new ProducerRecord<>(event.topic(), event.aggregateId().toString(), event.payload());
+                if (event.traceParent() != null) {
+                    record.headers().add("traceparent", event.traceParent().getBytes(StandardCharsets.US_ASCII));
+                }
                 sent.add(kafka.send(record));
             } catch (KafkaException | org.apache.kafka.common.KafkaException e) {
                 // Kafka did not say where to send it, and asking took two seconds. The rest comes with the next

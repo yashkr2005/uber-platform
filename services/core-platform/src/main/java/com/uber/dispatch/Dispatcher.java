@@ -1,6 +1,7 @@
 package com.uber.dispatch;
 
 import com.uber.common.db.Sql;
+import com.uber.common.tracing.Tracing;
 import com.uber.dispatch.DriverSearch.Candidate;
 import com.uber.driver.DriverPresence;
 import com.uber.trip.CancelReason;
@@ -57,26 +58,32 @@ public class Dispatcher {
     private final Offers offers;
     private final Trips trips;
     private final DriverPresence presence;
+    private final Tracing tracing;
     private final DispatchProperties properties;
     private final MeterRegistry meters;
+    private final Timer delay;
     private final Semaphore slots;
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
     private volatile State state = new State(0, 0, 0, 0);
     private volatile boolean reported;
 
-    public Dispatcher(JdbcClient jdbc, DriverSearch drivers, Offers offers, Trips trips, DriverPresence presence,
+    public Dispatcher(JdbcClient jdbc, DriverSearch drivers, Offers offers, Trips trips, DriverPresence presence, Tracing tracing,
                       DispatchProperties properties, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.drivers = drivers;
         this.offers = offers;
         this.trips = trips;
         this.presence = presence;
+        this.tracing = tracing;
         this.properties = properties;
         this.meters = meters;
         this.slots = new Semaphore(properties.parallel());
         for (Step step : Step.values()) {
             timer(step);
         }
+        this.delay = Timer.builder("dispatch.delay").description("From the moment a driver should have been looked for until that was done")
+                .serviceLevelObjectives(Duration.ofMillis(500), Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(5), Duration.ofSeconds(15))
+                .register(meters);
         Gauge.builder("trips.searching", () -> state.searching()).description("Trips that look for a driver").register(meters);
         Gauge.builder("trips.riding", () -> state.riding()).description("Trips with a driver that have not ended").register(meters);
         Gauge.builder("trips.old", () -> state.old()).description("Trips that have not ended after six hours").register(meters);
@@ -160,25 +167,32 @@ public class Dispatcher {
     private List<Search> claim(String condition, UUID tripId, int most) {
         return jdbc.sql("""
                         WITH due AS (
-                            SELECT trip_id FROM active_trips
+                            SELECT trip_id, next_step_at AS due_at FROM active_trips
                             WHERE\s""" + condition + """
                              driver_id IS NULL AND next_step_at <= now()
                             ORDER BY next_step_at LIMIT :most FOR UPDATE SKIP LOCKED
                         ), ours AS (
                             UPDATE active_trips a SET next_step_at = now() + :lease * interval '1 millisecond'
-                            FROM due WHERE a.trip_id = due.trip_id RETURNING a.*
+                            FROM due WHERE a.trip_id = due.trip_id RETURNING a.*, due.due_at
                         )
                         SELECT t.trip_id, t.city_id, t.vehicle_tier, t.pickup_lat, t.pickup_lng, t.drop_lat, t.drop_lng,
                                t.estimated_fare, t.currency, o.next_step_at, array_to_string(o.asked_driver_ids, ',') AS asked,
-                               o.offer_id, o.offer_driver_id, o.search_ends_at <= now() AS over
+                               o.offer_id, o.offer_driver_id, o.search_ends_at <= now() AS over, o.trace_parent,
+                               (extract(epoch FROM now() - o.due_at) * 1000)::bigint AS late_ms
                         FROM ours o JOIN trips t ON t.trip_id = o.trip_id AND t.created_at = o.trip_created_at""")
                 .param("trip", tripId).param("most", most).param("lease", LEASE.toMillis()).query(Search.class).list();
     }
 
     private void step(Search trip) {
         long started = System.nanoTime();
-        Step step = lookForADriver(trip, started);
-        timer(step).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        Step step = tracing.step("look for a driver", trip.traceParent(), trip.tripId(), () -> {
+            Step result = lookForADriver(trip, started);
+            Tracing.note("result", result);
+            return result;
+        });
+        long took = System.nanoTime() - started;
+        timer(step).record(took, TimeUnit.NANOSECONDS);
+        delay.record(TimeUnit.MILLISECONDS.toNanos(trip.lateMs()) + took, TimeUnit.NANOSECONDS);
     }
 
     private Step lookForADriver(Search trip, long started) {

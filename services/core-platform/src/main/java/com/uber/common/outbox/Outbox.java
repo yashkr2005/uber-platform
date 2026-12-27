@@ -1,6 +1,7 @@
 package com.uber.common.outbox;
 
 import com.uber.common.id.UuidV7;
+import com.uber.common.tracing.Tracing;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
@@ -39,15 +40,17 @@ public class Outbox {
     @Transactional(propagation = Propagation.MANDATORY)
     public void add(String topic, String aggregateType, UUID aggregateId, String eventType, Map<String, ?> payload) {
         UUID eventId = UuidV7.next();
+        String here = Tracing.here();   // whoever reads the event goes on in the same trace
         Map<String, Object> full = new LinkedHashMap<>();
         full.put("event_id", eventId);
         full.put("type", eventType);
         full.putAll(payload);
         jdbc.sql("""
-                        INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, topic, payload)
-                        VALUES (:id, :aggregateType, :aggregate, :type, :topic, CAST(:payload AS jsonb))""")
+                        INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, topic, payload, headers)
+                        VALUES (:id, :aggregateType, :aggregate, :type, :topic, CAST(:payload AS jsonb), CAST(:headers AS jsonb))""")
                 .param("id", eventId).param("aggregateType", aggregateType).param("aggregate", aggregateId)
                 .param("type", eventType).param("topic", topic).param("payload", json.writeValueAsString(full))
+                .param("headers", here == null ? "{}" : json.writeValueAsString(Map.of("traceparent", here)))
                 .update();
     }
 }

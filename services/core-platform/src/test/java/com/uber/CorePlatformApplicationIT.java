@@ -1,6 +1,7 @@
 package com.uber;
 
 import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.coyote.http11.AbstractHttp11Protocol;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -54,6 +55,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CorePlatformApplicationIT extends IntegrationTest {
 
     @Autowired
+    MeterRegistry meters;
+
+    @Autowired
     JdbcTemplate jdbc;
 
     @Autowired
@@ -98,9 +102,19 @@ class CorePlatformApplicationIT extends IntegrationTest {
                 """, Integer.class);
         assertThat(tables).isEqualTo(7);
 
-        Integer tripPartitions = jdbc.queryForObject(
-                "SELECT count(*) FROM pg_inherits WHERE inhparent = 'trips'::regclass", Integer.class);
-        assertThat(tripPartitions).as("current month + 3 ahead").isEqualTo(4);
+        assertThat(monthsAhead()).as("current month + 3 ahead").isEqualTo(4);
+    }
+
+    /** Partitions from this month on. Tests of the history add months of the past. */
+    private int monthsAhead() {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+                WHERE i.inhparent = 'trips'::regclass AND c.relname >= to_char(now() AT TIME ZONE 'UTC', '"trips_"YYYY_MM')""", Integer.class);
+    }
+
+    /** As the alert on the last partition sees it. */
+    private double daysWithPartitions() {
+        return meters.get("trips.partitions.left").gauge().value() / 86_400;
     }
 
     // --- Partition upkeep job ------------------------------------------------
@@ -120,12 +134,15 @@ class CorePlatformApplicationIT extends IntegrationTest {
                 SELECT max(c.relname) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
                 WHERE i.inhparent = 'trips'::regclass
                 """, String.class);
+        double before = daysWithPartitions();
+        assertThat(before).as("three whole months after this one").isBetween(88.0, 124.0);
         jdbc.execute("DROP TABLE " + furthest);
+        tripPartitions.measure();
+        assertThat(daysWithPartitions()).as("the alert sees a missing month").isBetween(before - 31.5, before - 27.5);
 
         assertThat(tripPartitions.ensureTripPartitions()).isEqualTo(1);
-        assertThat(jdbc.queryForObject(
-                "SELECT count(*) FROM pg_inherits WHERE inhparent = 'trips'::regclass", Integer.class))
-                .isEqualTo(4);
+        assertThat(daysWithPartitions()).isBetween(before - 0.01, before + 0.01);
+        assertThat(monthsAhead()).isEqualTo(4);
     }
 
     // --- PgBouncer + prepared statements -------------------------------------
@@ -220,6 +237,7 @@ class CorePlatformApplicationIT extends IntegrationTest {
         assertThat(line.path("service").path("name").asString()).isEqualTo("core-platform");
         assertThat(line.path("log").path("level").asString()).isEqualTo("INFO");
         assertThat(line.has("@timestamp")).isTrue();
+        assertThat(line.path("trace_id").asString()).as("one search finds it here, in the gateway's log and in Jaeger").matches("[0-9a-f]{32}");
     }
 
     @Test

@@ -2,12 +2,14 @@ package com.uber.payment;
 
 import com.uber.common.db.ReadReplica;
 import com.uber.common.id.UuidV7;
+import com.uber.common.tracing.Tracing;
 import com.uber.common.web.ApiException;
 import com.uber.payment.Ledger.Account;
 import com.uber.payment.Ledger.Type;
 import com.uber.payment.PaymentProvider.OrderState;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -21,6 +23,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static com.uber.payment.Ledger.credit;
@@ -72,19 +75,25 @@ public class Payments {
     private final Ledger ledger;
     private final PaymentProperties properties;
     private final ReadReplica replica;
+    private final Tracing tracing;
     private final ApplicationEventPublisher events;
     private final MeterRegistry meters;
+    private final Timer decision;
     private final TransactionTemplate transaction;
 
-    public Payments(JdbcClient jdbc, Ledger ledger, PaymentProperties properties, ReadReplica replica, ApplicationEventPublisher events,
+    public Payments(JdbcClient jdbc, Ledger ledger, PaymentProperties properties, ReadReplica replica, Tracing tracing, ApplicationEventPublisher events,
                     MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.ledger = ledger;
         this.properties = properties;
         this.replica = replica;
+        this.tracing = tracing;
         this.events = events;
         this.meters = meters;
         this.transaction = new TransactionTemplate(transactions);
+        this.decision = Timer.builder("payments.decision").description("From the order to charge a rider until the provider's answer was in the books")
+                .serviceLevelObjectives(Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofMinutes(15))
+                .register(meters);
         for (Payment.Status status : Payment.Status.values()) {   // all from the start: a graph shows 0, not a gap
             changes(status);
         }
@@ -134,8 +143,9 @@ public class Payments {
     /** @param alsoSave runs in the same transaction, whatever the result is */
     Result settle(OrderState state, Consumer<Result> alsoSave) {
         Runnable[] afterwards = {() -> { }};
+        String[] ride = new String[1];
         Result result = transaction.execute(status -> {
-            Result r = settleLocked(state, afterwards);
+            Result r = settleLocked(state, afterwards, ride);
             alsoSave.accept(r);
             return r;
         });
@@ -144,11 +154,11 @@ public class Payments {
             log.atError().addKeyValue("order_id", state.orderId()).addKeyValue("result", result).addKeyValue("provider_status", state.status())
                     .log("payment_provider_disagrees");
         }
-        afterwards[0].run();
+        Tracing.in(ride[0], afterwards[0]);
         return result;
     }
 
-    private Result settleLocked(OrderState state, Runnable[] afterwards) {
+    private Result settleLocked(OrderState state, Runnable[] afterwards, String[] ride) {
         // First the payment, then its orders, in every transaction: so two of them never wait for each other in a circle.
         Payment payment = jdbc.sql("SELECT " + Payment.COLUMNS
                         + " FROM payments WHERE payment_id = (SELECT payment_id FROM payment_orders WHERE order_id = :order) FOR UPDATE")
@@ -171,24 +181,30 @@ public class Payments {
         if (order.status() == PaymentOrder.Status.SUCCEEDED) {
             return Result.TOO_LATE;
         }
-        // Also from FAILED to SUCCEEDED: money that has arrived has to be in the books, whatever was said before.
-        jdbc.sql("""
-                        UPDATE payment_orders SET status = :status, failure_code = :failure, ended_at = now(),
-                               provider_ref = :ref, provider_created_at = to_timestamp(:created / 1000.0)
-                        WHERE order_id = :id""")
-                .param("status", now.name()).param("failure", state.failureCode()).param("ref", state.reference())
-                .param("created", state.createdAt().toEpochMilli()).param("id", order.orderId()).update();
-        if (order.kind() != PaymentOrder.Kind.CHARGE) {
-            refundEnded(payment, order, now);
-        } else if (now == PaymentOrder.Status.SUCCEEDED) {
-            paid(payment, order, afterwards);
-        } else {
-            declined(payment, state.failureCode(), afterwards);
-        }
+        ride[0] = order.traceParent();
+        tracing.step("payment " + order.kind().name().toLowerCase(Locale.ROOT) + " " + now.name().toLowerCase(Locale.ROOT), ride[0], payment.tripId(),
+                () -> end(payment, order, now, state, afterwards));
         return Result.APPLIED;
     }
 
-    private void paid(Payment payment, PaymentOrder order, Runnable[] afterwards) {
+    private void end(Payment payment, PaymentOrder order, PaymentOrder.Status now, OrderState state, Runnable[] afterwards) {
+        // Also from FAILED to SUCCEEDED: money that has arrived has to be in the books, whatever was said before.
+        long tookMs = jdbc.sql("""
+                        UPDATE payment_orders SET status = :status, failure_code = :failure, ended_at = now(),
+                               provider_ref = :ref, provider_created_at = to_timestamp(:created / 1000.0)
+                        WHERE order_id = :id RETURNING (extract(epoch FROM ended_at - created_at) * 1000)::bigint""")
+                .param("status", now.name()).param("failure", state.failureCode()).param("ref", state.reference())
+                .param("created", state.createdAt().toEpochMilli()).param("id", order.orderId()).query(Long.class).single();
+        if (order.kind() != PaymentOrder.Kind.CHARGE) {
+            refundEnded(payment, order, now);
+        } else if (now == PaymentOrder.Status.SUCCEEDED) {
+            paid(payment, order, tookMs, afterwards);
+        } else {
+            declined(payment, state.failureCode(), tookMs, afterwards);
+        }
+    }
+
+    private void paid(Payment payment, PaymentOrder order, long tookMs, Runnable[] afterwards) {
         ledger.post("received:" + order.orderId(), Type.PAYMENT_RECEIVED, payment.tripId(), order.currency(),
                 debit(Account.PAYMENT_GATEWAY_CLEARING, null, order.amount()), credit(Account.RIDER, payment.riderId(), order.amount()));
         if (payment.status() == Payment.Status.PAID || payment.status() == Payment.Status.WAIVED) {
@@ -199,16 +215,16 @@ public class Payments {
         }
         jdbc.sql("UPDATE payments SET status = 'PAID', paid_at = now(), paid_by = :order, failure_code = NULL WHERE payment_id = :id")
                 .param("order", order.orderId()).param("id", payment.paymentId()).update();
-        afterwards[0] = () -> decided(payment, Payment.Status.PAID);
+        afterwards[0] = () -> decided(payment, Payment.Status.PAID, tookMs);
     }
 
-    private void declined(Payment payment, String why, Runnable[] afterwards) {
+    private void declined(Payment payment, String why, long tookMs, Runnable[] afterwards) {
         if (payment.status() != Payment.Status.PENDING) {
             return;
         }
         jdbc.sql("UPDATE payments SET status = 'FAILED', failure_code = :why WHERE payment_id = :id")
                 .param("why", why).param("id", payment.paymentId()).update();
-        afterwards[0] = () -> decided(payment, Payment.Status.FAILED);
+        afterwards[0] = () -> decided(payment, Payment.Status.FAILED, tookMs);
     }
 
     private void refundEnded(Payment payment, PaymentOrder order, PaymentOrder.Status now) {
@@ -227,8 +243,9 @@ public class Payments {
                 .addKeyValue("again", failed < MAX_ORDERS).log("refund_failed");
     }
 
-    private void decided(Payment payment, Payment.Status status) {
+    private void decided(Payment payment, Payment.Status status, long tookMs) {
         changes(status).increment();
+        decision.record(tookMs, TimeUnit.MILLISECONDS);
         replica.changed(payment.riderId(), payment.driverId());
         log.atInfo().addKeyValue("trip_id", payment.tripId()).addKeyValue("payment_id", payment.paymentId()).addKeyValue("status", status)
                 .log("payment_decided");
@@ -338,10 +355,11 @@ public class Payments {
     private UUID order(UUID paymentId, PaymentOrder.Kind kind, UUID chargeId, long amount, String currency, Duration later) {
         UUID id = UuidV7.next();
         jdbc.sql("""
-                        INSERT INTO payment_orders (order_id, payment_id, kind, charge_id, currency, amount, next_step_at)
-                        VALUES (:id, :payment, :kind, :charge, :currency, :amount, now() + :later * interval '1 millisecond')""")
+                        INSERT INTO payment_orders (order_id, payment_id, kind, charge_id, currency, amount, next_step_at, trace_parent)
+                        VALUES (:id, :payment, :kind, :charge, :currency, :amount, now() + :later * interval '1 millisecond',
+                                coalesce((SELECT o.trace_parent FROM payment_orders o WHERE o.payment_id = :payment ORDER BY o.order_id LIMIT 1), :here))""")
                 .param("id", id).param("payment", paymentId).param("kind", kind.name()).param("charge", chargeId)
-                .param("currency", currency).param("amount", amount).param("later", later.toMillis()).update();
+                .param("currency", currency).param("amount", amount).param("later", later.toMillis()).param("here", Tracing.here()).update();   // a second try belongs to the ride too
         return id;
     }
 

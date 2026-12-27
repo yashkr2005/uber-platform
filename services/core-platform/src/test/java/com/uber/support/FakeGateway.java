@@ -38,12 +38,15 @@ import java.util.function.Function;
 public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewayServiceImplBase {
 
     public static final String TOKEN = "it-" + UUID.randomUUID();
+    private static final Metadata.Key<String> TRACEPARENT = Metadata.Key.of("traceparent", Metadata.ASCII_STRING_MARSHALLER);
     private static final Metadata.Key<String> AUTHORIZATION = Metadata.Key.of("authorization", Metadata.ASCII_STRING_MARSHALLER);
 
     public final List<PushRideOfferRequest> offers = new CopyOnWriteArrayList<>();
     public final List<PushTripEventRequest> events = new CopyOnWriteArrayList<>();
     public final List<SyncTripTrackingRequest> tracking = new CopyOnWriteArrayList<>();
     public final List<EndSessionRequest> endedSessions = new CopyOnWriteArrayList<>();
+    /** "PushRideOffer 00-..." of every call that says to which trace it belongs. */
+    public final List<String> traces = new CopyOnWriteArrayList<>();
     /** What happens to an offer; null: no answer at all. */
     public volatile Function<PushRideOfferRequest, DeliveryStatus> delivery;
     /** The driver with the phone, on a thread of their own. */
@@ -67,6 +70,9 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
                         @Override
                         public <A, B> ServerCall.Listener<A> interceptCall(ServerCall<A, B> call, Metadata headers, ServerCallHandler<A, B> next) {
                             if (("Bearer " + TOKEN).equals(headers.get(AUTHORIZATION))) {
+                                if (headers.get(TRACEPARENT) != null) {
+                                    gateway.traces.add(call.getMethodDescriptor().getBareMethodName() + " " + headers.get(TRACEPARENT));
+                                }
                                 return next.startCall(call, headers);
                             }
                             call.close(Status.UNAUTHENTICATED, new Metadata());
@@ -86,6 +92,7 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
         events.clear();
         tracking.clear();
         endedSessions.clear();
+        traces.clear();
         delivery = offer -> DeliveryStatus.DELIVERY_STATUS_DELIVERED;
         onOffer = offer -> { };
         trackingBroken = false;

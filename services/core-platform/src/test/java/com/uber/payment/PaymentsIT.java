@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.uber.support.Road.await;
@@ -88,6 +89,7 @@ class PaymentsIT extends IntegrationTest {
     void everythingThreeTimesAndOutOfOrderIsOneCharge(CapturedOutput log) throws Exception {
         PROVIDER.behave(Mode.PAYS, 20, 3);
         double accepted = meters.get("payments.webhooks").tag("result", "accepted").counter().count();
+        long decided = meters.get("payments.decision").timer().count();
         long saved = road.count("SELECT count(*) FROM payment_webhooks");
         UUID trip = ride();
         List<String> events = jdbc.queryForList("SELECT payload::text FROM outbox_events WHERE aggregate_id = ? ORDER BY seq", String.class, trip);
@@ -120,6 +122,7 @@ class PaymentsIT extends IntegrationTest {
         assertThat(road.count("SELECT count(*) FROM payment_webhooks WHERE order_id = ?::uuid", order.id())).as("four events, however often they came").isEqualTo(4);
         assertThat(meters.get("payments.webhooks").tag("result", "accepted").counter().count() - accepted).as("the copies are not counted")
                 .isEqualTo(road.count("SELECT count(*) FROM payment_webhooks") - saved);
+        assertThat(meters.get("payments.decision").timer().count() - decided).as("decided once, so counted once for the service goal").isEqualTo(1);
         long fare = fare(trip);
         Split split = Split.of(fare, 5, 20);
         assertThat(books(trip)).containsExactlyInAnyOrder(
@@ -208,8 +211,11 @@ class PaymentsIT extends IntegrationTest {
         assertThat(road.status(driver.id())).isEqualTo("AVAILABLE");
         assertThat(api.get("/api/v1/trips/" + trip + "/receipt", rider.token()).body().path("status").asString()).isEqualTo("PENDING");
         assertThat(road.book(rider.id())).as("not the rider's fault").isNotNull();
+        jdbc.update("UPDATE payment_orders SET created_at = created_at - interval '10 minutes' WHERE status = 'OPEN'");
+        double before = meters.get("payments.decision").timer().totalTime(TimeUnit.MINUTES);
         PROVIDER.behave(Mode.PAYS, 20, 1);
         awaitStatus(trip, "PAID");
+        await("the wait is measured from the order on", () -> meters.get("payments.decision").timer().totalTime(TimeUnit.MINUTES) - before >= 10);
     }
 
     /** So many failures that we stop asking. Then the provider is back, and every payment has to go on by itself. */

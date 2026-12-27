@@ -191,6 +191,11 @@
             <artifactId>micrometer-java21</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- Traces: sent to Jaeger (OTLP). See com.uber.common.tracing -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-opentelemetry</artifactId>
+        </dependency>
 
         <!-- Tests -->
         <dependency>

@@ -13,6 +13,8 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.micrometer.KafkaListenerObservation.DefaultKafkaListenerObservationConvention;
+import org.springframework.kafka.support.micrometer.KafkaRecordReceiverContext;
 import org.springframework.util.backoff.ExponentialBackOff;
 
 import java.nio.charset.StandardCharsets;
@@ -61,6 +63,14 @@ public class DeadLetters {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumers);
         factory.setCommonErrorHandler(errorHandler(kafka));
+        factory.getContainerProperties().setObservationEnabled(true);   // goes on in the trace that the record names
+        factory.getContainerProperties().setObservationConvention(new DefaultKafkaListenerObservationConvention() {
+            /** Several read the same topic, and a trace has to say which of them this is. */
+            @Override
+            public String getContextualName(KafkaRecordReceiverContext record) {
+                return record.getGroupId() + " reads " + record.getSource();
+            }
+        });
         factory.setRecordInterceptor((record, consumer) -> {
             Header only = record.headers().lastHeader(ONLY_FOR);
             boolean ours = only == null || new String(only.value(), StandardCharsets.UTF_8).equals(consumer.groupMetadata().groupId());

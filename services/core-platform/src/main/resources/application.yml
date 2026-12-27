@@ -348,9 +348,28 @@ management:
         http.server.requests: 5ms
       maximum-expected-value:
         http.server.requests: 3s
+      slo:
+        http.server.requests: 1s   # a bucket that ends exactly here: the goal for a booking (infra/prometheus/alerts.yml)
+  # Traces (com.uber.common.tracing): one ride is one trace, from the tap to the payment.
+  # They go to management.opentelemetry.tracing.export.otlp.endpoint; without one, nowhere.
+  tracing:
+    sampling:
+      probability: ${TRACING_SHARE:0}   # Envoy decides what is recorded. This is only for requests that did not come through it
+    propagation:
+      consume: W3C
+      produce: W3C
+    baggage:
+      enabled: false          # values that would travel along with every request, unseen
+    mdc:                      # in every log line of a request or a Kafka record, spelled as in location-gateway
+      trace-id-key: trace_id
+      span-id-key: span_id
+  otlp:
+    metrics:
+      export:
+        enabled: false        # Prometheus reads them from /actuator/prometheus
 
 # --- Logs: one JSON object per line, Elastic Common Schema (ECS) -------------
-# Loki, ELK and Datadog parse it without regexes. MDC values (request_id) and
+# Loki, ELK and Datadog parse it without regexes. MDC values (request_id, trace_id) and
 # SLF4J key-values (duration_ms, ...) become JSON fields.
 logging:
   structured:
