@@ -6,13 +6,20 @@ import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
- * Counts failed logins in Redis, per phone (keyed hash) and per client address,
- * and says when a login must first pass a CAPTCHA ("step-up"): after 3 failures
- * for one phone within 15 minutes, or 10 failures from one address within 10
- * minutes (defaults). Honest users never see a challenge; guessing passwords
+ * Counts failed logins in Redis and says when a login must first pass a CAPTCHA
+ * ("step-up"): after 3 failures for one phone (keyed hash) within 15 minutes, 10
+ * from one client address within 10 minutes, or 120 of everybody together within
+ * one minute (defaults). Honest users never see a challenge; guessing passwords
  * gets expensive.
+ *
+ * <p>The last one is for botnets, which have another address and another phone for
+ * each try, so the first two never see them. Each try costs us an Argon2id hash, 50 ms
+ * of a CPU: 40 a second kept a small server so busy that riders waited for their
+ * bookings. While it lasts everybody solves a CAPTCHA to log in, and a bot is turned
+ * away for next to nothing. People who are logged in notice nothing.
  *
  * <p>A challenge, not a lockout: locking an account after N failures would let
  * anyone lock any rider out by typing wrong passwords for them.
@@ -29,6 +36,11 @@ public class LoginRisk {
             return count
             """, Long.class);
 
+    private static final String EVERYBODY = "risk:login:all";
+
+    /** Who failed too often: the first that is true, in this order. */
+    public enum Reason { PHONE, ADDRESS, EVERYBODY }
+
     private final StringRedisTemplate redis;
     private final AuthProperties.Captcha config;
 
@@ -37,17 +49,25 @@ public class LoginRisk {
         this.config = properties.captcha();
     }
 
-    public boolean challengeRequired(String phoneHash, String clientAddress) {
-        List<String> counts = redis.opsForValue().multiGet(List.of(phoneKey(phoneHash), addressKey(clientAddress)));
-        return count(counts, 0) >= config.phoneFailThreshold() || count(counts, 1) >= config.ipFailThreshold();
+    /** @return why this login needs a CAPTCHA first; empty: it needs none */
+    public Optional<Reason> challenge(String phoneHash, String clientAddress) {
+        List<String> counts = redis.opsForValue().multiGet(List.of(phoneKey(phoneHash), addressKey(clientAddress), EVERYBODY));
+        if (count(counts, 0) >= config.phoneFailThreshold()) {
+            return Optional.of(Reason.PHONE);
+        }
+        if (count(counts, 1) >= config.ipFailThreshold()) {
+            return Optional.of(Reason.ADDRESS);
+        }
+        return count(counts, 2) >= config.allFailThreshold() ? Optional.of(Reason.EVERYBODY) : Optional.empty();
     }
 
     public void recordFailure(String phoneHash, String clientAddress) {
         redis.execute(COUNT, List.of(phoneKey(phoneHash)), String.valueOf(config.phoneWindow().toMillis()));
         redis.execute(COUNT, List.of(addressKey(clientAddress)), String.valueOf(config.ipWindow().toMillis()));
+        redis.execute(COUNT, List.of(EVERYBODY), String.valueOf(config.allWindow().toMillis()));
     }
 
-    /** A successful login clears the phone's counter (the address counter keeps running). */
+    /** A successful login clears the phone's counter (the other two keep running). */
     public void clear(String phoneHash) {
         redis.delete(phoneKey(phoneHash));
     }

@@ -36,19 +36,25 @@ import java.util.function.IntUnaryOperator;
  * time allows one more, every late one takes a tenth away. A pod that has just started begins with
  * few, because Java is slow until it has compiled the code.
  *
+ * <p>Whoever is on a ride comes first. A ride is a dozen requests: refuse one of the later ones, and
+ * the work for all before it was for nothing. In a load test with twice as much as the computer could
+ * do, nearly everybody got a booking and only one in four got to the end. So prices and bookings may
+ * take half of the places, never all of them, and are told to wait longer before they try again.
+ *
  * <p>Forty taps in the same moment are no overload: whoever finds no place waits a quarter of a
  * second for one before they are refused. That is enough for a pod that works quickly, and
  * one that does not gets no more to do.
  *
- * <p>Two limits, as in Envoy's circuit breaker: a flood of logins must not take the places of
- * people who are on a ride.
+ * <p>Logins have a limit of their own, as in Envoy's circuit breaker: a flood of them must not take
+ * the places of people who are on a ride.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 3)   // after CorrelationIdFilter: a refusal is logged and has its request ID
 public class RequestLimit extends OncePerRequestFilter {
 
     /**
-     * @param late   an answer after this long is of no use any more: a little less than Envoy's patience
+     * @param late   a pod whose answers take this long has too much to do. Much less than Envoy's patience:
+     *               more requests at a time do not get more done then, all of them only wait longer
      * @param patience so long a request waits for a place. Together with late less than Envoy's patience
      * @param rides  everything a logged-in person does
      * @param logins what comes without a token: logins, and messages of the payment provider
@@ -59,6 +65,8 @@ public class RequestLimit extends OncePerRequestFilter {
         public record Range(int least, int start, int most) {
         }
     }
+
+    private static final String LATER = "3";   // seconds: whoever only wants to begin
 
     private final long lateNanos;
     private final Places rides;
@@ -82,8 +90,9 @@ public class RequestLimit extends OncePerRequestFilter {
             throws ServletException, IOException {
         String path = request.getRequestURI();
         Places places = path.startsWith("/api/v1/auth/") || path.startsWith("/api/v1/webhooks/") ? logins : rides;
-        if (!places.enter()) {
-            response.setHeader(HttpHeaders.RETRY_AFTER, ApiExceptionHandler.BUSY_RETRY_AFTER_SECONDS);
+        boolean begins = "POST".equals(request.getMethod()) && (path.equals("/api/v1/quotes") || path.equals("/api/v1/trips"));
+        if (!places.enter(begins)) {
+            response.setHeader(HttpHeaders.RETRY_AFTER, begins ? LATER : ApiExceptionHandler.BUSY_RETRY_AFTER_SECONDS);
             ProblemResponses.write(response, json, HttpStatus.SERVICE_UNAVAILABLE, "OVERLOADED",
                     "Too many requests at the moment; try again shortly");
             return;
@@ -92,7 +101,7 @@ public class RequestLimit extends OncePerRequestFilter {
         try {
             chain.doFilter(request, response);
         } finally {
-            places.leave(System.nanoTime() - start < lateNanos);
+            places.leave(begins, System.nanoTime() - start < lateNanos);
         }
     }
 
@@ -100,9 +109,11 @@ public class RequestLimit extends OncePerRequestFilter {
         private final int least;
         private final int most;
         private final Counter refused;
+        private final Counter refusedToBegin;
         private final long patienceNanos;
         private final AtomicInteger limit;
         private final Free free;
+        private final Free toBegin;   // half of them: whoever begins a ride needs one of these too
 
         Places(String kind, Limits.Range range, Duration patience, MeterRegistry meters) {
             this.least = range.least();
@@ -110,47 +121,55 @@ public class RequestLimit extends OncePerRequestFilter {
             this.patienceNanos = patience.toNanos();
             this.limit = new AtomicInteger(range.start());
             this.free = new Free(range.start());
-            this.refused = Counter.builder("requests.refused").tag("kind", kind)
-                    .description("Refused at once, because this pod has more to do than it can").register(meters);
+            this.toBegin = new Free(range.start() / 2);
+            this.refused = refused(kind, meters);
+            this.refusedToBegin = refused("new_" + kind, meters);
             Gauge.builder("requests.limit", limit, AtomicInteger::get).tag("kind", kind)
                     .description("How many requests this pod takes at a time at the moment").strongReference(true).register(meters);
             Gauge.builder("requests.taken", this, Places::taken).tag("kind", kind)
                     .description("Requests being worked on").strongReference(true).register(meters);
         }
 
+        private static Counter refused(String kind, MeterRegistry meters) {
+            return Counter.builder("requests.refused").tag("kind", kind)
+                    .description("Refused at once, because this pod has more to do than it can").register(meters);
+        }
+
         int taken() {
             return Math.max(0, limit.get() - free.availablePermits());
         }
 
-        boolean enter() {
-            try {
-                if (free.tryAcquire() || free.tryAcquire(patienceNanos, TimeUnit.NANOSECONDS)) {
+        boolean enter(boolean begins) {
+            long until = System.nanoTime() + patienceNanos;
+            if (!begins || toBegin.get(until)) {
+                if (free.get(until)) {
                     return true;
                 }
-            } catch (InterruptedException e) {   // the pod is stopping
-                Thread.currentThread().interrupt();
+                if (begins) {
+                    toBegin.release();
+                }
             }
-            refused.increment();
+            (begins ? refusedToBegin : refused).increment();
             return false;
         }
 
-        void leave(boolean inTime) {
+        void leave(boolean begins, boolean inTime) {
             if (!inTime) {
                 change(now -> Math.max(least, now * 9 / 10));
             } else if (taken() * 2 > limit.get()) {   // with half of the places empty, an answer in time proves nothing
                 change(now -> Math.min(most, now + 1));
             }
             free.release();
+            if (begins) {
+                toBegin.release();
+            }
         }
 
         private void change(IntUnaryOperator step) {
             int before = limit.getAndUpdate(step);
-            int more = step.applyAsInt(before) - before;
-            if (more > 0) {
-                free.release(more);
-            } else if (more < 0) {
-                free.takeAway(-more);
-            }
+            int after = step.applyAsInt(before);
+            free.change(after - before);
+            toBegin.change(after / 2 - before / 2);
         }
     }
 
@@ -160,8 +179,21 @@ public class RequestLimit extends OncePerRequestFilter {
             super(places, true);   // whoever came first gets the next place
         }
 
-        void takeAway(int places) {
-            reducePermits(places);
+        boolean get(long until) {
+            try {
+                return tryAcquire() || tryAcquire(until - System.nanoTime(), TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {   // the pod is stopping
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        void change(int places) {
+            if (places > 0) {
+                release(places);
+            } else {
+                reducePermits(-places);
+            }
         }
     }
 }

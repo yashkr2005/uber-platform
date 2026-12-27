@@ -3,6 +3,7 @@ package com.uber.common.web;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import tools.jackson.databind.json.JsonMapper;
@@ -16,6 +17,7 @@ import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+@Timeout(60)   // a limit that does not work would let these tests wait for ever
 class RequestLimitTest {
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
@@ -23,8 +25,12 @@ class RequestLimitTest {
             new RequestLimit.Limits.Range(4, 8, 16), new RequestLimit.Limits.Range(2, 2, 2)), meters, JsonMapper.shared());
 
     private MockHttpServletResponse send(String path, FilterChain work) throws Exception {
+        return send("GET", path, work);
+    }
+
+    private MockHttpServletResponse send(String method, String path, FilterChain work) throws Exception {
         MockHttpServletResponse response = new MockHttpServletResponse();
-        limit.doFilter(new MockHttpServletRequest("GET", path), response, work);
+        limit.doFilter(new MockHttpServletRequest(method, path), response, work);
         return response;
     }
 
@@ -84,6 +90,46 @@ class RequestLimitTest {
         assertThat(gauge("requests.taken", "rides")).isZero();
     }
 
+    /** Everybody wants a ride at once. They get half of the eight places; who is on a ride gets the others. */
+    @Test
+    void whoeverIsOnARideComesBeforeWhoeverWantsToBeginOne() throws Exception {
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<MockHttpServletResponse>> rush = new ArrayList<>();
+            for (int i = 0; i < 40; i++) {
+                String path = i % 2 == 0 ? "/api/v1/quotes" : "/api/v1/trips";
+                rush.add(threads.submit(() -> send("POST", path, (request, response) -> await(finish))));
+            }
+            while (meters.get("requests.refused").tag("kind", "new_rides").counter().count() < 36) {
+                Thread.sleep(5);
+            }
+            assertThat(gauge("requests.taken", "rides")).isEqualTo(4);
+            assertThat(send("POST", "/api/v1/trips", (request, response) -> { }).getHeader("Retry-After")).as("they come back later than the others").isEqualTo("3");
+            assertThat(send("POST", "/api/v1/trips/0197a000-0000-7000-8000-000000000001/complete", (request, response) -> { }).getStatus()).isEqualTo(200);
+            assertThat(send("GET", "/api/v1/trips", (request, response) -> { }).getStatus()).isEqualTo(200);
+            finish.countDown();
+            for (var answer : rush) {
+                assertThat(answer.get().getStatus()).isIn(200, 503);
+            }
+        }
+        assertThat(meters.get("requests.refused").tag("kind", "rides").counter().count()).isZero();
+        assertThat(gauge("requests.taken", "rides")).isZero();
+
+        // All places were given back: half of them fit again. (There are fewer now, because those answers were late.)
+        int half = (int) gauge("requests.limit", "rides") / 2;
+        assertThat(half).isPositive();
+        CountDownLatch together = new CountDownLatch(half);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < half; i++) {
+                threads.submit(() -> send("POST", "/api/v1/quotes", (request, response) -> {
+                    together.countDown();
+                    await(together);
+                }));
+            }
+        }
+        assertThat(together.getCount()).isZero();
+    }
+
     @Test
     void aFloodOfLoginsDoesNotTakeThePlacesOfTheRides() throws Exception {
         CountDownLatch finish = new CountDownLatch(1);
@@ -129,6 +175,17 @@ class RequestLimitTest {
             }
         }
         assertThat(gauge("requests.limit", "rides")).as("never above the most").isEqualTo(16);
+
+        CountDownLatch half = new CountDownLatch(8);   // and half of it for new rides, not half of what it was at the start
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 8; i++) {
+                threads.submit(() -> send("POST", "/api/v1/quotes", (request, response) -> {
+                    half.countDown();
+                    await(half);
+                }));
+            }
+        }
+        assertThat(half.getCount()).isZero();
     }
 
     @Test

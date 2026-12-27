@@ -59,6 +59,8 @@ def main():
     newest = docker("exec", "uber-postgres-backup", "bash", "-c", f"ls {real}/base | tail -1")
     for what, damage in {
         "one changed byte in the copy": f"f={folder}/base/{newest}/base.tar.zst; printf X | dd of=$f bs=1 seek=$(($(stat -c %s $f) / 2)) conv=notrunc 2>/dev/null",
+        # zstd has a checksum of its own, so the one above never gets as far as Postgres' list of checksums.
+        "a byte that was wrong before it was compressed": f"cd {folder}/base/{newest}; zstd -dq --rm base.tar.zst; printf X | dd of=base.tar bs=1 seek=$(($(stat -c %s base.tar) / 2)) conv=notrunc 2>/dev/null; zstd -q --rm base.tar",
         "a file of changes that is missing": f"ls {folder}/wal | grep -v history | tail -1 | xargs -I% rm {folder}/wal/%",
         "a copy that was cut off": f"f={folder}/base/{newest}/base.tar.zst; truncate -s $(($(stat -c %s $f) * 9 / 10)) $f",
     }.items():

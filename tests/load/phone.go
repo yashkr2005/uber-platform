@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -139,6 +140,7 @@ type answer struct {
 	status int // 0: no answer at all
 	body   []byte
 	took   time.Duration
+	later  time.Duration // Retry-After: do not come back before
 	err    error
 }
 
@@ -211,11 +213,13 @@ func (p *phone) once(method, path string, content []byte, headers []string) answ
 		p.conn.Close()
 		p.conn = nil
 	}
-	return answer{status: resp.StatusCode, body: answered}
+	later, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
+	return answer{status: resp.StatusCode, body: answered, later: time.Duration(later) * time.Second}
 }
 
 // insist repeats a request like an app does while a tunnel, a restart or an overload lasts:
-// after no answer, 429, 502, 503 and 504, with longer and longer pauses. Every request of
+// after no answer, 429, 502, 503 and 504, with longer and longer pauses, and never before the
+// server wants to be asked again. Every request of
 // this test may be sent twice; that is part of what is tested. The first answer goes into the
 // statistics, the repetitions are counted on their own.
 func (p *phone) insist(ctx context.Context, name, method, path string, body any, headers ...string) answer {
@@ -232,7 +236,7 @@ func (p *phone) insist(ctx context.Context, name, method, path string, body any,
 		default:
 			return a
 		}
-		if !sleep(ctx, pause/2+mrand.N(pause)) {
+		if !sleep(ctx, max(pause/2, a.later)+mrand.N(pause)) { // not all at the same moment
 			return a
 		}
 		pause = min(2*pause, 8*time.Second)

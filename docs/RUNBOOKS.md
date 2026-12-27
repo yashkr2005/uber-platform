@@ -180,8 +180,8 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 ### CoreRefusingRequests
 
-**Means:** core-platform answers later than 2 s and therefore takes fewer requests at a time; the rest get a 503 `OVERLOADED` with "try again in 1 s". Without that it would take on more than it can finish, and fall over. The app is protecting itself, so do not switch it off.
-**Look:** `kind`: `rides` or `logins`; they have separate places, so an attack on the logins does not stop rides. Then as in [CoreLatencyHigh](#corelatencyhigh). Memory: `docker stats --no-stream uber-core-platform`.
+**Means:** core-platform answers later than 1 s and therefore takes fewer requests at a time; the rest get a 503 `OVERLOADED` with "try again in 1 s" (3 s for new rides). Without that it would take on more than it can finish, and fall over. The app is protecting itself, so do not switch it off.
+**Look:** `kind`: `new_rides` (prices and bookings) are refused first, so that rides that are going on get to their end; `rides` as well: it is serious. `logins` have separate places, so an attack on them does not stop rides. Then as in [CoreLatencyHigh](#corelatencyhigh). Memory: `docker stats --no-stream uber-core-platform`.
 **Do:** remove what is slow. If nothing is: more pods. The limit rises again by itself.
 
 ### LogLinesLost
@@ -305,6 +305,12 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 **Means:** Cloudflare does not tell us whether a person or a program is asking, so nobody can sign up. Logins work.
 **Look:** www.cloudflarestatus.com. Then our own way out: `docker logs --since 5m uber-core-platform | grep -i captcha`.
 **Do:** wait, or repair the network. Do not switch the CAPTCHA off: every code costs money, and the attack comes within the hour.
+
+### LoginsUnderAttack
+
+**Means:** more than 120 logins failed within a minute, all users together. Since then every login needs a CAPTCHA, before the password is even looked at. People who are logged in notice nothing.
+**Look:** dashboard Accounts and codes, panel "Logins". `wrong` keeps rising although CAPTCHAs are asked for: the bots solve them. Did our own app start to send a wrong password after a release?
+**Do:** usually nothing: the protection is on, and it ends by itself a minute after the attack. Bots that solve CAPTCHAs: lower the limit of `/api/v1/auth/` in `infra/ratelimit/config/uber-edge.yaml`, and block their networks at the provider. A real rush of logins, for example after everybody was logged out: raise `uber.auth.captcha.all-fail-threshold`.
 
 ### SomebodyGuessesCodes
 

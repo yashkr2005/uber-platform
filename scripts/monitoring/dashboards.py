@@ -159,7 +159,7 @@ DASHBOARDS = {
               ("waiting", "sum(hikaricp_connections_pending)"), limit=20),
         graph("Requests at a time", "The limit moves by itself: up while answers are in time, down when they are late (192 and 64 at most)",
               ("in work: {{kind}}", "sum by (kind) (requests_taken)"), ("limit: {{kind}}", "sum by (kind) (requests_limit)")),
-        graph("Refused by the app", "503 at once instead of an answer nobody waits for any more; for some seconds after a start that is normal",
+        graph("Refused by the app", "503 at once instead of an answer nobody waits for any more, new rides first; for some seconds after a start that is normal",
               ("{{kind}}", f"sum by (kind) (rate(requests_refused_total{RATE}))"), unit="reqps"),
         stat("Log lines lost", "Dropped in the last hour, because they came faster than they could be written", "sum(increase(log_lines_lost_total[1h]))", width=6, warn=1),
         graph("Errors", "Requests answered with 5xx, by exception",
@@ -322,6 +322,9 @@ DASHBOARDS = {
               *[(r, f'sum(rate(auth_codes_checks_total{{result="{r}"}}{RATE}))') for r in ("right", "wrong", "locked", "none")], unit="ops"),
         graph("CAPTCHA checks", "refused: missing, forged or already used; unavailable: Cloudflare did not answer, and nobody gets a code",
               *[(r, f'sum(rate(auth_captcha_checks_total{{result="{r}"}}{RATE}))') for r in ("passed", "refused", "unavailable")], unit="ops"),
+        graph("Logins", "wrong: a wrong password or an unknown number; the others had to solve a CAPTCHA first, because too many tries failed for this phone, from this address, or of everybody together (an attack)",
+              ("wrong", f"sum(rate(auth_login_wrong_total{RATE}))"),
+              *[(f"CAPTCHA: {w}", f'sum(rate(auth_login_challenges_total{{why="{w}"}}{RATE}))') for w in ("phone", "address", "everybody")], unit="ops"),
         graph("Users logged out everywhere", "Per hour, by reason. Their tokens and sockets end at once",
               ("{{why}}", "sum by (why) (increase(auth_sessions_ended_total[1h]))"))),
 

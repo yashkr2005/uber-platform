@@ -367,6 +367,16 @@ groups:
           summary: "{{ $value | printf \"%.0f\" }} CAPTCHA tokens could not be checked in 5 minutes"
           action: "Nobody can sign up. See www.cloudflarestatus.com, then our own way out to challenges.cloudflare.com. Do not switch the CAPTCHA off: codes cost money"
 
+      # More failed logins in a minute than all users together may have (uber.auth.captcha.
+      # all-fail-threshold): from now on each login needs a CAPTCHA. A bad minute is no attack.
+      - alert: LoginsUnderAttack
+        expr: sum(increase(auth_login_challenges_total{why="everybody"}[5m])) > 50
+        for: 3m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} logins in 5 minutes needed a CAPTCHA because too many logins fail"
+          action: "A botnet tries passwords. Its tries are turned away before they cost anything, and nobody who is logged in notices. Is it our own app after a release? If it goes on, see the runbook"
+
       # Wrong codes are typing mistakes, about one in ten. When most are wrong, somebody guesses,
       # with many addresses at once: each code allows five tries only.
       - alert: SomebodyGuessesCodes

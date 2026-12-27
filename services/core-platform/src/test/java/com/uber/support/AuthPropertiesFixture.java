@@ -38,7 +38,7 @@ public final class AuthPropertiesFixture {
                 keys.signingKeyPkcs8(), otherJwtKeys, keys.phonePepper(), keys.piiKey(), piiKeyVersion, otherPiiKeys,
                 new AuthProperties.PasswordHashing(maxConcurrentHashes, maxWait),
                 new AuthProperties.Captcha(captchaSecret, URI.create("http://127.0.0.1:1/siteverify"), Duration.ofMillis(500),
-                        3, Duration.ofMinutes(15), 10, Duration.ofMinutes(10)),
+                        3, Duration.ofMinutes(15), 10, Duration.ofMinutes(10), 120, Duration.ofMinutes(1)),
                 new AuthProperties.UserBloomFilter(1_000, 0.001),
                 new AuthProperties.Otp(Duration.ofMinutes(5), 5, Duration.ofSeconds(30), 3, Duration.ofMinutes(10), 10, 300,
                         Duration.ofMinutes(10), List.of(Pattern.compile("\\+91[6-9]\\d{9}"))),

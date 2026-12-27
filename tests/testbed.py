@@ -206,7 +206,8 @@ class Testbed:
 
     def books(self, results, waiting=90):
         """Proves that nothing was lost, doubled or mixed up. Every line here is a promise to a rider or a driver."""
-        check("everything that was begun has ended", self.settle(waiting))
+        left = self.settle(waiting)
+        check("everything that was begun has ended", left)
         rides = {k: v for k, v in (line.split("|") for line in sql("SELECT trip_id, status FROM trips").split("\n") if line)}
         check(f"no driver had two rides at once ({len(rides)} rides)", sql("""
             SELECT driver_id, trip_id FROM (SELECT driver_id, trip_id, assigned_at, lag(coalesce(completed_at, cancelled_at, 'infinity')) OVER (PARTITION BY driver_id ORDER BY assigned_at) AS before
@@ -214,11 +215,13 @@ class Testbed:
         check("no rider had two rides at once", sql("""
             SELECT rider_id, trip_id FROM (SELECT rider_id, trip_id, created_at, lag(coalesce(completed_at, cancelled_at, 'infinity')) OVER (PARTITION BY rider_id ORDER BY created_at) AS before
                                            FROM trips) x WHERE created_at < before LIMIT 5"""))
-        check("no driver is kept busy by a ride that is over", sql("SELECT driver_id FROM drivers WHERE current_status = 'ON_TRIP' LIMIT 5"))
+        check("no driver is kept busy by a ride that is over", sql("""
+            SELECT driver_id FROM drivers d WHERE current_status = 'ON_TRIP' AND NOT EXISTS (SELECT 1 FROM active_trips a WHERE a.driver_id = d.driver_id) LIMIT 5"""))
         told = {k: v for k, v in results["trips"].items() if v}
         check(f"every rider was told the truth ({len(told)} rides)", {k: (v, rides.get(k)) for k, v in told.items() if rides.get(k) != v} or {k: "not in the database" for k in results["trips"] if k not in rides})
-        unknown = [k for k in rides if k not in results["trips"]]
-        check("no ride exists that no rider knows of", len(unknown) > results["counts"].get("book: no answer", 0) + 0 and f"{len(unknown)}, e.g. {unknown[:3]}")
+        # Whoever got no answer asks again with the same key, and gets the ride. Only those whose phone was cut off before that do not know.
+        unknown, silent = [k for k in rides if k not in results["trips"]], sum(n for k, n in results["counts"].items() if k in ("book: no answer", "book: 504") and (left or "504" not in k))
+        check("no ride exists that no rider knows of", len(unknown) > silent and f"{len(unknown)}, e.g. {unknown[:3]}")
         check("every finished ride was paid once, with its own price", sql("""
             SELECT t.trip_id, t.final_fare, p.amount, p.status, (SELECT count(*) FROM payment_orders o WHERE o.payment_id = p.payment_id AND o.status = 'SUCCEEDED')
             FROM trips t LEFT JOIN payments p ON p.trip_id = t.trip_id WHERE t.status = 'COMPLETED'
@@ -235,10 +238,21 @@ class Testbed:
 
     def events(self):
         """What the database says it has published, compared with what is really in Kafka."""
-        want = {tuple(line.split("|")) for line in sql("SELECT aggregate_id, payload->>'type', payload->>'version' FROM outbox_events WHERE topic = 'trip.events'").split("\n") if line}
+        want = {tuple(line.split("|")) for line in sql("SELECT aggregate_id, payload->>'type', payload->>'version' FROM outbox_events WHERE topic = 'trip.events' AND status = 'PUBLISHED'").split("\n") if line}
+        # While rides still end, new events come before old ones of another partition: then it reads again.
+        for _ in range(3):
+            seen = self.seen()
+            lost = want - set(seen)
+            if not lost:
+                break
+        twice = sum(n - 1 for n in seen.values())
+        check(f"no event is lost: all {len(want)} are in Kafka" + (f" ({twice} came twice, which is allowed)" if twice else ""), f"{len(lost)} are missing, e.g. {sorted(lost)[:3]}" if lost else "")
+
+    def seen(self):
+        """How often each event is in Kafka: one reader for all partitions, which begins where this test began."""
         many = sum(self.offsets("trip.events").values()) - sum(self.started.values())
         seen, text = {}, ""
-        if many:   # one reader for all partitions, which begins where this test began
+        if many:
             place = pathlib.Path(self.folder.name) / "offsets.csv"
             place.write_text("".join(f"trip.events,{p},{o}\n" for p, o in self.started.items()))
             docker("cp", str(place), "uber-kafka:/tmp/offsets.csv")
@@ -250,9 +264,7 @@ class Testbed:
                 event = json.loads(line)
                 key = (event["trip_id"], event["type"], str(event["version"]))
                 seen[key] = seen.get(key, 0) + 1
-        lost = want - set(seen)
-        twice = sum(n - 1 for n in seen.values())
-        check(f"no event is lost: all {len(want)} are in Kafka" + (f" ({twice} came twice, which is allowed)" if twice else ""), f"{len(lost)} are missing, e.g. {sorted(lost)[:3]}" if lost else "")
+        return seen
 
 
 class Pace:
@@ -262,7 +274,14 @@ class Pace:
 
     def __init__(self):
         self.seen, self.going = [], True
+        # Two "CPUs" of a cloud server are often one core with two threads: as soon as both work, each is
+        # only half as fast. That is no sign of heat, so the measure is a moment in which all of them work.
+        others = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range((os.cpu_count() or 2) - 1)]
+        time.sleep(0.5)
         self.best = max(self.once() for _ in range(20))
+        for other in others:
+            other.kill()
+            other.wait()
         self.thread = threading.Thread(target=self.watch, daemon=True)
 
     @staticmethod
@@ -287,8 +306,9 @@ class Pace:
         self.thread.join()
 
     def share(self):
-        """1.0: as fast all the time as at the best moment; the slowest tenth of the time counts"""
-        return sorted(self.seen)[len(self.seen) // 10] / max(self.best, *self.seen)
+        """1.0: as fast all the time as it can be with all CPUs at work; the slowest tenth of the time counts"""
+        # Half of the best moment: a laptop that was already hot at the beginning, and cooled down.
+        return min(1, sorted(self.seen)[len(self.seen) // 10] / max(self.best, max(self.seen) / 2))
 
 
 class DockerApi(http.client.HTTPConnection):

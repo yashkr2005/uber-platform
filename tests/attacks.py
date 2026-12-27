@@ -15,11 +15,12 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from testbed import MONITORING, ROOT, Pace, Testbed, docker, run, sql  # noqa: E402
+from testbed import MONITORING, ROOT, Pace, Testbed, Usage, docker, run, sql  # noqa: E402
 from apps import check, failed  # noqa: E402
 
 K6 = "grafana/k6:2.4.0@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e"
 BOTS = 60   # accounts of attackers
+SERVICES = ("core-platform", "envoy", "location-gateway", "postgres", "pgbouncer", "redis", "kafka", "ratelimit", "load-phones", "load-bots")
 
 
 def attackers(bed, seconds, rate):
@@ -37,12 +38,15 @@ def attackers(bed, seconds, rate):
     address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", "uber-load-bots")
     code, text = bed.router("replace", where, "via", address)
     assert code == 0, text
+    usage = Usage(*SERVICES).start()
     (pathlib.Path(bed.folder.name) / "bots").touch()
-    code, text = run("docker", "wait", "uber-load-bots", seconds=seconds + 120)
+    time.sleep(seconds)
+    used = usage.stop()
+    code, text = run("docker", "wait", "uber-load-bots", seconds=120)
     log = run("docker", "logs", "uber-load-bots")[1]
     run("docker", "rm", "uber-load-bots")
     bed.router("del", where)
-    return text.strip(), log, time.time() - begin
+    return used, log, time.time() - begin
 
 
 def main():
@@ -57,14 +61,14 @@ def main():
                         "-drivers", str(riders), "-riders", str(BOTS), env=bed.keys())
         (pathlib.Path(bed.folder.name) / "tokens").write_text(tokens)
         started = []
-        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", "30s", "-for", f"{o.seconds + 20}s",
+        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", "60s", "-for", f"{o.seconds + 20}s",
                   log=lambda line: started.append(line))
         while not any(line.startswith("measuring") for line in started):
             assert bed.phones.poll() is None, started
             time.sleep(0.5)
         time.sleep(5)
         accounts = sql("SELECT count(*) FROM users")
-        code, log, took = attackers(bed, o.seconds, o.attack)
+        used, log, took = attackers(bed, o.seconds, o.attack)
         riders_saw = bed.results()
 
         found = json.loads((pathlib.Path(bed.folder.name) / "attacks.json").read_text())
@@ -84,7 +88,8 @@ def main():
         check(f"at most one in 200 of their {asked} requests had to be repeated", "" if sum(bad.values()) <= asked / 200 else bad)
         check(f"a booking takes {times['book']['p50_ms']:.0f} ms, 95 of 100 at most {times['book']['p95_ms']:.0f} ms (goal: under a second)", "" if times["book"]["p95_ms"] < 1000 else "too slow")
         bed.books(riders_saw)
-        print(f"\nThe computer kept {100 * pace.share():.0f} % of its speed")
+        print("\nCPUs in use during the attack: " + ", ".join(f"{name} {cpus:.2f}" for name, (cpus, _) in sorted(used.items(), key=lambda x: -x[1][0])))
+        print(f"The attackers' program runs on the same computer. It kept {100 * pace.share():.0f} % of its speed")
     print(f"\n\033[31m{len(failed)} problems.\033[0m" if failed else "\n\033[32mThe attackers got nothing, and nobody who rides noticed them.\033[0m")
     sys.exit(bool(failed))
 

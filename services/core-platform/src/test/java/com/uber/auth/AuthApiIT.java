@@ -423,6 +423,32 @@ class AuthApiIT extends IntegrationTest {
                 .as("another client behind the same proxy is not challenged").isEqualTo(401);
     }
 
+    /** A botnet: another phone and another address for each try, so neither of the other counters sees it. */
+    @Test
+    void manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        redis.opsForValue().set("risk:login:all", "119", Duration.ofMinutes(1));
+        try {
+            assertThat(login(newPhone(), "guess", newAddress(), null).statusCode()).as("number 120").isEqualTo(401);
+            assertThat(redis.getExpire("risk:login:all")).as("the minute does not start again").isBetween(1L, 60L);
+
+            double hashes = meters.counter("auth.password.operations", "operation", "verify").count();
+            double challenges = meters.counter("auth.login.challenges", "why", "everybody").count();
+            for (int i = 0; i < 5; i++) {
+                assertThat(code(login(newPhone(), "guess", newAddress(), null))).isEqualTo("CAPTCHA_REQUIRED");
+            }
+            assertThat(meters.counter("auth.password.operations", "operation", "verify").count()).as("turned away before the expensive part").isEqualTo(hashes);
+            assertThat(meters.counter("auth.login.challenges", "why", "everybody").count() - challenges).isEqualTo(5);
+
+            assertThat(code(login(phone, PASSWORD, newAddress(), null))).isEqualTo("CAPTCHA_REQUIRED");
+            assertThat(login(phone, PASSWORD, newAddress(), "pass").statusCode()).as("people solve it, and are in").isEqualTo(200);
+        } finally {
+            redis.delete("risk:login:all");
+        }
+        assertThat(login(phone, PASSWORD, newAddress(), null).statusCode()).as("when it is over, nobody is asked any more").isEqualTo(200);
+    }
+
     @Test
     void anUnknownPhoneCostsTheSameArgon2idWorkAsAWrongPassword() throws Exception {
         double before = meters.counter("auth.password.operations", "operation", "verify").count();

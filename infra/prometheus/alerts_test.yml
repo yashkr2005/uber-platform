@@ -1299,6 +1299,29 @@ tests:
               summary: '20 CAPTCHA tokens could not be checked in 5 minutes'
               action: "Nobody can sign up. See www.cloudflarestatus.com, then our own way out to challenges.cloudflare.com. Do not switch the CAPTCHA off: codes cost money"
 
+  # Single riders who forgot their password are no attack, and neither is one bad minute.
+  - name: LoginsUnderAttack
+    interval: 1m
+    input_series:
+      - series: 'auth_login_challenges_total{instance="c:1",why="phone"}'
+        values: '0+30x60'
+      - series: 'auth_login_challenges_total{instance="c:1",why="everybody"}'
+        values: '0x10 40+0x20 40+100x30'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LoginsUnderAttack
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: LoginsUnderAttack
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoginsUnderAttack
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '500 logins in 5 minutes needed a CAPTCHA because too many logins fail'
+              action: "A botnet tries passwords. Its tries are turned away before they cost anything, and nobody who is logged in notices. Is it our own app after a release? If it goes on, see the runbook"
+
   - name: SomebodyGuessesCodes
     interval: 1m
     input_series:

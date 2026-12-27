@@ -548,7 +548,7 @@
   {
    "type": "timeseries",
    "title": "Refused by the app",
-   "description": "503 at once instead of an answer nobody waits for any more; for some seconds after a start that is normal",
+   "description": "503 at once instead of an answer nobody waits for any more, new rides first; for some seconds after a start that is normal",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"

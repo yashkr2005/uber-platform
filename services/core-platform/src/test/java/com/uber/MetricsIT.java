@@ -30,7 +30,7 @@ class MetricsIT extends IntegrationTest {
 
         String metrics = scrape();
         assertThat(metrics).contains(
-                "log_lines_lost_total", "requests_refused_total{kind=\"rides\"}", "requests_limit{kind=\"logins\"}", "requests_taken{kind=\"rides\"}",
+                "log_lines_lost_total", "requests_refused_total{kind=\"rides\"}", "requests_refused_total{kind=\"new_rides\"}", "requests_limit{kind=\"logins\"}", "requests_taken{kind=\"rides\"}",
                 "hikaricp_connections_pending{", "hikaricp_connections_active{", "hikaricp_connections_max{",
                 "jvm_memory_used_bytes{", "jvm_gc_pause_seconds", "process_cpu_usage", "redis_circuit_state",
                 "auth_password_busy_total", "jvm_threads_virtual_pinned_seconds",

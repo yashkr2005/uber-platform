@@ -58,14 +58,16 @@ def rides(o):
         times, counts = results["times"], results["counts"]
         asked = sum(times[s]["count"] for s in STEPS if s in times)
         bad = {k: n for k, n in counts.items() if k.split(": ")[0] in STEPS and ": " in k}
-        booked, offer = times["book"]["count"] / o.seconds, times["tap to offer on driver's phone"]
+        booked, done = (sum(s[what] for s in results["seconds"][:o.seconds]) / o.seconds for what in ("booked", "done"))
+        offer = times["tap to offer on driver's phone"]
         ours = sum(c for n, (c, _) in used.items() if n != "load-phones")
-        print(f"\n  {booked:.1f} bookings a second, {sum(bad.values())} of {asked + sum(bad.values())} requests of riders and drivers refused or without an answer"
+        print(f"\n  {booked:.1f} bookings and {done:.1f} finished rides a second; {sum(bad.values())} of {asked + sum(bad.values())} requests of riders and drivers refused or without an answer"
               f"\n  tap to the driver's phone: half within {offer['p50_ms']:.0f} ms, 99 of 100 within {offer['p99_ms']:.0f} ms"
               f"\n  one ride costs {1000 * ours / booked:.0f} ms of CPU in all services together")
         share, goals = pace.share(), {
             f"99 of 100 offers arrive within {OFFER} ms": offer["p99_ms"] <= OFFER,
             "at most one in 1,000 requests had to be repeated": sum(bad.values()) <= asked / 1000,
+            "nearly as many rides end as begin": done >= 0.8 * min(booked, o.rate),
             f"{WISHED} bookings a second": booked >= WISHED,
         }
         print(f"\n  The computer kept {100 * share:.0f} % of its speed." + ("" if valid(share) else " Its times say something about the computer, not about the platform: the goals are not judged."))
@@ -73,7 +75,7 @@ def rides(o):
             print(f"  {'reached' if met else 'MISSED ':8} {goal}")
         print()
         bed.books(results)
-        return {"kind": "rides", "rate": o.rate, "drivers": drivers, "riders": riders, "speed_kept": share, "times": times, "problems": bad, "goals": goals,
+        return {"kind": "rides", "rate": o.rate, "drivers": drivers, "riders": riders, "speed_kept": share, "booked": booked, "done": done, "times": times, "problems": bad, "goals": goals,
                 "cpus": {n: c for n, (c, _) in used.items()}, "memory_mb": {n: m / 2**20 for n, (_, m) in used.items()}}
 
 
@@ -110,7 +112,7 @@ def main():
     options.add_argument("--riders", type=int)
     options.add_argument("--sockets", type=int, help="only connect so many phones, and look at the memory")
     options.add_argument("--open", type=int, default=100, help="phones that connect per second, with --sockets")
-    options.add_argument("--warm", type=int, default=45, help="seconds before measuring: Java compiles its busiest code first")
+    options.add_argument("--warm", type=int, default=75, help="seconds before measuring: Java compiles its busiest code first")
     options.add_argument("--seconds", type=int, default=45)
     options.add_argument("--traces", action="store_true", help="Jaeger stays on")
     options.add_argument("--json", help="file for the numbers")

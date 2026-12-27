@@ -62,6 +62,10 @@ public record AuthProperties(
     public record PasswordHashing(@PositiveOrZero int maxConcurrent, @NotNull Duration maxWait) {
     }
 
+    /**
+     * When a login needs a CAPTCHA first: so many failures for one phone, from one client
+     * address, or of everybody together, each within its window.
+     */
     public record Captcha(
             @NotBlank String secretKey,
             @NotNull URI verifyUrl,
@@ -69,7 +73,9 @@ public record AuthProperties(
             @Positive int phoneFailThreshold,
             @NotNull Duration phoneWindow,
             @Positive int ipFailThreshold,
-            @NotNull Duration ipWindow) {
+            @NotNull Duration ipWindow,
+            @Positive int allFailThreshold,
+            @NotNull Duration allWindow) {
 
         @Override
         public String toString() {
