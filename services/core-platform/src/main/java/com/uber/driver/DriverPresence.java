@@ -16,8 +16,9 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -43,7 +44,8 @@ import java.util.stream.Collectors;
  *       "suspended" at the same moment can arrive in any order, and the last
  *       state wins;</li>
  *   <li>{@link #renewAll} once a minute, and at once after Redis has lost its
- *       memory: rewrites the keys of everybody on duty;</li>
+ *       memory: rewrites the keys of everybody on duty, then reads the truth
+ *       again and corrects whoever has changed meanwhile;</li>
  *   <li>the expiry: a key that could not be deleted is gone after 5 minutes.</li>
  * </ul>
  * The value is for the search for a driver (dispatch): it can skip everybody who
@@ -142,10 +144,11 @@ public class DriverPresence {
                         d.value().getBytes(StandardCharsets.UTF_8)));
                 return null;
             });
-            // Who went off duty since the page was read has just got the key back: take it away again.
+            // Whoever has changed since the page was read just got the old state back: on duty after going home, or
+            // busy after the end of a ride, which would keep them out of every search until the next renewal.
             UUID last = drivers.getLast().driverId();
-            Set<UUID> still = onDuty(after, last).stream().map(Duty::driverId).collect(Collectors.toSet());
-            drivers.stream().map(Duty::driverId).filter(id -> !still.contains(id)).forEach(this::sync);
+            Map<UUID, Long> now = onDuty(after, last).stream().collect(Collectors.toMap(Duty::driverId, Duty::version));
+            drivers.stream().filter(d -> !Objects.equals(now.get(d.driverId()), d.version())).map(Duty::driverId).forEach(this::sync);
             renewed += drivers.size();
             after = last;
         }

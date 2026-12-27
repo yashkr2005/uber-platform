@@ -331,6 +331,26 @@ class DriverApiIT extends IntegrationTest {
         assertThat(redis.hasKey(onlineKey(other.id()))).isTrue();
     }
 
+    /** And when the ride ends in that moment. The driver would look busy to every search for a minute, although free. */
+    @Test
+    void theRenewalDoesNotMakeAFreeDriverBusyAgain() {
+        Account driver = approve(api.driver());
+        online(driver, true);
+        String free = redis.opsForValue().get(onlineKey(driver.id()));
+        jdbc.update("UPDATE drivers SET current_status = 'ON_TRIP', version = version + 1 WHERE driver_id = ?", driver.id());
+        presence.sync(driver.id());
+        assertThat(redis.opsForValue().get(onlineKey(driver.id()))).isEqualTo("BUSY");
+        withHook(new StringRedisTemplate(redisConnections) {
+            @Override
+            public List<Object> executePipelined(RedisCallback<?> action) {
+                jdbc.update("UPDATE drivers SET current_status = 'AVAILABLE', version = version + 1 WHERE driver_id = ?", driver.id());
+                presence.sync(driver.id());
+                return super.executePipelined(action);
+            }
+        }).renew();
+        assertThat(redis.opsForValue().get(onlineKey(driver.id()))).isEqualTo(free);
+    }
+
     /** Frozen, not stopped: nobody refuses the connection, every packet just disappears. */
     @Test
     void aFrozenDatabaseIsA503BeforeEnvoyGivesUp() throws Exception {
