@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -77,8 +78,15 @@ def main():
         else:
             report(f"Prometheus reads {job} ({where})", [] if t["health"] == "up" else [t["lastError"]])
 
-    _, names = get(f"{PROM}/api/v1/label/__name__/values")
-    known = set(names["data"])
+    known, patience = set(), time.time() + 35   # just started, Prometheus has not read everything: it comes by every 15 s
+
+    def exists(name):
+        while name not in known:
+            known.update(get(f"{PROM}/api/v1/label/__name__/values")[1]["data"])
+            if name in known or time.time() > patience:
+                break
+            time.sleep(3)
+        return name in known
 
     def problems(expr):
         found = []
@@ -86,9 +94,9 @@ def main():
         status, answer = get(f"{PROM}/api/v1/query?" + urllib.parse.urlencode({"query": query}))
         if status != 200:
             found.append(f"{answer.get('error')} in {expr}")
-        for name in sorted(metric_names(query) - known - {"ALERTS"} - set(APPEAR_LATER)):
+        for name in sorted(metric_names(query) - {"ALERTS"} - set(APPEAR_LATER)):
             owner = next((job for job, prefixes in BY_HAND.items() if name.startswith(prefixes)), None)
-            if owner is None or owner in up:
+            if (owner is None or owner in up) and not exists(name):
                 found.append(f"no metric {name}")
         return found
 
