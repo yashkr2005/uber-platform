@@ -129,6 +129,7 @@ message PushTripEventRequest {
     TripCompleted trip_completed = 13;
     TripCancelled trip_cancelled = 14;
     RideCheckAlert ride_check_alert = 15;
+    PaymentUpdated payment_updated = 16;
   }
 }
 
@@ -170,6 +171,17 @@ message TripCancelled {
   CancelledBy cancelled_by = 1;
   // Short code, e.g. NO_DRIVER_FOUND (same as trips.cancellation_reason).
   string reason = 2;
+  // What the cancellation costs the rider; 0: nothing, and no currency.
+  int64 fee_minor_units = 3;
+  string currency = 4;
+}
+
+// The payment provider has decided. Only for the rider.
+message PaymentUpdated {
+  // false: declined. The rider has to pay before the next booking.
+  bool paid = 1;
+  int64 amount_minor_units = 2;
+  string currency = 3;
 }
 
 // Same values as trips.cancelled_by in the database.

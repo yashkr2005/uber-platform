@@ -348,6 +348,15 @@ func TestEveryTripEventReachesTheApp(t *testing.T) {
 			CancelledBy: dispatchv1.CancelledBy_CANCELLED_BY_DRIVER, Reason: "FLAT_TYRE"}}},
 			`{"type":"trip_cancelled"` + head + `,"cancelled_by":"DRIVER","reason":"FLAT_TYRE"}`},
 		{&dispatchv1.PushTripEventRequest{Event: &dispatchv1.PushTripEventRequest_TripCancelled{TripCancelled: &dispatchv1.TripCancelled{
+			CancelledBy: dispatchv1.CancelledBy_CANCELLED_BY_DRIVER, Reason: "RIDER_NOT_THERE", FeeMinorUnits: 3000, Currency: "INR"}}},
+			`{"type":"trip_cancelled"` + head + `,"fare_minor_units":3000,"currency":"INR","cancelled_by":"DRIVER","reason":"RIDER_NOT_THERE"}`},
+		{&dispatchv1.PushTripEventRequest{Event: &dispatchv1.PushTripEventRequest_PaymentUpdated{PaymentUpdated: &dispatchv1.PaymentUpdated{
+			Paid: true, AmountMinorUnits: 24500, Currency: "INR"}}},
+			`{"type":"payment_updated"` + head + `,"fare_minor_units":24500,"currency":"INR","payment":"PAID"}`},
+		{&dispatchv1.PushTripEventRequest{Event: &dispatchv1.PushTripEventRequest_PaymentUpdated{PaymentUpdated: &dispatchv1.PaymentUpdated{
+			AmountMinorUnits: 24500, Currency: "INR"}}},
+			`{"type":"payment_updated"` + head + `,"fare_minor_units":24500,"currency":"INR","payment":"DECLINED"}`},
+		{&dispatchv1.PushTripEventRequest{Event: &dispatchv1.PushTripEventRequest_TripCancelled{TripCancelled: &dispatchv1.TripCancelled{
 			CancelledBy: 77}}}, // a value only a newer core-platform knows
 			`{"type":"trip_cancelled"` + head + `,"cancelled_by":"UNKNOWN"}`},
 		{&dispatchv1.PushTripEventRequest{Event: &dispatchv1.PushTripEventRequest_RideCheckAlert{RideCheckAlert: &dispatchv1.RideCheckAlert{
@@ -369,8 +378,8 @@ func TestEveryTripEventReachesTheApp(t *testing.T) {
 		}
 	}
 	// A new event in the contract must be added to eventFrame.
-	if n := (&dispatchv1.PushTripEventRequest{}).ProtoReflect().Descriptor().Oneofs().ByName("event").Fields().Len(); n != 6 {
-		t.Fatalf("the contract has %d events, this test covers 6", n)
+	if n := (&dispatchv1.PushTripEventRequest{}).ProtoReflect().Descriptor().Oneofs().ByName("event").Fields().Len(); n != 7 {
+		t.Fatalf("the contract has %d events, this test covers 7", n)
 	}
 }
 

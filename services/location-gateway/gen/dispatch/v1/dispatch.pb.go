@@ -433,6 +433,7 @@ type PushTripEventRequest struct {
 	//	*PushTripEventRequest_TripCompleted
 	//	*PushTripEventRequest_TripCancelled
 	//	*PushTripEventRequest_RideCheckAlert
+	//	*PushTripEventRequest_PaymentUpdated
 	Event         isPushTripEventRequest_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -550,6 +551,15 @@ func (x *PushTripEventRequest) GetRideCheckAlert() *RideCheckAlert {
 	return nil
 }
 
+func (x *PushTripEventRequest) GetPaymentUpdated() *PaymentUpdated {
+	if x != nil {
+		if x, ok := x.Event.(*PushTripEventRequest_PaymentUpdated); ok {
+			return x.PaymentUpdated
+		}
+	}
+	return nil
+}
+
 type isPushTripEventRequest_Event interface {
 	isPushTripEventRequest_Event()
 }
@@ -578,6 +588,10 @@ type PushTripEventRequest_RideCheckAlert struct {
 	RideCheckAlert *RideCheckAlert `protobuf:"bytes,15,opt,name=ride_check_alert,json=rideCheckAlert,proto3,oneof"`
 }
 
+type PushTripEventRequest_PaymentUpdated struct {
+	PaymentUpdated *PaymentUpdated `protobuf:"bytes,16,opt,name=payment_updated,json=paymentUpdated,proto3,oneof"`
+}
+
 func (*PushTripEventRequest_DriverAssigned) isPushTripEventRequest_Event() {}
 
 func (*PushTripEventRequest_DriverArrived) isPushTripEventRequest_Event() {}
@@ -589,6 +603,8 @@ func (*PushTripEventRequest_TripCompleted) isPushTripEventRequest_Event() {}
 func (*PushTripEventRequest_TripCancelled) isPushTripEventRequest_Event() {}
 
 func (*PushTripEventRequest_RideCheckAlert) isPushTripEventRequest_Event() {}
+
+func (*PushTripEventRequest_PaymentUpdated) isPushTripEventRequest_Event() {}
 
 type PushTripEventResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -877,7 +893,10 @@ type TripCancelled struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	CancelledBy CancelledBy            `protobuf:"varint,1,opt,name=cancelled_by,json=cancelledBy,proto3,enum=dispatch.v1.CancelledBy" json:"cancelled_by,omitempty"`
 	// Short code, e.g. NO_DRIVER_FOUND (same as trips.cancellation_reason).
-	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// What the cancellation costs the rider; 0: nothing, and no currency.
+	FeeMinorUnits int64  `protobuf:"varint,3,opt,name=fee_minor_units,json=feeMinorUnits,proto3" json:"fee_minor_units,omitempty"`
+	Currency      string `protobuf:"bytes,4,opt,name=currency,proto3" json:"currency,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -926,6 +945,82 @@ func (x *TripCancelled) GetReason() string {
 	return ""
 }
 
+func (x *TripCancelled) GetFeeMinorUnits() int64 {
+	if x != nil {
+		return x.FeeMinorUnits
+	}
+	return 0
+}
+
+func (x *TripCancelled) GetCurrency() string {
+	if x != nil {
+		return x.Currency
+	}
+	return ""
+}
+
+// The payment provider has decided. Only for the rider.
+type PaymentUpdated struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// false: declined. The rider has to pay before the next booking.
+	Paid             bool   `protobuf:"varint,1,opt,name=paid,proto3" json:"paid,omitempty"`
+	AmountMinorUnits int64  `protobuf:"varint,2,opt,name=amount_minor_units,json=amountMinorUnits,proto3" json:"amount_minor_units,omitempty"`
+	Currency         string `protobuf:"bytes,3,opt,name=currency,proto3" json:"currency,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *PaymentUpdated) Reset() {
+	*x = PaymentUpdated{}
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PaymentUpdated) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PaymentUpdated) ProtoMessage() {}
+
+func (x *PaymentUpdated) ProtoReflect() protoreflect.Message {
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PaymentUpdated.ProtoReflect.Descriptor instead.
+func (*PaymentUpdated) Descriptor() ([]byte, []int) {
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *PaymentUpdated) GetPaid() bool {
+	if x != nil {
+		return x.Paid
+	}
+	return false
+}
+
+func (x *PaymentUpdated) GetAmountMinorUnits() int64 {
+	if x != nil {
+		return x.AmountMinorUnits
+	}
+	return 0
+}
+
+func (x *PaymentUpdated) GetCurrency() string {
+	if x != nil {
+		return x.Currency
+	}
+	return ""
+}
+
 // Safety check-in: "Is everything OK?" shown to rider and driver.
 type RideCheckAlert struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -936,7 +1031,7 @@ type RideCheckAlert struct {
 
 func (x *RideCheckAlert) Reset() {
 	*x = RideCheckAlert{}
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[9]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -948,7 +1043,7 @@ func (x *RideCheckAlert) String() string {
 func (*RideCheckAlert) ProtoMessage() {}
 
 func (x *RideCheckAlert) ProtoReflect() protoreflect.Message {
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[9]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -961,7 +1056,7 @@ func (x *RideCheckAlert) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RideCheckAlert.ProtoReflect.Descriptor instead.
 func (*RideCheckAlert) Descriptor() ([]byte, []int) {
-	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{9}
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RideCheckAlert) GetReason() RideCheckReason {
@@ -991,7 +1086,7 @@ type SyncTripTrackingRequest struct {
 
 func (x *SyncTripTrackingRequest) Reset() {
 	*x = SyncTripTrackingRequest{}
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[10]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1003,7 +1098,7 @@ func (x *SyncTripTrackingRequest) String() string {
 func (*SyncTripTrackingRequest) ProtoMessage() {}
 
 func (x *SyncTripTrackingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[10]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1016,7 +1111,7 @@ func (x *SyncTripTrackingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncTripTrackingRequest.ProtoReflect.Descriptor instead.
 func (*SyncTripTrackingRequest) Descriptor() ([]byte, []int) {
-	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{10}
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *SyncTripTrackingRequest) GetTripId() string {
@@ -1059,7 +1154,7 @@ type SyncTripTrackingResponse struct {
 
 func (x *SyncTripTrackingResponse) Reset() {
 	*x = SyncTripTrackingResponse{}
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[11]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1071,7 +1166,7 @@ func (x *SyncTripTrackingResponse) String() string {
 func (*SyncTripTrackingResponse) ProtoMessage() {}
 
 func (x *SyncTripTrackingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[11]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1084,7 +1179,7 @@ func (x *SyncTripTrackingResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncTripTrackingResponse.ProtoReflect.Descriptor instead.
 func (*SyncTripTrackingResponse) Descriptor() ([]byte, []int) {
-	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{11}
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SyncTripTrackingResponse) GetAcknowledged() bool {
@@ -1114,7 +1209,7 @@ type EndSessionRequest struct {
 
 func (x *EndSessionRequest) Reset() {
 	*x = EndSessionRequest{}
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1126,7 +1221,7 @@ func (x *EndSessionRequest) String() string {
 func (*EndSessionRequest) ProtoMessage() {}
 
 func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[12]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1139,7 +1234,7 @@ func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndSessionRequest.ProtoReflect.Descriptor instead.
 func (*EndSessionRequest) Descriptor() ([]byte, []int) {
-	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{12}
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *EndSessionRequest) GetUserId() string {
@@ -1167,7 +1262,7 @@ type EndSessionResponse struct {
 
 func (x *EndSessionResponse) Reset() {
 	*x = EndSessionResponse{}
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1179,7 +1274,7 @@ func (x *EndSessionResponse) String() string {
 func (*EndSessionResponse) ProtoMessage() {}
 
 func (x *EndSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_dispatch_v1_dispatch_proto_msgTypes[13]
+	mi := &file_dispatch_v1_dispatch_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1192,7 +1287,7 @@ func (x *EndSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndSessionResponse.ProtoReflect.Descriptor instead.
 func (*EndSessionResponse) Descriptor() ([]byte, []int) {
-	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{13}
+	return file_dispatch_v1_dispatch_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *EndSessionResponse) GetStatus() DeliveryStatus {
@@ -1235,7 +1330,7 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"\x15PushRideOfferResponse\x123\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1b.dispatch.v1.DeliveryStatusR\x06status\x12\x15\n" +
 	"\x06pod_id\x18\x02 \x01(\tR\x05podId\x12=\n" +
-	"\fdelivered_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\vdeliveredAt\"\x98\x04\n" +
+	"\fdelivered_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\vdeliveredAt\"\xe0\x04\n" +
 	"\x14PushTripEventRequest\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\tR\aeventId\x12\x17\n" +
 	"\atrip_id\x18\x02 \x01(\tR\x06tripId\x12$\n" +
@@ -1246,7 +1341,8 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"\ftrip_started\x18\f \x01(\v2\x18.dispatch.v1.TripStartedH\x00R\vtripStarted\x12C\n" +
 	"\x0etrip_completed\x18\r \x01(\v2\x1a.dispatch.v1.TripCompletedH\x00R\rtripCompleted\x12C\n" +
 	"\x0etrip_cancelled\x18\x0e \x01(\v2\x1a.dispatch.v1.TripCancelledH\x00R\rtripCancelled\x12G\n" +
-	"\x10ride_check_alert\x18\x0f \x01(\v2\x1b.dispatch.v1.RideCheckAlertH\x00R\x0erideCheckAlertB\a\n" +
+	"\x10ride_check_alert\x18\x0f \x01(\v2\x1b.dispatch.v1.RideCheckAlertH\x00R\x0erideCheckAlert\x12F\n" +
+	"\x0fpayment_updated\x18\x10 \x01(\v2\x1b.dispatch.v1.PaymentUpdatedH\x00R\x0epaymentUpdatedB\a\n" +
 	"\x05event\"c\n" +
 	"\x15PushTripEventResponse\x123\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1b.dispatch.v1.DeliveryStatusR\x06status\x12\x15\n" +
@@ -1267,10 +1363,16 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"started_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\"`\n" +
 	"\rTripCompleted\x123\n" +
 	"\x16final_fare_minor_units\x18\x01 \x01(\x03R\x13finalFareMinorUnits\x12\x1a\n" +
-	"\bcurrency\x18\x02 \x01(\tR\bcurrency\"d\n" +
+	"\bcurrency\x18\x02 \x01(\tR\bcurrency\"\xa8\x01\n" +
 	"\rTripCancelled\x12;\n" +
 	"\fcancelled_by\x18\x01 \x01(\x0e2\x18.dispatch.v1.CancelledByR\vcancelledBy\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"F\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12&\n" +
+	"\x0ffee_minor_units\x18\x03 \x01(\x03R\rfeeMinorUnits\x12\x1a\n" +
+	"\bcurrency\x18\x04 \x01(\tR\bcurrency\"n\n" +
+	"\x0ePaymentUpdated\x12\x12\n" +
+	"\x04paid\x18\x01 \x01(\bR\x04paid\x12,\n" +
+	"\x12amount_minor_units\x18\x02 \x01(\x03R\x10amountMinorUnits\x12\x1a\n" +
+	"\bcurrency\x18\x03 \x01(\tR\bcurrency\"F\n" +
 	"\x0eRideCheckAlert\x124\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x1c.dispatch.v1.RideCheckReasonR\x06reason\"\x82\x01\n" +
 	"\x17SyncTripTrackingRequest\x12\x17\n" +
@@ -1325,7 +1427,7 @@ func file_dispatch_v1_dispatch_proto_rawDescGZIP() []byte {
 }
 
 var file_dispatch_v1_dispatch_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_dispatch_v1_dispatch_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_dispatch_v1_dispatch_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_dispatch_v1_dispatch_proto_goTypes = []any{
 	(DeliveryStatus)(0),              // 0: dispatch.v1.DeliveryStatus
 	(CancelledBy)(0),                 // 1: dispatch.v1.CancelledBy
@@ -1339,42 +1441,44 @@ var file_dispatch_v1_dispatch_proto_goTypes = []any{
 	(*TripStarted)(nil),              // 9: dispatch.v1.TripStarted
 	(*TripCompleted)(nil),            // 10: dispatch.v1.TripCompleted
 	(*TripCancelled)(nil),            // 11: dispatch.v1.TripCancelled
-	(*RideCheckAlert)(nil),           // 12: dispatch.v1.RideCheckAlert
-	(*SyncTripTrackingRequest)(nil),  // 13: dispatch.v1.SyncTripTrackingRequest
-	(*SyncTripTrackingResponse)(nil), // 14: dispatch.v1.SyncTripTrackingResponse
-	(*EndSessionRequest)(nil),        // 15: dispatch.v1.EndSessionRequest
-	(*EndSessionResponse)(nil),       // 16: dispatch.v1.EndSessionResponse
-	(*timestamppb.Timestamp)(nil),    // 17: google.protobuf.Timestamp
+	(*PaymentUpdated)(nil),           // 12: dispatch.v1.PaymentUpdated
+	(*RideCheckAlert)(nil),           // 13: dispatch.v1.RideCheckAlert
+	(*SyncTripTrackingRequest)(nil),  // 14: dispatch.v1.SyncTripTrackingRequest
+	(*SyncTripTrackingResponse)(nil), // 15: dispatch.v1.SyncTripTrackingResponse
+	(*EndSessionRequest)(nil),        // 16: dispatch.v1.EndSessionRequest
+	(*EndSessionResponse)(nil),       // 17: dispatch.v1.EndSessionResponse
+	(*timestamppb.Timestamp)(nil),    // 18: google.protobuf.Timestamp
 }
 var file_dispatch_v1_dispatch_proto_depIdxs = []int32{
-	17, // 0: dispatch.v1.PushRideOfferRequest.expires_at:type_name -> google.protobuf.Timestamp
+	18, // 0: dispatch.v1.PushRideOfferRequest.expires_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: dispatch.v1.PushRideOfferResponse.status:type_name -> dispatch.v1.DeliveryStatus
-	17, // 2: dispatch.v1.PushRideOfferResponse.delivered_at:type_name -> google.protobuf.Timestamp
+	18, // 2: dispatch.v1.PushRideOfferResponse.delivered_at:type_name -> google.protobuf.Timestamp
 	7,  // 3: dispatch.v1.PushTripEventRequest.driver_assigned:type_name -> dispatch.v1.DriverAssigned
 	8,  // 4: dispatch.v1.PushTripEventRequest.driver_arrived:type_name -> dispatch.v1.DriverArrived
 	9,  // 5: dispatch.v1.PushTripEventRequest.trip_started:type_name -> dispatch.v1.TripStarted
 	10, // 6: dispatch.v1.PushTripEventRequest.trip_completed:type_name -> dispatch.v1.TripCompleted
 	11, // 7: dispatch.v1.PushTripEventRequest.trip_cancelled:type_name -> dispatch.v1.TripCancelled
-	12, // 8: dispatch.v1.PushTripEventRequest.ride_check_alert:type_name -> dispatch.v1.RideCheckAlert
-	0,  // 9: dispatch.v1.PushTripEventResponse.status:type_name -> dispatch.v1.DeliveryStatus
-	17, // 10: dispatch.v1.DriverArrived.arrived_at:type_name -> google.protobuf.Timestamp
-	17, // 11: dispatch.v1.TripStarted.started_at:type_name -> google.protobuf.Timestamp
-	1,  // 12: dispatch.v1.TripCancelled.cancelled_by:type_name -> dispatch.v1.CancelledBy
-	2,  // 13: dispatch.v1.RideCheckAlert.reason:type_name -> dispatch.v1.RideCheckReason
-	0,  // 14: dispatch.v1.EndSessionResponse.status:type_name -> dispatch.v1.DeliveryStatus
-	3,  // 15: dispatch.v1.LocationGatewayService.PushRideOffer:input_type -> dispatch.v1.PushRideOfferRequest
-	5,  // 16: dispatch.v1.LocationGatewayService.PushTripEvent:input_type -> dispatch.v1.PushTripEventRequest
-	13, // 17: dispatch.v1.LocationGatewayService.SyncTripTracking:input_type -> dispatch.v1.SyncTripTrackingRequest
-	15, // 18: dispatch.v1.LocationGatewayService.EndSession:input_type -> dispatch.v1.EndSessionRequest
-	4,  // 19: dispatch.v1.LocationGatewayService.PushRideOffer:output_type -> dispatch.v1.PushRideOfferResponse
-	6,  // 20: dispatch.v1.LocationGatewayService.PushTripEvent:output_type -> dispatch.v1.PushTripEventResponse
-	14, // 21: dispatch.v1.LocationGatewayService.SyncTripTracking:output_type -> dispatch.v1.SyncTripTrackingResponse
-	16, // 22: dispatch.v1.LocationGatewayService.EndSession:output_type -> dispatch.v1.EndSessionResponse
-	19, // [19:23] is the sub-list for method output_type
-	15, // [15:19] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	13, // 8: dispatch.v1.PushTripEventRequest.ride_check_alert:type_name -> dispatch.v1.RideCheckAlert
+	12, // 9: dispatch.v1.PushTripEventRequest.payment_updated:type_name -> dispatch.v1.PaymentUpdated
+	0,  // 10: dispatch.v1.PushTripEventResponse.status:type_name -> dispatch.v1.DeliveryStatus
+	18, // 11: dispatch.v1.DriverArrived.arrived_at:type_name -> google.protobuf.Timestamp
+	18, // 12: dispatch.v1.TripStarted.started_at:type_name -> google.protobuf.Timestamp
+	1,  // 13: dispatch.v1.TripCancelled.cancelled_by:type_name -> dispatch.v1.CancelledBy
+	2,  // 14: dispatch.v1.RideCheckAlert.reason:type_name -> dispatch.v1.RideCheckReason
+	0,  // 15: dispatch.v1.EndSessionResponse.status:type_name -> dispatch.v1.DeliveryStatus
+	3,  // 16: dispatch.v1.LocationGatewayService.PushRideOffer:input_type -> dispatch.v1.PushRideOfferRequest
+	5,  // 17: dispatch.v1.LocationGatewayService.PushTripEvent:input_type -> dispatch.v1.PushTripEventRequest
+	14, // 18: dispatch.v1.LocationGatewayService.SyncTripTracking:input_type -> dispatch.v1.SyncTripTrackingRequest
+	16, // 19: dispatch.v1.LocationGatewayService.EndSession:input_type -> dispatch.v1.EndSessionRequest
+	4,  // 20: dispatch.v1.LocationGatewayService.PushRideOffer:output_type -> dispatch.v1.PushRideOfferResponse
+	6,  // 21: dispatch.v1.LocationGatewayService.PushTripEvent:output_type -> dispatch.v1.PushTripEventResponse
+	15, // 22: dispatch.v1.LocationGatewayService.SyncTripTracking:output_type -> dispatch.v1.SyncTripTrackingResponse
+	17, // 23: dispatch.v1.LocationGatewayService.EndSession:output_type -> dispatch.v1.EndSessionResponse
+	20, // [20:24] is the sub-list for method output_type
+	16, // [16:20] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_dispatch_v1_dispatch_proto_init() }
@@ -1389,6 +1493,7 @@ func file_dispatch_v1_dispatch_proto_init() {
 		(*PushTripEventRequest_TripCompleted)(nil),
 		(*PushTripEventRequest_TripCancelled)(nil),
 		(*PushTripEventRequest_RideCheckAlert)(nil),
+		(*PushTripEventRequest_PaymentUpdated)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1396,7 +1501,7 @@ func file_dispatch_v1_dispatch_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_dispatch_v1_dispatch_proto_rawDesc), len(file_dispatch_v1_dispatch_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   14,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

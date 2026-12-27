@@ -103,12 +103,14 @@ type tripEvent struct {
 	RidePIN          string `json:"ride_pin,omitempty"`
 	// driver_arrived, trip_started
 	AtMs int64 `json:"at_ms,omitempty"`
-	// trip_completed
+	// trip_completed, and trip_cancelled if that costs the rider something
 	FareMinorUnits *int64 `json:"fare_minor_units,omitempty"`
 	Currency       string `json:"currency,omitempty"`
 	// trip_cancelled (reason also for ride_check)
 	CancelledBy string `json:"cancelled_by,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	// payment_updated: PAID or DECLINED, with fare_minor_units and currency
+	Payment string `json:"payment,omitempty"`
 }
 
 func eventFrame(r *dispatchv1.PushTripEventRequest) ([]byte, error) {
@@ -137,6 +139,16 @@ func eventFrame(r *dispatchv1.PushTripEventRequest) ([]byte, error) {
 	case r.GetTripCancelled() != nil:
 		c := r.GetTripCancelled()
 		e.Type, e.CancelledBy, e.Reason = "trip_cancelled", enumName(c.GetCancelledBy(), "CANCELLED_BY_"), c.GetReason()
+		if fee := c.GetFeeMinorUnits(); fee > 0 {
+			e.FareMinorUnits, e.Currency = &fee, c.GetCurrency()
+		}
+	case r.GetPaymentUpdated() != nil:
+		p := r.GetPaymentUpdated()
+		amount := p.GetAmountMinorUnits()
+		e.Type, e.Payment, e.FareMinorUnits, e.Currency = "payment_updated", "DECLINED", &amount, p.GetCurrency()
+		if p.GetPaid() {
+			e.Payment = "PAID"
+		}
 	case r.GetRideCheckAlert() != nil:
 		e.Type, e.Reason = "ride_check", enumName(r.GetRideCheckAlert().GetReason(), "RIDE_CHECK_REASON_")
 	default: // also an event added to the contract after this gateway was built
