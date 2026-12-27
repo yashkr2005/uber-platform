@@ -23,10 +23,12 @@ class LogQueueTest {
     /** A console that writes nothing until it is told to: the reader at its other end is slow. */
     private static final class Console extends AppenderBase<ILoggingEvent> {
         final CountDownLatch open = new CountDownLatch(1);
+        final CountDownLatch busy = new CountDownLatch(1);
         final List<String> written = new CopyOnWriteArrayList<>();
 
         @Override
         protected void append(ILoggingEvent event) {
+            busy.countDown();
             try {
                 open.await();
             } catch (InterruptedException e) {
@@ -79,12 +81,14 @@ class LogQueueTest {
     }
 
     @Test
-    void whenItIsFullLinesAreCountedAndDroppedAndWarningsStayLongest() {
+    void whenItIsFullLinesAreCountedAndDroppedAndWarningsStayLongest() throws Exception {
         LogQueue queue = queue(100);
+        root.info("the first one");
+        console.busy.await();   // the thread that writes takes as many lines as there are at once; now it takes no more
         for (int i = 0; i < 200; i++) {
             root.info("small talk");
         }
-        assertThat(lost()).isBetween(99.0, 121.0);   // the last fifth of the room is for more important lines
+        assertThat(lost()).isEqualTo(119);   // 81 found room; the last fifth is for more important lines
         double before = lost();
         for (int i = 0; i < 10; i++) {
             root.warn("important");
