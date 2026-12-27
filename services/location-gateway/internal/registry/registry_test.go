@@ -313,12 +313,13 @@ func TestDeadConnectionsAreNoOutage(t *testing.T) {
 	fill := func() {
 		t.Helper()
 		var open []*redis.Conn
-		for range 20 { // each has a connection of its own until it is closed; then it is in the pool
+		for tries := 0; len(open) < 20; tries++ { // each has a connection of its own until it is closed; then it is in the pool
 			c := r.rdb.Conn()
-			if err := c.Ping(context.Background()).Err(); err != nil {
+			if err := c.Ping(context.Background()).Err(); err == nil {
+				open = append(open, c)
+			} else if c.Close(); tries > 30 { // a few may still be from before the crash
 				t.Fatal(err)
 			}
-			open = append(open, c)
 		}
 		for _, c := range open {
 			c.Close()

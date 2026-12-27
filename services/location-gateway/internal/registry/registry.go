@@ -156,7 +156,7 @@ func NewClient(login identity.Redis) *redis.Client {
 		MaxRetries:            -1,
 		DialerRetries:         1, // one attempt per dial, also in the background
 		PoolSize:              32,
-		MinIdleConns:          2,
+		MinIdleConns:          spare,
 		ConnMaxIdleTime:       30 * time.Second, // what a rush of new sockets has opened does not lie around until it is dead
 		// A Redis Enterprise/Cloud feature; plain Redis would only answer
 		// the extra handshake command with an error.
@@ -165,6 +165,9 @@ func NewClient(login identity.Redis) *redis.Client {
 	rdb.AddHook(reuse{rdb})
 	return rdb
 }
+
+// spare connections are opened in the background, before anybody needs them.
+const spare = 2
 
 // reuse repeats a call that got a connection which Redis had closed before.
 //
@@ -175,10 +178,24 @@ func NewClient(login identity.Redis) *redis.Client {
 // the pool, no driver got an offer for a minute after Redis was back.
 //
 // No storm of retries when Redis is down: only for as many connections as are
-// in the pool, never after a timeout, and not when a new connection fails.
+// in the pool or on their way into it, never after a timeout, and not when a
+// new connection cannot be opened (notReached).
 type reuse struct{ rdb *redis.Client }
 
-func (reuse) DialHook(next redis.DialHook) redis.DialHook { return next }
+// notReached is the error of a new connection, not of one that Redis had closed before.
+type notReached struct{ error }
+
+func (e notReached) Unwrap() error { return e.error }
+
+func (reuse) DialHook(next redis.DialHook) redis.DialHook {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := next(ctx, network, addr)
+		if err != nil {
+			return nil, notReached{err}
+		}
+		return conn, nil
+	}
+}
 
 func (h reuse) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
@@ -197,13 +214,16 @@ func (h reuse) again(ctx context.Context, call func() error) error {
 	if !closedBefore(err) {
 		return err
 	}
-	for left := h.rdb.PoolStats().IdleConns + 1; left > 0 && closedBefore(err) && ctx.Err() == nil; left-- {
+	for left := h.rdb.PoolStats().IdleConns + spare + 1; left > 0 && closedBefore(err) && ctx.Err() == nil; left-- {
 		err = call()
 	}
 	return err
 }
 
 func closedBefore(err error) bool {
+	if errors.As(err, new(notReached)) {
+		return false
+	}
 	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
 }
 
