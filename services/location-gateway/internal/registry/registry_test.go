@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"io"
 	"log/slog"
@@ -251,6 +252,107 @@ func TestARestartOfRedisIsNoticedLongBeforeTheNextRenewal(t *testing.T) {
 	}
 	if got := e.owner(u); got != "pod-a:9090 c1" {
 		t.Fatalf("written back as %q", got)
+	}
+}
+
+// Redis restarts at the end of a renewal: the entries were still written to the
+// old one. The new one must not be told that this pod's entries are there.
+func TestARestartDuringARenewalIsNoticedToo(t *testing.T) {
+	e := newEnv(t)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
+	u := e.user()
+	r.Claim(u, "c1", 0, never)
+	r.rdb.AddHook(afterEntries(func() { e.rdb.Del(context.Background(), Key(u), r.marker()) }))
+	r.RenewAll(context.Background())
+	if e.get(u) != "" {
+		t.Fatal("the test did not take the entry away")
+	}
+	if !r.forgotten(context.Background()) {
+		t.Fatal("the entry is gone, and nobody has noticed")
+	}
+}
+
+// afterEntries runs right after a batch of entries was written.
+type afterEntries func()
+
+func (afterEntries) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (afterEntries) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (f afterEntries) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		defer f()
+		return next(ctx, cmds)
+	}
+}
+
+func TestARenewalThatFailedInPartIsRepeatedSoon(t *testing.T) {
+	e := newEnv(t)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
+	u := e.user()
+	r.Claim(u, "c1", 0, never)
+	r.RenewAll(context.Background())
+	ended, cancel := context.WithCancel(context.Background())
+	r.afterSnapshot = cancel // nothing reaches Redis any more
+	r.RenewAll(ended)
+	r.afterSnapshot = nil
+	if !r.forgotten(context.Background()) {
+		t.Fatal("the marker of the renewal before counts for the one that failed")
+	}
+	r.RenewAll(context.Background())
+	if r.forgotten(context.Background()) {
+		t.Fatal("complete, yet it is repeated")
+	}
+}
+
+// Redis crashes and is back at once, but every connection in the pool is dead.
+// Encrypted, as in the stack: go-redis notices the others by itself.
+func TestDeadConnectionsAreNoOutage(t *testing.T) {
+	e := newEnv(t)
+	login, p := e.encrypted()
+	r := e.registry("pod-a:9090", login, time.Minute)
+	u := e.user()
+	fill := func() {
+		t.Helper()
+		var open []*redis.Conn
+		for range 20 { // each has a connection of its own until it is closed; then it is in the pool
+			c := r.rdb.Conn()
+			if err := c.Ping(context.Background()).Err(); err != nil {
+				t.Fatal(err)
+			}
+			open = append(open, c)
+		}
+		for _, c := range open {
+			c.Close()
+		}
+		if n := r.rdb.PoolStats().IdleConns; n < 20 {
+			t.Fatalf("only %d connections in the pool", n)
+		}
+	}
+	fill()
+	p.cut()
+	p.restore()
+	r.Claim(u, "c1", 0, never) // one call
+	if got := e.owner(u); got != "pod-a:9090 c1" {
+		t.Fatalf("the first call after the crash wrote %q", got)
+	}
+	fill()
+	p.cut()
+	p.restore()
+	e.rdb.Del(context.Background(), Key(u), r.marker())
+	if !r.forgotten(context.Background()) {
+		t.Fatal("the first look after the crash did not notice it")
+	}
+	r.RenewAll(context.Background())
+	if got := e.owner(u); got != "pod-a:9090 c1" {
+		t.Fatalf("the first renewal after the crash wrote %q", got)
+	}
+
+	// Redis stays away: the dead ones are used up, and then it is over.
+	fill()
+	p.cut()
+	before := p.accepted.Load()
+	r.Claim(e.user(), "c2", 0, never)
+	if n := p.accepted.Load() - before; n > 5 {
+		t.Fatalf("%d new connections for one call to a Redis that is down", n)
 	}
 }
 
@@ -591,9 +693,9 @@ func TestTheClientIsTunedForTheSocketPath(t *testing.T) {
 	defer rdb.Close()
 	o := rdb.Options()
 	if o.MaxRetries != 0 || o.DialerRetries != 1 || o.ReadTimeout != callTimeout || o.WriteTimeout != callTimeout ||
-		!o.ContextTimeoutEnabled || o.PoolSize != 32 {
-		t.Fatalf("MaxRetries %d (want 0: none), DialerRetries %d, timeouts %v/%v, context timeouts %v, pool %d",
-			o.MaxRetries, o.DialerRetries, o.ReadTimeout, o.WriteTimeout, o.ContextTimeoutEnabled, o.PoolSize)
+		!o.ContextTimeoutEnabled || o.PoolSize != 32 || o.ConnMaxIdleTime != 30*time.Second {
+		t.Fatalf("MaxRetries %d (want 0: none), DialerRetries %d, timeouts %v/%v, context timeouts %v, pool %d, idle for %v",
+			o.MaxRetries, o.DialerRetries, o.ReadTimeout, o.WriteTimeout, o.ContextTimeoutEnabled, o.PoolSize, o.ConnMaxIdleTime)
 	}
 }
 
@@ -632,11 +734,12 @@ func blackHole(t *testing.T) string {
 // proxy forwards to Redis and can cut every connection, like a network
 // failure between the pod and Redis.
 type proxy struct {
-	ln     net.Listener
-	target string
-	mu     sync.Mutex
-	down   bool
-	open   []net.Conn
+	ln       net.Listener
+	target   string
+	accepted atomic.Int64
+	mu       sync.Mutex
+	down     bool
+	open     []net.Conn
 }
 
 func newProxy(t *testing.T, target string) *proxy {
@@ -644,6 +747,27 @@ func newProxy(t *testing.T, target string) *proxy {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serve(t, ln, target)
+}
+
+// encrypted is a way to Redis through a proxy, with TLS up to there at least.
+func (e *env) encrypted() (identity.Redis, *proxy) {
+	if e.mini == nil { // the stack's Redis has its own
+		p := newProxy(e.t, e.login.Addr)
+		return e.at(p.addr()), p
+	}
+	authority := identitytest.NewAuthority(e.t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", authority.Identity("redis").Server("location-gateway"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	p := serve(e.t, ln, e.login.Addr)
+	login := e.at(p.addr())
+	login.TLS = authority.Identity("location-gateway").Client()
+	return login, p
+}
+
+func serve(t *testing.T, ln net.Listener, target string) *proxy {
 	p := &proxy{ln: ln, target: target}
 	go p.serve()
 	t.Cleanup(func() { ln.Close(); p.cut() })
@@ -658,6 +782,7 @@ func (p *proxy) serve() {
 		if err != nil {
 			return
 		}
+		p.accepted.Add(1)
 		upstream, err := net.Dial("tcp", p.target)
 		if err != nil {
 			c.Close()

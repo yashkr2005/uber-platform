@@ -18,6 +18,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | Envoy: routes, limits, retries, circuit breakers, forged tokens of every kind, slow senders, no keys yet | `make edge-verify` |
 | Numbers and addresses are stored encrypted, passwords as Argon2id | `AuthApiIT.signUpStoresOnlyProtectedPhoneDataAndAnArgon2idHash`, `PiiCipherTest.dataCopiedToAnotherUsersRowDoesNotDecrypt` |
 | A stolen refresh token ends the whole login; an app that refreshes twice at once is no thief | `AuthApiIT.refreshRotatesAndReuseAfterTheGraceWindowEndsTheWholeSession`, `AuthApiIT.parallelRefreshesFromOneAppAllGetTheSameNewToken` |
+| An address that exists for a few minutes gets no account | `ThrowawayMailTest.addressesForAFewMinutesAreKnown`, `CodesIT.addressesAreCheckedFirst` |
 | Nobody learns who has an account | `AuthApiIT.anUnknownPhoneCostsTheSameArgon2idWorkAsAWrongPassword`, `MyAccountIT.nobodyLearnsWhetherThereIsAnAccount` |
 | Without Redis whoever is logged in goes on | `AuthApiIT.aRedisOutageIsAQuickRetryable503AndLoggedInUsersKeepWorking` |
 
@@ -92,7 +93,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | Only the provider can say that something is paid | `PaymentsIT.onlyTheProviderCanSayThatSomethingIsPaid`, `WebhookSignatureTest.anythingElseIsForged` |
 | While the provider is down rides go on, and afterwards every payment | `PaymentsIT.whileTheProviderIsDownRidesGoOn`, `PaymentsIT.afterALongOutageEveryPaymentGoesOn` |
 | Every kind of mistake in the books is found at night | `ReconciliationIT.everyMistakeIsFound` |
-| History comes from the copy of the database, and without it from the main one | `ReadReplicaIT.historyComesFromTheCopyAndNobodyCanWriteThere`, `ReadReplicaIT.withoutTheCopyTheMainDatabaseAnswers` |
+| History comes from the copy of the database, and without it from the main one | `ReadReplicaIT.historyComesFromTheCopyAndNobodyCanWriteThere`, `ReadReplicaIT.withoutTheCopyTheMainDatabaseAnswers`, `ReadReplicaProgressTest.aCopyThatWentBackIsNotTrustedUntilItHasCaughtUp` |
 
 ## Day 23: safety, tracing
 
@@ -125,6 +126,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | A botnet with a new phone and address for each try is turned away before it costs anything | `AuthApiIT.manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing`, `AuthApiIT.triesThatFindNoTimeAreAFloodToo` |
 | Each part is killed or frozen while people ride: it recovers by itself, nobody rides twice, no event and no rupee is missing | `make chaos` (drill) |
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
+| When Redis has forgotten everything, every driver is found again within seconds | `TestARestartDuringARenewalIsNoticedToo`, `TestDeadConnectionsAreNoOutage`, `RedisRoundsTest.aRedisThatRestartsDuringTheWorkIsNotToldThatAllIsWell`, `RedisConfigIT.afterALongOutageItIsBackWithinASecond` |
 | Only notes that can be made again skip the wait for the disk; bookings, rides and money never do | `WithoutWaitingForTheDiskIT.nothingElseGetsThroughWithoutTheDisk`, `WithoutWaitingForTheDiskIT.theGuardWatchesEveryTableButTheLeases` |
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |
 | A backup that has quietly stopped is noticed | `BackupAgeIT.withoutAnyBackupTheAgeGrowsFromTheFirstDay`, `BackupAgeIT.theNewestCountsAndOneThatWasNeverRestoredIsNotProven` |

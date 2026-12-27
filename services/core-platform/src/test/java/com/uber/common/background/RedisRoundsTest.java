@@ -11,8 +11,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Duration;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -25,7 +25,7 @@ import static org.mockito.Mockito.when;
 class RedisRoundsTest {
 
     /** What Redis remembers. */
-    Set<String> notes = new HashSet<>();
+    Map<String, Duration> notes = new HashMap<>();
     boolean down;
     AtomicInteger done = new AtomicInteger();
     RedisRounds rounds;
@@ -40,9 +40,16 @@ class RedisRoundsTest {
             if (down) {
                 throw new RedisConnectionFailureException("away");
             }
-            return notes.add(call.getArgument(0));
+            return notes.putIfAbsent(call.getArgument(0), call.getArgument(2)) == null;
         });
-        when(redis.delete(anyString())).thenAnswer(call -> notes.remove(call.<String>getArgument(0)));
+        when(redis.delete(anyString())).thenAnswer(call -> {
+            if (down) {
+                throw new RedisConnectionFailureException("away");
+            }
+            return notes.remove(call.<String>getArgument(0)) != null;
+        });
+        when(redis.expire(anyString(), any(Duration.class))).thenAnswer(call ->
+                notes.computeIfPresent(call.getArgument(0), (note, before) -> call.getArgument(1)) != null);
         rounds = new RedisRounds(redis);
     }
 
@@ -55,9 +62,29 @@ class RedisRoundsTest {
         run();
         run();
         assertThat(done).hasValue(1);
+        assertThat(notes).containsEntry("job", Duration.ofMinutes(1));
         notes.clear();
         run();
         assertThat(done).hasValue(2);
+    }
+
+    /** It said "done for the next minute", and for that minute nobody was found who drives. */
+    @Test
+    void ifRedisGoesAwayInTheMiddleTheNoteIsSoonGone() {
+        rounds.run("job", Duration.ofMinutes(1), () -> {
+            down = true;
+            throw new RedisConnectionFailureException("away");
+        });
+        assertThat(notes).as("it could not be deleted").containsEntry("job", RedisRounds.WORKING);
+    }
+
+    @Test
+    void aRedisThatRestartsDuringTheWorkIsNotToldThatAllIsWell() {
+        rounds.run("job", Duration.ofMinutes(1), () -> {
+            notes.clear();
+            return true;
+        });
+        assertThat(notes).isEmpty();
     }
 
     @Test

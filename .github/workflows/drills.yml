@@ -16,7 +16,7 @@ on:
         description: Only this one
         type: choice
         default: all
-        options: [all, load, sockets, attacks, outages, backups]
+        options: [all, load, overload, sockets, attacks, outages, backups]
 
 permissions:
   contents: read
@@ -72,8 +72,8 @@ jobs:
           {
             echo '```'
             case $WHICH in
-              load)    make load-test RATE=10 WARM=600; make load-test RATE=10 TRACES=yes ;;
-              overload) make load-test RATE=20 ;;
+              load)    make load-test RATE=10 WARM=600; PROFILE=yes make load-test RATE=10 WARM=300 ;;   # Java compiles itself for the first ten minutes
+              overload) make load-test RATE=20 ;;           # twice what this machine can do: rides that have begun must still end
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
               attacks) make attacks ;;
               outages) make chaos ;;

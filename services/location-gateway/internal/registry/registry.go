@@ -36,17 +36,24 @@
 // Redis being down never closes or refuses a socket. Sockets keep working,
 // and the failure is logged at most once per renewal period, not once per
 // socket. A Redis that restarted has forgotten everything, so each renewal
-// also leaves a marker (ws:renewed:<pod address>) and the pod looks for it
-// every 2 s: when it is gone, all entries are written back at once. Waiting
-// for the next renewal would leave drivers without offers for up to 20 s.
+// begins with a marker (ws:renewed:<pod address>) and the pod looks for it
+// every 2 s: when it is gone, or when the last renewal was not complete, all
+// entries are written back at once. Waiting for the next renewal would leave
+// drivers without offers for up to 20 s. The marker comes first, because a
+// Redis that restarts during a renewal then forgets both. Written at the end,
+// it would be the only thing that the new Redis knows.
 package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -134,9 +141,10 @@ return 0`)
 
 // NewClient returns a Redis client tuned for the socket path: short
 // timeouts and no automatic retries (the next renewal is the retry), so a
-// slow Redis costs a socket at most callTimeout.
+// slow Redis costs a socket at most callTimeout. A connection that was closed
+// meanwhile is no answer of Redis, so the call goes on with the next one (reuse).
 func NewClient(login identity.Redis) *redis.Client {
-	return redis.NewClient(&redis.Options{
+	rdb := redis.NewClient(&redis.Options{
 		Addr:                  login.Addr,
 		Username:              login.User,
 		Password:              login.Password.Reveal(),
@@ -149,10 +157,54 @@ func NewClient(login identity.Redis) *redis.Client {
 		DialerRetries:         1, // one attempt per dial, also in the background
 		PoolSize:              32,
 		MinIdleConns:          2,
+		ConnMaxIdleTime:       30 * time.Second, // what a rush of new sockets has opened does not lie around until it is dead
 		// A Redis Enterprise/Cloud feature; plain Redis would only answer
 		// the extra handshake command with an error.
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	})
+	rdb.AddHook(reuse{rdb})
+	return rdb
+}
+
+// reuse repeats a call that got a connection which Redis had closed before.
+//
+// When Redis crashes, every connection in the pool is dead. go-redis notices
+// that before it uses one, but not when it is encrypted: then the call fails.
+// Position updates used the dead ones up within a second. The registry asks
+// Redis only every 2 s, and each time it got the next dead one. With thirty in
+// the pool, no driver got an offer for a minute after Redis was back.
+//
+// No storm of retries when Redis is down: only for as many connections as are
+// in the pool, never after a timeout, and not when a new connection fails.
+type reuse struct{ rdb *redis.Client }
+
+func (reuse) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h reuse) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		return h.again(ctx, func() error { return next(ctx, cmd) })
+	}
+}
+
+func (h reuse) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		return h.again(ctx, func() error { return next(ctx, cmds) })
+	}
+}
+
+func (h reuse) again(ctx context.Context, call func() error) error {
+	err := call()
+	if !closedBefore(err) {
+		return err
+	}
+	for left := h.rdb.PoolStats().IdleConns + 1; left > 0 && closedBefore(err) && ctx.Err() == nil; left-- {
+		err = call()
+	}
+	return err
+}
+
+func closedBefore(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed)
 }
 
 // UseLogger sends go-redis's own messages (failed dials and the like) to
@@ -197,6 +249,8 @@ type Registry struct {
 	mu        sync.Mutex
 	local     map[string]entry // user ID -> this pod's socket for that user
 	lastStamp int64            // claim times only grow on this pod, even within one millisecond
+
+	unfinished bool // the last renewal did not reach every entry; only for the goroutine that renews
 
 	onError func(operation string)
 	warns   *logging.Throttle // Redis failures: one log line per renewal period
@@ -347,7 +401,7 @@ func (r *Registry) Run(ctx context.Context) {
 func (r *Registry) marker() string { return "ws:renewed:" + r.pod }
 
 // forgotten reports whether Redis answers but does not know the last
-// renewal. No answer means nothing: the renewals report an outage.
+// renewal, or not all of it. No answer means nothing: the renewals report an outage.
 func (r *Registry) forgotten(ctx context.Context) bool {
 	if r.Count() == 0 {
 		return false
@@ -355,7 +409,7 @@ func (r *Registry) forgotten(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	n, err := r.rdb.Exists(ctx, r.marker()).Result()
-	return err == nil && n == 0
+	return err == nil && (n == 0 || r.unfinished)
 }
 
 type claim struct {
@@ -380,8 +434,12 @@ func (r *Registry) RenewAll(ctx context.Context) {
 		r.afterSnapshot()
 	}
 
+	r.unfinished = true
 	loadCtx, cancel := context.WithTimeout(ctx, callTimeout)
-	err := claimScript.Load(loadCtx, r.rdb).Err() // EVALSHA below needs it; cheap when already loaded
+	err := r.rdb.Set(loadCtx, r.marker(), 1, r.ttl).Err()
+	if err == nil {
+		err = claimScript.Load(loadCtx, r.rdb).Err() // EVALSHA below needs it; cheap when already loaded
+	}
 	cancel()
 	if err != nil {
 		r.warn("renew", err)
@@ -430,12 +488,9 @@ func (r *Registry) RenewAll(ctx context.Context) {
 		r.drop(c.userID, c.entry, LoginEnded)
 	}
 	r.undoStale(ctx, wrote)
+	r.unfinished = failed > 0
 	if failed > 0 {
 		r.warn("renew", fmt.Errorf("%d of %d entries not renewed", failed, len(all)))
-	} else {
-		markCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		r.rdb.Set(markCtx, r.marker(), 1, r.ttl) // if this fails, everything is renewed once more
-		cancel()
 	}
 	r.log.Debug("ws_registry_renewed", "extended", counts[extended], "written", counts[written],
 		"took_over", counts[tookOver], "replaced", counts[newerHoldsIt], "login_ended", counts[loginEnded], "failed", failed)

@@ -19,11 +19,16 @@ import java.util.function.BooleanSupplier;
  * forgets the note together with the copy. So a job that asks every two seconds usually
  * has nothing to do, and repairs everything two seconds after Redis is back. With a plain
  * timer, a restart of Redis left a whole city without drivers for up to a minute.
+ *
+ * <p>Until the work is done, the note is only valid for some seconds. If Redis goes away in
+ * the middle, the note cannot be deleted either, and it would say "done" for a whole minute.
  */
 @Component
 public class RedisRounds {
 
     private static final Logger log = LoggerFactory.getLogger(RedisRounds.class);
+    /** Work that takes longer may be done by two pods at once, which does no harm: both copy the same. */
+    static final Duration WORKING = Duration.ofSeconds(10);
 
     private final StringRedisTemplate redis;
     private final Set<String> failing = ConcurrentHashMap.newKeySet();
@@ -41,12 +46,14 @@ public class RedisRounds {
      */
     public void run(String note, Duration every, BooleanSupplier work) {
         try {
-            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(note, "1", every))) {
+            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(note, "1", WORKING))) {
                 boolean done = false;
                 try {
                     done = work.getAsBoolean();
                 } finally {
-                    if (!done) {
+                    if (done) {
+                        redis.expire(note, every);   // not SET: a Redis that has restarted meanwhile knows nothing, and must not say "done"
+                    } else {
                         redis.delete(note);
                     }
                 }

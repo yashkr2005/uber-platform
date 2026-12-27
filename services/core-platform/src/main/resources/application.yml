@@ -231,7 +231,7 @@ uber:
       failure-rate-threshold: 50          # open when half ...
       sliding-window: 5s                  # ... of the calls in the last 5 s failed
       minimum-number-of-calls: 5          # (once 5 were made)
-      wait-in-open-state: 5s              # then fail fast for 5 s (= Retry-After)
+      wait-in-open-state: 2s              # then fail fast for 2 s. It was 5: Redis was back, a trial call came a moment too early, and nobody found a driver for 5 s more
       permitted-calls-in-half-open-state: 3   # then 3 trial calls decide
 
   # --- Routes on real roads (com.uber.routing, Day 17) ---------------------------

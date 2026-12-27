@@ -31,10 +31,18 @@ STEPS = {   # what people do -> the moment it is done, in the database
 
 def kill(name):
     """As if the program had crashed, or Linux had ended it for want of memory. Docker starts it
-    again, as Kubernetes would. (docker kill would count as "somebody wants it to be off".)"""
-    pid = inspect(f"uber-{name}", "{{.State.Pid}}")
+    again, as Kubernetes would. (docker kill would count as "somebody wants it to be off".)
+    @return the moment it died, and whether somebody has started it again. The order to kill takes a second or more
+    by itself. When that was counted too, people seemed to be served again after 0.6 s: it was not dead yet."""
+    pid, starts = (inspect(f"uber-{name}", what) for what in ("{{.State.Pid}}", "{{.RestartCount}}"))
     code, text = run("docker", "run", "--rm", "--privileged", "--pid=host", ALPINE, "kill", "-9", pid)
     assert code == 0, text
+    until = time.time() + 60   # Docker waits a little longer before each start
+    while time.time() < until:
+        if inspect(f"uber-{name}", "{{.RestartCount}}") != starts:
+            return inspect(f"uber-{name}", "{{.State.FinishedAt}}"), True
+        time.sleep(0.1)
+    return moment(), False
 
 
 def freeze(name):
@@ -45,22 +53,26 @@ def thaw(name):
     run("docker", "unpause", f"uber-{name}")
 
 
-# (name, how it breaks, seconds it stays broken, what still works meanwhile, seconds until everything works again)
+RIDE = 75   # seconds a newcomer may need from the booking to the payment, on a slow computer
+
+# (name, how it breaks, seconds it stays broken, what still works meanwhile, seconds nobody can do one of the steps at most)
+# The last number is two to three times what a slow computer needed. It was 60 to 120 for all, and so nothing complained
+# when nobody found a driver for a minute after Redis had been killed, although Redis itself was back after one second.
 DRILLS = [
-    ("core-platform is killed", "core-platform", 0, [], 90),
-    ("location-gateway is killed", "location-gateway", 0, ["book"], 60),
-    ("Envoy is killed", "envoy", 0, [], 60),
-    ("Postgres is killed", "postgres", 0, [], 90),
-    ("PgBouncer is killed", "pgbouncer", 0, [], 60),
-    ("Redis is killed, and with it everything it knew", "redis", 0, [], 90),
-    ("Kafka is killed", "kafka", 0, ["book"], 120),
-    ("Postgres is frozen", "postgres", 15, [], 60),
+    ("core-platform is killed", "core-platform", 0, [], 60),
+    ("location-gateway is killed", "location-gateway", 0, ["book"], 15),
+    ("Envoy is killed", "envoy", 0, [], 15),
+    ("Postgres is killed", "postgres", 0, [], 35),
+    ("PgBouncer is killed", "pgbouncer", 0, [], 15),
+    ("Redis is killed, and with it everything it knew", "redis", 0, [], 15),
+    ("Kafka is killed", "kafka", 0, ["book"], 15),
+    ("Postgres is frozen", "postgres", 15, [], 15),
     ("the copy of the database is frozen", "postgres-replica", 20, ["book", "find a driver", "finish the ride", "pay"], 10),
-    ("Redis is frozen", "redis", 15, [], 60),
-    ("Kafka is frozen", "kafka", 20, ["book"], 60),
+    ("Redis is frozen", "redis", 15, [], 15),
+    ("Kafka is frozen", "kafka", 20, ["book"], 15),
     ("the road map (OSRM) is frozen", "osrm", 20, ["book", "find a driver", "finish the ride", "pay"], 10),
-    ("the payment provider is frozen", "payment-simulator", 20, ["book", "find a driver", "finish the ride"], 90),
-    ("location-gateway is frozen", "location-gateway", 15, ["book"], 60),
+    ("the payment provider is frozen", "payment-simulator", 20, ["book", "find a driver", "finish the ride"], 15),
+    ("location-gateway is frozen", "location-gateway", 15, ["book"], 15),
 ]
 
 
@@ -105,21 +117,25 @@ def main():
             for name, service, seconds, meanwhile, limit in drills:
                 time.sleep(6)   # everything is as always
                 broken = moment()
-                restarts = inspect(f"uber-{service}", "{{.RestartCount}}")
+                if done:
+                    done[-1].append(broken)
+                again = True
                 if seconds:
                     freeze(service)
                     time.sleep(seconds)
                     thaw(service)
+                    repaired = moment()
                 else:
-                    kill(service)
+                    broken, again = kill(service)
+                    repaired = broken
                 if service == "envoy":   # the way to the phones is a part of the test, and it was in Envoy's network
                     while bed.router(*bed.way)[0]:
                         time.sleep(0.2)
-                repaired = moment() if seconds else broken
-                well = works_again(repaired, limit)
-                again = seconds or inspect(f"uber-{service}", "{{.RestartCount}}") != restarts
-                check(f"{name}{f' for {seconds} s' if seconds else ''}: it recovers by itself", "" if well and again else f"not within {limit} s" if again else "nobody has started it again")
-                done.append((name, seconds, meanwhile, broken, repaired))
+                well = works_again(repaired, limit + RIDE)
+                check(f"{name}{f' for {seconds} s' if seconds else ''}: it recovers by itself", "" if well and again else f"not within {limit + RIDE} s" if again else "nobody has started it again")
+                done.append([name, seconds, meanwhile, limit, broken, repaired])
+            time.sleep(6)
+            done[-1].append(moment())
         finally:
             for service in {d[1] for d in drills if d[2]}:
                 thaw(service)
@@ -127,18 +143,22 @@ def main():
         results = bed.results()
 
         print("\nWhat people noticed")
-        print(f"  {'':50} {'meanwhile':>22}   {'after it, the first one can ...':>40}")
+        print(f"  {'':50} {'meanwhile':>22}   {'then nobody could do it for so long':>38}")
         print(f"  {'':50} {'book / find / pay':>22}   {'book':>8} {'find':>8} {'finish':>8} {'pay':>8}")
-        for name, seconds, meanwhile, broken, repaired in done:
-            counts, first = {}, {}
+        for name, seconds, meanwhile, limit, broken, repaired, end in done:   # at 2 rides a second, a pause of 2 s is normal
+            counts, pause = {}, {}
             for step, query in STEPS.items():
                 # The first two seconds do not count: what was on its way still arrives.
-                many, after = sql(f"""WITH x AS ({query}) SELECT count(*) FILTER (WHERE at > '{broken}'::timestamptz + interval '2 s' AND at <= '{repaired}'),
-                                      round(extract(epoch FROM min(at) FILTER (WHERE at > '{repaired}'::timestamptz + interval '{0 if seconds else 0.5} s') - '{repaired}'::timestamptz), 1) FROM x""").split("|")
-                counts[step], first[step] = int(many), after
+                # And afterwards the longest pause counts, not the first success: that may have been on its way, too.
+                many, longest = sql(f"""WITH x AS ({query}), y AS (SELECT at, greatest(lag(at) OVER (ORDER BY at), '{repaired}') AS before FROM x WHERE at <= '{end}')
+                                        SELECT count(*) FILTER (WHERE at > '{broken}'::timestamptz + interval '2 s' AND at <= '{repaired}'),
+                                               round(extract(epoch FROM max(at - before) FILTER (WHERE at > '{repaired}')), 1) FROM y""").split("|")
+                counts[step], pause[step] = int(many), longest
             expected = o.rate * (seconds - 2)
             share = " / ".join(f"{100 * counts[s] / expected:.0f} %" for s in ("book", "find a driver", "pay")) if seconds else "-"
-            print(f"  {name[:50]:50} {share:>22}   " + " ".join(f"{first[s]:>6} s" for s in STEPS))
+            print(f"  {name[:50]:50} {share:>22}   " + " ".join(f"{pause[s]:>6} s" for s in STEPS))
+            late = [f"{step} for {pause[step] or 'ever'} s" for step in STEPS if not pause[step] or float(pause[step]) > limit]
+            check(f"{name}: no step fails for more than {limit} s", f"nobody could {', '.join(late)}" if late else "")
             for step in meanwhile if seconds else ():
                 check(f"{name}: meanwhile people can {step}", "" if counts[step] >= 0.4 * expected else f"{counts[step]} in {seconds} s instead of about {expected:.0f}")
         print()
