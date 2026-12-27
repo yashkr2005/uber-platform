@@ -27,6 +27,12 @@ PY
   fi
 done <<'EOF_LIST'
 uber-envoy infra/envoy/envoy.yaml
+uber-envoy infra/envoy/tls/own-certificate.yaml
+uber-envoy infra/envoy/tls/our-authority.yaml
+uber-redis infra/redis/start.sh
+uber-redis infra/redis/users.acl
+uber-alertmanager infra/alertmanager/start.sh
+uber-alertmanager infra/alertmanager/alertmanager.yml
 uber-ratelimit infra/ratelimit/config/uber-edge.yaml
 uber-postgres infra/pg_hba.conf
 uber-postgres-replica infra/pg_hba.conf

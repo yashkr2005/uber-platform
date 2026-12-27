@@ -1,8 +1,8 @@
 # Turns firing alerts into messages: grouped, without repeats.
 #
-# Locally they are mailed to Mailpit (http://localhost:8025), a free inbox on
-# this machine: nothing leaves it. For a real destination, change the receiver
-# (Alertmanager supports email, Slack, Discord, Telegram and webhooks).
+# They are mailed to Mailpit (http://localhost:8025), a free inbox on this machine:
+# nothing leaves it. With ALERT_MAIL_TO and Brevo's login in infra/.env, start.sh
+# puts a real address and mail server in the lines below.
 global:
   smtp_smarthost: mailpit:1025
   smtp_from: alertmanager@uber-platform.local

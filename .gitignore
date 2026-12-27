@@ -1,5 +1,6 @@
 # Secrets
 infra/.env
+infra/tls/ide/
 
 # Build output
 services/core-platform/target/

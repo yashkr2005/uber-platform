@@ -28,9 +28,16 @@ add() {
   fi
 }
 
+# Day 24: this key can be changed now and has its number elsewhere. Same value, new name.
+if grep -q '^AUTH_PII_KEY_V1=.' "$ENV_FILE" && ! grep -q '^AUTH_PII_KEY=.' "$ENV_FILE"; then
+  grep -v '^AUTH_PII_KEY=' "$ENV_FILE" | sed 's/^AUTH_PII_KEY_V1=/AUTH_PII_KEY=/' > "$ENV_FILE.tmp"
+  mv "$ENV_FILE.tmp" "$ENV_FILE"
+  echo "Renamed AUTH_PII_KEY_V1 to AUTH_PII_KEY in infra/.env"
+fi
+
 # Day 8: account and token secrets (see services/core-platform application.yml).
 add AUTH_PHONE_PEPPER "$(openssl rand -base64 32)"
-add AUTH_PII_KEY_V1 "$(openssl rand -base64 32)"
+add AUTH_PII_KEY "$(openssl rand -base64 32)"
 add AUTH_JWT_PRIVATE_KEY "$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null \
   | openssl pkcs8 -topk8 -nocrypt -outform DER | openssl base64 -A)"
 # Cloudflare's public test secret: accepts every token. Replace it in production.
@@ -53,5 +60,12 @@ add RIDE_PIN_KEY "$(openssl rand -base64 32)"
 add PAYMENT_API_KEY "$(openssl rand -hex 24)"
 add PAYMENT_WEBHOOK_SECRET "$(openssl rand -hex 32)"
 add REPLICATION_PASSWORD "$(openssl rand -hex 24)"
+
+# Day 24: logins with only the rights each service needs (infra/postgres/app-role.sql,
+# infra/redis/users.acl). Kafka needs none: it knows its clients by their certificates.
+add APP_DB_PASSWORD "$(openssl rand -hex 24)"
+for user in ADMIN CORE GATEWAY MONITOR LIMITS; do
+  add "REDIS_PASSWORD_$user" "$(openssl rand -hex 24)"
+done
 
 chmod 600 "$ENV_FILE"

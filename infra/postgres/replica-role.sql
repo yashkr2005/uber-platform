@@ -1,5 +1,5 @@
 -- The login of the read replica (infra/postgres/start-replica.sh). The compose service
--- monitor-role runs this on every `make up`; it is safe to repeat.
+-- db-roles runs this on every `make up`; it is safe to repeat.
 --
 -- REPLICATION lets it copy the whole database, so its password is as valuable as the
 -- database itself. It cannot be used for anything else: no table, no other right.

@@ -1,5 +1,5 @@
 -- The read-only login the monitoring exporters use (compose service
--- monitor-role runs this on every `make up`; it is safe to repeat).
+-- db-roles runs this on every `make up`; it is safe to repeat).
 --
 -- pg_monitor lets it read statistics views (connections, locks, query counts)
 -- but no table: a leaked monitoring password exposes no user, trip or payment.

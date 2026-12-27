@@ -1,0 +1,28 @@
+# =============================================================================
+# Who may do what in Redis. start.sh adds the passwords. Everything that is not
+# named here is refused, above all FLUSHALL, KEYS, CONFIG SET, MONITOR and DEBUG.
+#
+#   ~  reads and writes these keys     %R~  only reads them     &  channels
+#
+# A new key or command in a service needs a new word here. The integration tests
+# run with these same rights, so a forgotten one fails there and not at night.
+# Redis takes it that a script writes every key it is given in KEYS: a %R~ key goes to
+# the script as an argument, and what the script then does with it is still checked.
+# =============================================================================
+
+# Whoever has not logged in may only ask whether Redis is there (health checks).
+user default on nopass resetkeys resetchannels -@all +ping
+
+# People, through `make redis-cli`.
+user admin allkeys allchannels +@all
+
+# core-platform: accounts, codes, prices, trips, the search for drivers. The
+# sockets of the phones and the live positions belong to the gateway.
+user core resetchannels ~auth:* ~risk:* ~otp:* ~msg:* ~dev:sms:* ~bf:users* ~cache:user:* ~changed:* ~route:* ~surge:* ~driver:* ~h3:drivers:* ~trip:pushed:* ~trip:start:* ~trip:live:checked %R~ws:conn:* %R~trip:live:* -@all +ping +hello +auth +client|setname +client|setinfo +info +time +get +mget +set +setex +psetex +setnx +del +unlink +exists +expire +pexpire +ttl +pttl +rename +incr +decr +hget +hmget +hgetall +hset +hmset +hincrby +zrangebyscore +zrem +zadd +eval +evalsha +multi +exec +bf.exists +bf.insert +bf.madd +bf.reserve +bf.add
+
+# location-gateway: sockets and positions. It reads who is on duty and which logins
+# have ended, and cannot change either. It sees no code, no session and no price.
+user gateway resetchannels &ws:pod:* ~ws:conn:* ~ws:renewed:* ~driver:loc:* ~driver:last:* ~h3:drivers:* ~trip:live:* ~trip:ended:* %R~driver:online:* %R~auth:gen:* -@all +ping +hello +auth +select +client|setname +client|setinfo +time +get +set +del +exists +pexpire +pttl +hset +zadd +zrem +zremrangebyscore +eval +evalsha +script|load +multi +exec +publish +subscribe +unsubscribe
+
+# redis-exporter: numbers about Redis, never what is in it.
+user monitor resetkeys resetchannels -@all +ping +hello +auth +client|setname +client|setinfo +client|list +command|info +info +config|get +slowlog|len +slowlog|get +latency|latest +latency|histogram

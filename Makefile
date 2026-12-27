@@ -1,14 +1,20 @@
 # Developer commands for the local stack. Run `make` to list them.
 COMPOSE_FILE_ONLY := docker compose -f infra/docker-compose.yml
 # OSRM starts only once its map exists (make osrm-map).
-COMPOSE := $(COMPOSE_FILE_ONLY) $(if $(wildcard infra/osrm/data/map.osrm.properties),--profile osrm)
+OSRM := $(if $(wildcard infra/osrm/data/map.osrm.properties),--profile osrm)
+COMPOSE := $(COMPOSE_FILE_ONLY) $(OSRM)
+# The production profile (infra/docker-compose.prod.yml). STAND_INS=yes adds a payment
+# provider that moves no money, a list instead of SMS, and an inbox on this machine.
+PROD := STAND_INS=$(if $(filter yes,$(STAND_INS)),yes,no) $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml $(OSRM) $(if $(filter yes,$(STAND_INS)),--profile stand-ins)
+# Whatever runs, in either profile.
+ANY := STAND_INS=yes $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml --profile osrm --profile stand-ins
 export PATH := $(PATH):$(HOME)/.docker/bin
 
 # Load POSTGRES_USER / POSTGRES_DB for the psql target (file is optional).
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up osrm-map admin-create admin-password down ps logs check db-verify replica-rebuild psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -48,11 +54,35 @@ up: env ## Start everything and wait until it is healthy
 	$(COMPOSE) up -d --wait
 	@# Compose does not restart a container when a file mounted into it changed;
 	@# without this, new alert rules would wait for the next restart.
-	@docker kill --signal HUP uber-prometheus uber-alertmanager >/dev/null
+	@docker kill --signal HUP uber-prometheus >/dev/null
 	@scripts/dev/restart-changed.sh
 	@test "$$(docker wait uber-kafka-init)" = 0 || { $(COMPOSE) logs kafka-init; echo "kafka-init failed"; exit 1; }
 	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | awk '/^Kafka topics:/ {t = ""; next} !/^WARNING/ {t = t "  " $$0 "\n"} END {printf "%s", t}'
 	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"
+
+images: ## Build the images of core-platform and location-gateway (small, no shell, no rights)
+	$(PROD) build
+
+prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins)
+	@# The services started from source (make core-run, make gateway-run) have the same names.
+	@for c in uber-core-platform uber-location-gateway; do \
+	  case "$$(docker inspect -f '{{.Config.Image}}' $$c 2>/dev/null)" in maven:*|golang:*) docker stop $$c >/dev/null;; esac; done
+	$(PROD) up -d --wait --remove-orphans
+	@docker kill --signal HUP uber-prometheus >/dev/null
+	@scripts/dev/restart-changed.sh
+	@echo "Production profile is up: https://localhost:$(or $(PUBLIC_PORT),8443)   Dashboards: http://localhost:3000 (user admin, make grafana-password)"
+
+prod-refuses: env images ## Prove that production does not start with what only pretends to work
+	@scripts/security/prod-refuses.sh
+
+certs-renew: ## Replace certificates with less than 30 days left, without cutting anybody off
+	@scripts/ops/renew-certificates.sh
+
+key-change: ## Change a secret key without logging anybody out, in three steps, e.g. KEY=jwt (docs/KEYS.md)
+	@scripts/ops/change-key.sh "$$KEY"
+
+ide-certs: ## Certificates for a service started in an IDE; prints what to set
+	@scripts/dev/ide-certs.sh
 
 osrm-map: ## Build the road map of Bengaluru for OSRM, once (546 MB download, about 7 minutes)
 	@infra/osrm/setup-osrm.sh
@@ -60,17 +90,20 @@ osrm-map: ## Build the road map of Bengaluru for OSRM, once (546 MB download, ab
 down: ## Stop everything (Postgres and Kafka data is kept)
 	@# rm -v also deletes the throwaway volumes the Kafka/Redis images declare,
 	@# which a plain `down` would leave behind on every restart.
-	$(COMPOSE_FILE_ONLY) --profile osrm rm -fsv
-	$(COMPOSE_FILE_ONLY) --profile osrm down
+	$(ANY) rm -fsv
+	$(ANY) down
 
 ps: ## Show containers and their health
-	$(COMPOSE) ps -a
+	$(ANY) ps -a
 
 logs: ## Follow logs, e.g. `make logs s=postgres`
-	$(COMPOSE) logs -f --tail=100 $(s)
+	$(ANY) logs -f --tail=100 $(s)
 
 check: ## Prove every service works (logins, auth, topics, ports)
 	@scripts/dev/check-stack.sh
+
+ride: ## Take one whole ride with two phones through the running stack: sign-up, offer, live position, PIN, payment
+	@scripts/dev/ride.py
 
 db-verify: ## Run all migrations + guardrail tests in a rolled-back transaction
 	@scripts/db/verify-migrations.sh
@@ -90,19 +123,20 @@ grafana-password: ## Show the password of user "admin" on http://localhost:3000
 replica-rebuild: ## Copy the read replica anew, e.g. after it was away for too long to catch up
 	docker stop uber-postgres-replica
 	docker run --rm --user postgres -v uber-platform_pg_replica_data:/copy postgres:16.16-alpine find /copy -mindepth 1 -delete
-	$(COMPOSE) up -d --wait postgres-replica
+	docker start uber-postgres-replica
+	@until [ "$$(docker inspect -f '{{.State.Health.Status}}' uber-postgres-replica)" = healthy ]; do sleep 1; done; echo "The copy is complete and follows the main database."
 
 psql: ## Open psql inside the Postgres container
 	docker exec -it uber-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
 
 redis-cli: ## Open redis-cli inside the Redis container
-	docker exec -it uber-redis redis-cli
+	@scripts/dev/redis.sh
 
 sms-code: ## Show the last SMS the local app "sent" to PHONE (dev outbox), e.g. PHONE=+919876543210
 	@# PHONE comes from the command line, which make exports to this shell:
 	@# read as $$PHONE (never pasted into the command) and checked first.
 	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' || { echo "Usage: make sms-code PHONE=+919876543210 (E.164, no spaces)"; exit 1; }
-	@msg=$$(docker exec uber-redis redis-cli --raw GET "dev:sms:$$PHONE"); \
+	@msg=$$(scripts/dev/redis.sh --raw GET "dev:sms:$$PHONE" </dev/null); \
 	  [ -n "$$msg" ] && echo "$$msg" || echo "No SMS for $$PHONE: none was requested, or it expired (5 min)."
 
 core-test: ## Build core-platform and run its unit + integration tests
@@ -113,7 +147,9 @@ core-test: ## Build core-platform and run its unit + integration tests
 
 core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	@# --network-alias: Envoy finds the app by this name, like a Kubernetes Service.
+	@# Its certificate comes from the volume that only core-platform gets (infra/tls).
 	$(MVN_RUN) -i $$([ -t 0 ] && echo -t) --name uber-core-platform --network $(STACK_NET) --network-alias core-platform \
+	  -v uber-platform_tls_core_platform:/tls:ro \
 	  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
 	  -e SPRING_PROFILES_ACTIVE=local \
 	  -e REDIS_HOST=redis \
@@ -128,11 +164,6 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e OTLP_TRACES_URL=http://jaeger:4318/v1/traces \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
 
-# Runs core-platform once, on a free port and without its background work, and ends.
-CORE_ONCE = $(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 \
-	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-	  -e DB_REPLICA_URL= -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false
-
 # Asks for a password without showing it, into UBER_CREATEADMIN_PASSWORD.
 ASK_PASSWORD = if [ -t 0 ]; then printf 'Password (12 characters or more, not shown): '; stty -echo; fi; \
 	  read -r UBER_CREATEADMIN_PASSWORD; if [ -t 0 ]; then stty echo; echo; fi
@@ -145,8 +176,7 @@ admin-create: ## Create an ops account: PHONE=+919876543210 EMAIL=asha@example.c
 	  { echo 'Usage: make admin-create PHONE=+919876543210 EMAIL=asha@example.com NAME="Asha Rao" CITY=BLR'; exit 1; }
 	@$(ASK_PASSWORD); \
 	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE" UBER_CREATEADMIN_EMAIL="$$EMAIL" UBER_CREATEADMIN_NAME="$$NAME" UBER_CREATEADMIN_CITY="$$CITY"; \
-	  out=$$($(CORE_ONCE) -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_EMAIL -e UBER_CREATEADMIN_NAME -e UBER_CREATEADMIN_CITY \
-	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
+	  out=$$(scripts/dev/core-once.sh UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE UBER_CREATEADMIN_EMAIL UBER_CREATEADMIN_NAME UBER_CREATEADMIN_CITY 2>&1 | sed -nE -e '/^(Admin created|No admin created)/p' \
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No admin created, core-platform did not start: \1/p'); \
 	  printf '%s\n' "$${out:-No admin created: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in "Admin created"*) ;; *) exit 1;; esac
@@ -157,8 +187,7 @@ admin-password: ## Give an ops account a new password and end all its logins: PH
 	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' || { echo 'Usage: make admin-password PHONE=+919876543210'; exit 1; }
 	@$(ASK_PASSWORD); \
 	  export UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE="$$PHONE"; \
-	  out=$$($(CORE_ONCE) -e UBER_CREATEADMIN_PASSWORD -e UBER_CREATEADMIN_PHONE -e UBER_CREATEADMIN_ONLYPASSWORD=true \
-	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | sed -nE -e '/^(New password set|No password set)/p' \
+	  out=$$(UBER_CREATEADMIN_ONLYPASSWORD=true scripts/dev/core-once.sh UBER_CREATEADMIN_PASSWORD UBER_CREATEADMIN_PHONE UBER_CREATEADMIN_ONLYPASSWORD 2>&1 | sed -nE -e '/^(New password set|No password set)/p' \
 	    -e '/"level":"ERROR"/s/.*Caused by: ([^\\]*).*/No password set, core-platform did not start: \1/p'); \
 	  printf '%s\n' "$${out:-No password set: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in "New password set"*) ;; *) exit 1;; esac
@@ -166,8 +195,7 @@ admin-password: ## Give an ops account a new password and end all its logins: PH
 dlt-replay: ## Send the records of a dead-letter topic back, once their problem is fixed: TOPIC=trip.events
 	@printf '%s' "$$TOPIC" | grep -Eq '^[a-z]+([.][a-z]+)*$$' || { echo "Usage: make dlt-replay TOPIC=trip.events"; exit 1; }
 	@export UBER_REPLAYDEADLETTERS="$$TOPIC"; \
-	  out=$$($(CORE_ONCE) -e UBER_REPLAYDEADLETTERS \
-	  $(MAVEN_IMAGE) mvn -B -ntp -q spring-boot:run 2>&1 | grep -E '^(Sent|Not finished)'); \
+	  out=$$(scripts/dev/core-once.sh UBER_REPLAYDEADLETTERS 2>&1 | grep -E '^(Sent|Not finished)'); \
 	  echo "$${out:-Nothing sent: core-platform did not start (is the stack up?)}"; \
 	  case "$$out" in Sent*) ;; *) exit 1;; esac
 
@@ -188,7 +216,11 @@ gateway-test: ## Format check, vet and test location-gateway (Go), with the race
 	  go vet ./... && go test -race ./...'
 
 gateway-it: ## Test location-gateway against the stack's real Redis and Kafka (make up first)
-	$(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 -e KAFKA_TEST_BROKERS=kafka:29092 $(GO_IMAGE) \
+	@# With the gateway's certificate and login, so with its rights only. The broker's own
+	@# certificate is for what a test does in place of others: making a topic, reading positions.
+	REDIS_PASSWORD_GATEWAY="$$(sed -n 's/^REDIS_PASSWORD_GATEWAY=//p' infra/.env)" REDIS_PASSWORD_ADMIN="$$(sed -n 's/^REDIS_PASSWORD_ADMIN=//p' infra/.env)" \
+	  $(GO_DOCKER) --network $(STACK_NET) -e REDIS_TEST_ADDR=redis:6379 -e KAFKA_TEST_BROKERS=kafka:29092 -e REDIS_PASSWORD_GATEWAY -e REDIS_PASSWORD_ADMIN \
+	  -v uber-platform_tls_location_gateway:/tls/gateway:ro -e TLS_TEST_DIR=/tls/gateway -v uber-platform_tls_kafka:/tls/kafka:ro -e KAFKA_TEST_TLS_DIR=/tls/kafka $(GO_IMAGE) \
 	  sh -c 'cd $(GATEWAY_DIR) && go test -race -count=1 ./internal/registry/ ./internal/location/ ./internal/kafka/ ./internal/tracking/'
 
 gateway-vuln: ## Check location-gateway's dependencies and Go version for known vulnerabilities
@@ -201,8 +233,10 @@ gateway-run: env ## Run location-gateway on the local stack (WebSockets :8090 vi
 	@# finds it by this name, like a Kubernetes Service. GRPC_ADVERTISE_ADDR is
 	@# what its ws:conn entries in Redis name (a pod IP in Kubernetes). The
 	@# gRPC port is not published: only containers on the stack's network reach
-	@# it. Of infra/.env the gateway gets its token only, not the other secrets.
-	GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" $(GO_DOCKER) -e GATEWAY_GRPC_TOKEN \
+	@# it. Of infra/.env the gateway gets its own two secrets only, and of the certificates its own.
+	GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" GATEWAY_GRPC_TOKEN_BEFORE="$$(sed -n 's/^GATEWAY_GRPC_TOKEN_BEFORE=//p' infra/.env)" \
+	  REDIS_PASSWORD="$$(sed -n 's/^REDIS_PASSWORD_GATEWAY=//p' infra/.env)" \
+	  $(GO_DOCKER) -e GATEWAY_GRPC_TOKEN -e GATEWAY_GRPC_TOKEN_BEFORE -e REDIS_PASSWORD -v uber-platform_tls_location_gateway:/tls:ro \
 	  -i $$([ -t 0 ] && echo -t) --name uber-location-gateway --network $(STACK_NET) --network-alias location-gateway \
 	  -p 127.0.0.1:8090:8090 -p 127.0.0.1:8091:8091 --stop-timeout 45 -e GRPC_ADVERTISE_ADDR=location-gateway:9090 \
 	  -e OTLP_TRACES_ADDR=jaeger:4317 \
@@ -210,11 +244,16 @@ gateway-run: env ## Run location-gateway on the local stack (WebSockets :8090 vi
 
 gateway-call: ## Call the gateway like core-platform does: RPC=SyncTripTracking DATA='{"trip_id":"..."}'
 	@# RPC and DATA reach the shell as variables (make exports them), so quotes
-	@# in the JSON are safe. grpcurl reads the token from its environment.
+	@# in the JSON are safe. grpcurl reads the token from its environment, and shows
+	@# core-platform's certificate: the gateway answers nobody else.
 	@GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" docker run --rm --network $(STACK_NET) \
-	  -e GATEWAY_GRPC_TOKEN -v "$(CURDIR)/api/proto":/proto:ro $(GRPCURL) -plaintext -max-time 3 -expand-headers \
+	  -e GATEWAY_GRPC_TOKEN -v "$(CURDIR)/api/proto":/proto:ro -v uber-platform_tls_core_platform:/tls:ro --user 65532 $(GRPCURL) \
+	  -cacert /tls/ca.crt -cert /tls/tls.crt -key /tls/tls.key -max-time 3 -expand-headers \
 	  -H 'authorization: Bearer $${GATEWAY_GRPC_TOKEN}' -import-path /proto -proto dispatch/v1/dispatch.proto \
 	  -d "$$DATA" location-gateway:9090 "dispatch.v1.LocationGatewayService/$$RPC"
+
+audit: ## Attack the running stack: tokens, roles, foreign trips, logins, containers; then look for secrets in what it left behind
+	@scripts/security/audit.py
 
 secrets-scan: ## Look for passwords, keys and tokens in all commits and in new files
 	@# The second scan sees what is not committed yet, but nothing Git ignores (infra/.env).
@@ -228,5 +267,5 @@ vuln-scan: ## Look for known vulnerabilities in core-platform's libraries and in
 
 reset: ## DELETE all local Postgres and Kafka data, then start fresh
 	@read -p "Delete ALL local Postgres and Kafka data? [y/N] " a; [ "$$a" = y ] || { echo "Cancelled."; exit 1; }
-	$(COMPOSE_FILE_ONLY) --profile osrm down -v
+	$(ANY) down -v
 	$(MAKE) up

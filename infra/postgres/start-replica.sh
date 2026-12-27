@@ -17,7 +17,8 @@ umask 077
 export PGPASSFILE=/tmp/.pgpass
 printf '%s:5432:*:uber_replica:%s\n' "$PRIMARY_HOST" "$REPLICATION_PASSWORD" > "$PGPASSFILE"
 unset REPLICATION_PASSWORD
-PRIMARY="host=$PRIMARY_HOST port=5432 user=uber_replica application_name=uber_replica connect_timeout=5"
+# verify-full: only our own database gets the password, and nobody can read along.
+PRIMARY="host=$PRIMARY_HOST port=5432 user=uber_replica application_name=uber_replica connect_timeout=5 sslmode=verify-full sslrootcert=/tls/ca.crt"
 
 # Every database has a number of its own, given at its creation; a copy has that of its original.
 copy_of() { [[ -s "$PGDATA/PG_VERSION" ]] && pg_controldata "$PGDATA" | awk -F: '/system identifier/ {gsub(/ /, "", $2); print $2}' || true; }
@@ -40,6 +41,7 @@ touch "$PGDATA/standby.signal"   # "follow the main database, accept only reads"
 
 exec postgres \
   -c hba_file=/etc/postgresql/pg_hba.conf \
+  -c ssl=on -c ssl_cert_file=/tls/tls.crt -c ssl_key_file=/tls/tls.key -c ssl_min_protocol_version=TLSv1.3 \
   -c primary_conninfo="$PRIMARY passfile=$PGPASSFILE" \
   -c hot_standby=on \
   -c max_connections=200 `# at least as many as the main database, or it refuses to start` \

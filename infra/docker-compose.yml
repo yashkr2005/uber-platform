@@ -11,13 +11,57 @@ name: uber-platform
 # Every port is bound to 127.0.0.1, so nothing is reachable from your Wi-Fi.
 # =============================================================================
 
+# For every container: no rights of the system it does not need, and no way to get any.
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  stop_grace_period: 30s                # Docker's 10 are too short on a busy machine; most need 1
+
 services:
+  # ---------------------------------------------------------------------------
+  # 0. Certificates (Day 24). Everything below speaks TLS 1.3 with the others and
+  # shows who it is. One-shot: issues what is missing or has less than 30 days left,
+  # each into a volume only that service gets (tls/issue.sh).
+  # ---------------------------------------------------------------------------
+  certs:
+    image: apache/kafka:4.4.0           # only because it brings openssl and is here anyway
+    container_name: uber-certs
+    user: "0:0"                         # gives each key to the user its service runs as
+    entrypoint: ["sh", "/issue.sh"]
+    restart: "no"
+    network_mode: none
+    <<: *hardened
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    environment:
+      # host name = user in its container. "public" gets the authority's certificate only.
+      SERVICES: postgres=70 postgres-replica=70 pgbouncer=70 redis=999 kafka=1000 kafka-exporter=65534 envoy=101 core-platform=65532 location-gateway=65532
+    volumes:
+      - ./tls/issue.sh:/issue.sh:ro
+      - tls_authority:/authority
+      - tls_public:/certs/public
+      - tls_postgres:/certs/postgres
+      - tls_postgres_replica:/certs/postgres-replica
+      - tls_pgbouncer:/certs/pgbouncer
+      - tls_redis:/certs/redis
+      - tls_kafka:/certs/kafka
+      - tls_kafka_exporter:/certs/kafka-exporter
+      - tls_envoy:/certs/envoy
+      - tls_core_platform:/certs/core-platform
+      - tls_location_gateway:/certs/location-gateway
+
   # ---------------------------------------------------------------------------
   # 1. PostgreSQL 16 (Primary Transactional Store)
   # ---------------------------------------------------------------------------
   postgres:
     image: postgres:16.16-alpine
     container_name: uber-postgres
+    <<: *hardened
+    stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
+    user: postgres
+    read_only: true
+    tmpfs: ["/tmp", "/run/postgresql:uid=70,gid=70,mode=2775"]
+    depends_on: &certificates
+      certs: { condition: service_completed_successfully }
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in infra/.env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/.env}
@@ -37,11 +81,20 @@ services:
       - "-c"
       - "log_error_verbosity=terse"     # Else each refused row is in the log, with names and addresses
       - "-c"
+      - "ssl=on"                        # pg_hba.conf lets nobody in without it
+      - "-c"
+      - "ssl_cert_file=/tls/tls.crt"
+      - "-c"
+      - "ssl_key_file=/tls/tls.key"
+      - "-c"
+      - "ssl_min_protocol_version=TLSv1.3"
+      - "-c"
       - "wal_keep_size=512MB"           # So far the read replica may fall behind (or be stopped) and still catch up
       # password_encryption defaults to scram-sha-256 in PostgreSQL 14+ (MD5 is deprecated).
     shm_size: 256mb                     # Docker's default 64 MB /dev/shm breaks parallel queries
     volumes:
       - pg_data:/var/lib/postgresql/data
+      - tls_postgres:/tls:ro
       # Mounted OUTSIDE the data directory: a file inside it makes initdb fail
       # with "directory exists but is not empty" on first start.
       - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
@@ -63,7 +116,7 @@ services:
     image: postgres:16.16-alpine
     container_name: uber-postgres-replica
     depends_on:
-      monitor-role:                     # creates its login on the main database
+      db-roles:                         # creates its login on the main database
         condition: service_completed_successfully
     user: postgres
     entrypoint: ["bash", "/start-replica.sh"]
@@ -73,10 +126,13 @@ services:
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?run make env}
     volumes:
       - pg_replica_data:/var/lib/postgresql/data
+      - tls_postgres_replica:/tls:ro
       - ./postgres/start-replica.sh:/start-replica.sh:ro
       - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    <<: *hardened
+    stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
+    read_only: true
+    tmpfs: ["/tmp", "/run/postgresql:uid=70,gid=70,mode=2775"]
     shm_size: 128mb
     mem_limit: 320m
     healthcheck:
@@ -96,15 +152,17 @@ services:
   pgbouncer:
     image: edoburu/pgbouncer:v1.26.2-p0
     container_name: uber-pgbouncer
+    <<: *hardened
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      DB_USER: ${POSTGRES_USER}
-      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_USER: uber_app                 # not the login that may change the schema
+      DB_PASSWORD: ${APP_DB_PASSWORD:?run make env}
       AUTH_TYPE: scram-sha-256          # Makes the image write the password in a SCRAM-usable form
       MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD:?run make env}
     entrypoint: ["/pgbouncer-start.sh"] # adds the monitoring login, then the image's own entrypoint
+    stop_signal: SIGINT                 # finishes the running queries. SIGTERM would wait until the last client has gone
     command: ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
     ports:
       - "127.0.0.1:6432:5432"           # Spring Boot connects here, NOT 5432 directly
@@ -118,6 +176,7 @@ services:
     volumes:
       - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
       - ./pgbouncer/start.sh:/pgbouncer-start.sh:ro
+      - tls_pgbouncer:/tls:ro
 
   # ---------------------------------------------------------------------------
   # 3. Redis (sessions, locks, live positions). Since version 8 the Bloom filter
@@ -126,8 +185,20 @@ services:
   redis:
     image: redis:8.8.6-alpine
     container_name: uber-redis
+    <<: *hardened
+    stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
+    user: redis
+    read_only: true
+    tmpfs: ["/tmp"]
+    depends_on: *certificates
+    environment:
+      REDIS_PASSWORD_ADMIN: ${REDIS_PASSWORD_ADMIN:?run make env}
+      REDIS_PASSWORD_CORE: ${REDIS_PASSWORD_CORE:?run make env}
+      REDIS_PASSWORD_GATEWAY: ${REDIS_PASSWORD_GATEWAY:?run make env}
+      REDIS_PASSWORD_MONITOR: ${REDIS_PASSWORD_MONITOR:?run make env}
     ports:
       - "127.0.0.1:6379:6379"
+    entrypoint: ["sh", "/start.sh"]     # writes the users (redis/users.acl), then starts as the image does
     command:
       # noeviction: when memory is full, writes fail loudly instead of Redis
       # silently evicting keys with a TTL, which would include the 15 s
@@ -136,9 +207,15 @@ services:
       # crash an old one would bring back what was deleted since: a signed-out
       # session, a suspended driver on the map, a trip that is over. An empty
       # Redis is safe: everyone signs in again, the services fill in the rest.
-      ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction", "--appendonly", "no", "--save", ""]
+      ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction", "--appendonly", "no", "--save", "",
+       "--port", "0", "--tls-port", "6379", "--tls-protocols", "TLSv1.3", "--tls-auth-clients", "no",
+       "--tls-cert-file", "/tls/tls.crt", "--tls-key-file", "/tls/tls.key", "--tls-ca-cert-file", "/tls/ca.crt"]
+    volumes:
+      - ./redis/start.sh:/start.sh:ro
+      - ./redis/users.acl:/users.acl:ro
+      - tls_redis:/tls:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "--tls", "--cacert", "/tls/ca.crt", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -151,15 +228,31 @@ services:
   kafka:
     image: apache/kafka:4.4.0
     container_name: uber-kafka
+    <<: *hardened
+    stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
+    depends_on: *certificates
     ports:
-      - "127.0.0.1:9092:9092"           # Host access (local Go / Spring Boot)
+      - "127.0.0.1:9092:9092"           # for services started in an IDE (make ide-certs)
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093,EXTERNAL://:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093,EXTERNAL://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      # mTLS everywhere: a client is who its certificate says ("CN=core-platform" is
+      # User:core-platform), and may do what kafka/rights.txt allows it. No passwords.
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:SSL,INTERNAL:SSL,EXTERNAL:SSL
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.3
+      KAFKA_SSL_KEYSTORE_TYPE: PEM
+      KAFKA_SSL_KEYSTORE_LOCATION: /tls/tls.pem
+      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /tls/ca.crt
+      KAFKA_SSL_PRINCIPAL_MAPPING_RULES: "RULE:^CN=([a-z-]+),.*$$/$$1/"
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+      KAFKA_SUPER_USERS: User:kafka
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
@@ -173,6 +266,8 @@ services:
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"   # Plenty for one local broker; leaves RAM for the rest
     volumes:
       - kafka_data:/var/lib/kafka/data
+      - tls_kafka:/tls:ro
+      - ./kafka/client.properties:/client.properties:ro
     healthcheck:
       # The port opens when the broker is ready. Kafka's own scripts start a whole
       # Java program each time: every 10 s, and too slow for the 5 s on a busy laptop.
@@ -184,42 +279,23 @@ services:
       - uber-net
 
   # ---------------------------------------------------------------------------
-  # 4b. One-shot topic setup. Runs after Kafka is healthy, creates missing
-  #     topics (idempotent: --if-not-exists), prints them, and exits 0.
+  # 4b. One-shot: creates missing topics and says who may use them
+  #     (kafka/setup.sh, safe to repeat), prints them, and exits 0.
   # ---------------------------------------------------------------------------
   kafka-init:
     image: apache/kafka:4.4.0
     container_name: uber-kafka-init
+    <<: *hardened
     depends_on:
       kafka:
         condition: service_healthy
     restart: "no"
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        set -e
-        KT="/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092"
-        # topic              partitions  retention
-        # driver.location    12          2 h    (key: driver ID, so each driver's positions stay in order)
-        # trip.events        12          7 d    (key: trip_id, written by the outbox relay)
-        # trip.events.DLT    12          14 d   (same partition count as its source topic)
-        # safety.alerts      12          30 d   (key: the case; no places and no names)
-        # auth.otp.dispatch  12          5 min  (key: request ID; "send this message", without the message)
-        $$KT --create --if-not-exists --topic driver.location --partitions 12 --replication-factor 1 --config retention.ms=7200000
-        $$KT --create --if-not-exists --topic trip.events     --partitions 12 --replication-factor 1 --config retention.ms=604800000
-        $$KT --create --if-not-exists --topic trip.events.DLT --partitions 12 --replication-factor 1 --config retention.ms=1209600000
-        $$KT --create --if-not-exists --topic safety.alerts   --partitions 12 --replication-factor 1 --config retention.ms=2592000000
-        $$KT --create --if-not-exists --topic auth.otp.dispatch --partitions 12 --replication-factor 1 --config retention.ms=300000
-        # Kafka deletes whole files, never the one being written, and starts a
-        # new one after 7 days by default: with little traffic, drivers' positions
-        # would stay for a week. 30-minute files make 2 h mean at most about 2.5 h.
-        # (--alter, so that topics created before this line get it too.)
-        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --alter --topic driver.location --add-config segment.ms=1800000
-        # A code is worthless after 5 minutes, and so is the record about it: 1-minute files,
-        # looked at every minute, make 5 min mean at most about 7.
-        /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 --alter --topic auth.otp.dispatch --add-config segment.ms=60000,retention.ms=300000
-        echo "Kafka topics:"
-        $$KT --list
+    entrypoint: ["sh", "/setup.sh"]
+    volumes:
+      - ./kafka/setup.sh:/setup.sh:ro
+      - ./kafka/rights.txt:/rights.txt:ro
+      - ./kafka/client.properties:/client.properties:ro
+      - tls_kafka:/tls:ro
     networks:
       - uber-net
 
@@ -229,6 +305,8 @@ services:
   jaeger:
     image: jaegertracing/jaeger:2.23.0
     container_name: uber-jaeger
+    <<: *hardened
+    read_only: true
     ports:
       - "127.0.0.1:16686:16686"         # Jaeger UI (http://localhost:16686)
       - "127.0.0.1:4317:4317"           # OTLP gRPC receiver (Go & Spring Boot)
@@ -257,8 +335,7 @@ services:
       DISABLE_ACCESS_LOGGING: "1"       # otherwise it logs where every trip starts and ends
     user: "65534:65534"                 # nobody: it only reads the map
     read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    <<: *hardened
     mem_limit: 768m                     # the map takes about 280 MB
     healthcheck:
       # A real route in the city: a started server with a wrong map is not healthy.
@@ -287,9 +364,25 @@ services:
   redis-ratelimit:
     image: redis:8.8.6-alpine
     container_name: uber-redis-ratelimit
-    entrypoint: ["redis-server"]        # not the image's own: that loads search, JSON and more, 40 MB nobody uses here
-    command: ["--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl",
-              "--save", "", "--appendonly", "no"]
+    <<: *hardened
+    user: redis
+    # Not the image's own start: that loads search, JSON and more, 40 MB nobody uses here.
+    # Its counters say nothing about anybody, and in production nobody else is on its
+    # network, so a password is enough (from the environment: `ps` shows command lines).
+    # No pipe: Redis would be a child of the shell, and never hear that it has to stop.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        exec redis-server - <<END
+        requirepass $$REDIS_PASSWORD_LIMITS
+        maxmemory 64mb
+        maxmemory-policy volatile-ttl
+        save ""
+        appendonly no
+        END
+    environment:
+      REDIS_PASSWORD_LIMITS: ${REDIS_PASSWORD_LIMITS:?run make env}
     read_only: true
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
@@ -302,12 +395,14 @@ services:
   ratelimit:
     image: envoyproxy/ratelimit:f69b44cd
     container_name: uber-ratelimit
+    <<: *hardened
     depends_on:
       redis-ratelimit:
         condition: service_healthy
     environment:
       REDIS_SOCKET_TYPE: tcp
       REDIS_URL: redis-ratelimit:6379
+      REDIS_AUTH: ${REDIS_PASSWORD_LIMITS}
       RUNTIME_ROOT: /data
       RUNTIME_SUBDIRECTORY: ratelimit
       RUNTIME_WATCH_ROOT: "false"
@@ -331,11 +426,20 @@ services:
   envoy:
     image: envoyproxy/envoy:v1.40.2
     container_name: uber-envoy
+    <<: *hardened
+    user: envoy
+    read_only: true
+    depends_on: *certificates
+    # The admin page is for the container itself only; here also for 127.0.0.1 of this machine.
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--config-yaml", "admin: {address: {socket_address: {address: 0.0.0.0}}}"]
     ports:
-      - "127.0.0.1:8000:8000"           # Entry point for the apps (REST + WebSockets)
+      - "127.0.0.1:8443:8443"           # Entry point for the apps (REST + WebSockets, HTTPS)
+      - "127.0.0.1:8000:8000"           # the same without encryption, for this machine only
       - "127.0.0.1:9901:9901"           # Admin: stats, clusters, readiness. Never expose publicly.
     volumes:
       - ./envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./envoy/tls:/etc/envoy/tls:ro
+      - tls_envoy:/tls:ro
     healthcheck:
       # The image has no curl: ask the admin /ready endpoint with bash's /dev/tcp.
       # HTTP/1.1, because Envoy refuses HTTP/1.0 (426 Upgrade Required).
@@ -371,8 +475,7 @@ services:
       - payment_orders:/var/tmp         # a folder of the image that everybody may write to, so no root is needed
     user: "65534:65534"
     read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    <<: *hardened
     mem_limit: 192m
     healthcheck:
       test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/8095"]
@@ -389,11 +492,14 @@ services:
   # so it can never push the database or Kafka out of a small Docker VM.
   # ===========================================================================
 
-  # One-shot: creates the read-only login the exporters use and that of the read
-  # replica, then exits.
-  monitor-role:
+  # One-shot: creates the logins of core-platform, the exporters (read-only) and the
+  # read replica, or gives them the passwords of infra/.env, then exits.
+  db-roles:
     image: postgres:16.16-alpine
-    container_name: uber-monitor-role
+    container_name: uber-db-roles
+    <<: *hardened
+    user: postgres
+    read_only: true
     depends_on:
       postgres:
         condition: service_healthy
@@ -403,25 +509,33 @@ services:
       PGUSER: ${POSTGRES_USER}
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${POSTGRES_DB}
+      PGSSLMODE: verify-full
+      PGSSLROOTCERT: /tls/ca.crt
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD}
       MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD}
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?run make env}
     volumes:
+      - ./postgres/app-role.sql:/app-role.sql:ro
       - ./postgres/monitor-role.sql:/monitor-role.sql:ro
       - ./postgres/replica-role.sql:/replica-role.sql:ro
-    entrypoint: ["psql", "-q", "-f", "/monitor-role.sql", "-f", "/replica-role.sql"]
+      - tls_public:/tls:ro
+    entrypoint: ["psql", "-q", "-f", "/app-role.sql", "-f", "/monitor-role.sql", "-f", "/replica-role.sql"]
     networks:
       - uber-net
 
   postgres-exporter:
     image: prometheuscommunity/postgres-exporter:v0.21.1
     container_name: uber-postgres-exporter
+    <<: *hardened
     depends_on:
-      monitor-role:
+      db-roles:
         condition: service_completed_successfully
     environment:
-      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=disable
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB}?sslmode=verify-full&sslrootcert=/tls/ca.crt
       DATA_SOURCE_USER: uber_monitor
       DATA_SOURCE_PASS: ${MONITOR_DB_PASSWORD}
+    volumes:
+      - tls_public:/tls:ro
     read_only: true
     mem_limit: 64m
     networks:
@@ -430,22 +544,43 @@ services:
   pgbouncer-exporter:
     image: prometheuscommunity/pgbouncer-exporter:v0.12.1
     container_name: uber-pgbouncer-exporter
+    <<: *hardened
     depends_on:
       pgbouncer:
         condition: service_healthy
     environment:
-      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://uber_monitor:${MONITOR_DB_PASSWORD}@pgbouncer:5432/pgbouncer?sslmode=disable
+      PGBOUNCER_EXPORTER_CONNECTION_STRING: postgres://uber_monitor:${MONITOR_DB_PASSWORD}@pgbouncer:5432/pgbouncer?sslmode=verify-full&sslrootcert=/tls/ca.crt
+    volumes:
+      - tls_public:/tls:ro
     read_only: true
     mem_limit: 64m
     networks:
       - uber-net
 
-  # Reads both Redis servers; prometheus.yml names them.
+  # One for each Redis: they have different logins.
   redis-exporter:
     image: oliver006/redis_exporter:v1.100.0
     container_name: uber-redis-exporter
+    <<: *hardened
     environment:
-      REDIS_ADDR: ""
+      REDIS_ADDR: rediss://redis:6379
+      REDIS_USER: monitor
+      REDIS_PASSWORD: ${REDIS_PASSWORD_MONITOR}
+      REDIS_EXPORTER_TLS_CA_CERT_FILE: /tls/ca.crt
+    volumes:
+      - tls_public:/tls:ro
+    read_only: true
+    mem_limit: 64m
+    networks:
+      - uber-net
+
+  redis-ratelimit-exporter:
+    image: oliver006/redis_exporter:v1.100.0
+    container_name: uber-redis-ratelimit-exporter
+    <<: *hardened
+    environment:
+      REDIS_ADDR: redis://redis-ratelimit:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD_LIMITS}
     read_only: true
     mem_limit: 64m
     networks:
@@ -454,11 +589,14 @@ services:
   kafka-exporter:
     image: danielqsj/kafka-exporter:v1.12.0
     container_name: uber-kafka-exporter
+    <<: *hardened
     depends_on:
       # Also tells `docker compose up --wait` that kafka-init is meant to exit.
       kafka-init:
         condition: service_completed_successfully
-    command: ["--kafka.server=kafka:29092"]
+    command: ["--kafka.server=kafka:29092", "--tls.enabled", "--tls.ca-file=/tls/ca.crt", "--tls.cert-file=/tls/tls.crt", "--tls.key-file=/tls/tls.key"]
+    volumes:
+      - tls_kafka_exporter:/tls:ro
     read_only: true
     mem_limit: 64m
     networks:
@@ -468,6 +606,10 @@ services:
   mailpit:
     image: axllent/mailpit:v1.35.1
     container_name: uber-mailpit
+    <<: *hardened
+    user: "65534:65534"
+    read_only: true
+    tmpfs: ["/tmp"]
     environment:
       MP_MAX_MESSAGES: 500
     ports:
@@ -479,11 +621,21 @@ services:
   alertmanager:
     image: prom/alertmanager:v0.35.1
     container_name: uber-alertmanager
-    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    <<: *hardened
+    read_only: true
+    tmpfs: ["/tmp"]
+    entrypoint: ["sh", "/start.sh"]     # to this machine's inbox, or with ALERT_MAIL_TO to a real one
+    command: ["--config.file=/tmp/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    environment:
+      ALERT_MAIL_TO: ${ALERT_MAIL_TO:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      BREVO_SMTP_LOGIN: ${BREVO_SMTP_LOGIN:-}
+      BREVO_SMTP_KEY: ${BREVO_SMTP_KEY:-}
     ports:
       - "127.0.0.1:9093:9093"           # Firing alerts, silences
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./alertmanager/start.sh:/start.sh:ro
     mem_limit: 64m
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9093/-/ready"]
@@ -496,6 +648,8 @@ services:
   prometheus:
     image: prom/prometheus:v3.17.0
     container_name: uber-prometheus
+    <<: *hardened
+    read_only: true
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -520,6 +674,9 @@ services:
   grafana:
     image: grafana/grafana:13.4.1
     container_name: uber-grafana
+    <<: *hardened
+    read_only: true
+    tmpfs: ["/tmp", "/var/lib/grafana:uid=472,gid=0"]
     depends_on:
       prometheus:
         condition: service_healthy
@@ -532,6 +689,8 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
       GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      # Data sources nobody uses here. Each would be a program of its own that runs all the time.
+      GF_PLUGINS_DISABLE_PLUGINS: cloudwatch,elasticsearch,grafana-azure-monitor-datasource,grafana-postgresql-datasource,grafana-pyroscope-datasource,influxdb,loki,mssql,mysql,opentsdb,stackdriver,tempo,zipkin
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana-dashboards/overview.json
     ports:
       - "127.0.0.1:3000:3000"           # Dashboards (http://localhost:3000)
@@ -548,6 +707,18 @@ services:
       - uber-net
 
 volumes:
+  # Certificates and keys, one volume for each service (certs).
+  tls_authority:
+  tls_public:
+  tls_postgres:
+  tls_postgres_replica:
+  tls_pgbouncer:
+  tls_redis:
+  tls_kafka:
+  tls_kafka_exporter:
+  tls_envoy:
+  tls_core_platform:
+  tls_location_gateway:
   pg_data:
   pg_replica_data:
   payment_orders:

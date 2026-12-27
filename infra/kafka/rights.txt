@@ -1,0 +1,33 @@
+# Who may do what in Kafka. A client is who its certificate says it is. Everything that is
+# not here is refused, for everybody but the broker itself.
+#
+# Read by setup.sh, and by the integration tests of core-platform: a new topic or group
+# without a line here fails there and not at night.
+#
+# WHO               OPERATION        KIND   NAME
+
+# The gateway writes positions and nothing else: it cannot even read them back.
+location-gateway    Write            topic  driver.location
+
+# core-platform reads positions, and writes and reads its own events.
+core-platform       Read             topic  driver.location
+core-platform       Read             topic  trip.events
+core-platform       Write            topic  trip.events
+core-platform       Read             topic  trip.events.DLT
+core-platform       Write            topic  trip.events.DLT
+core-platform       Read             topic  auth.otp.dispatch
+core-platform       Write            topic  auth.otp.dispatch
+core-platform       Write            topic  safety.alerts
+core-platform       Read             group  payments
+core-platform       Read             group  trip-push
+core-platform       Read             group  trip-signals
+core-platform       Read             group  safety
+core-platform       Read             group  surge
+core-platform       Read             group  messages-sms
+core-platform       Read             group  messages-email
+core-platform       Read             group  dlt-replay
+
+# The exporter sees how far readers are behind, not what they read.
+kafka-exporter      Describe         topic  *
+kafka-exporter      DescribeConfigs  topic  *
+kafka-exporter      Describe         group  *
