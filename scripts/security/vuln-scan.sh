@@ -4,6 +4,7 @@
 # Grype and its database of today.
 #
 #  - core-platform with all its libraries: fails on High and Critical;
+#  - the images of our two services, if they are built (make images): the same;
 #  - every image of infra/docker-compose.yml: fails on Critical.
 #
 # Only findings with a fix count: for those there is something to do. We cannot
@@ -11,7 +12,8 @@
 # Exceptions, each with its reason, are in .grype.yaml.
 # (location-gateway: make gateway-vuln, which also knows what code is reached.)
 #
-# Usage: make vuln-scan      (needs core-platform's jar: make core-test)
+# Usage: make vuln-scan              (needs core-platform's jar: make core-test)
+#        make vuln-scan ONLY=ours    our two images and nothing else
 # =============================================================================
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -52,7 +54,12 @@ if ! update=$(grype "db update" 2>&1); then
   exit 1
 fi
 failed=0
+for image in uber/core-platform:local uber/location-gateway:local; do
+  if docker image inspect $image >/dev/null 2>&1; then scan "docker:$image" high || failed=1
+  elif [[ "${ONLY:-}" = ours ]]; then echo "bad  $image is not built: make images"; failed=1; fi
+done
+[[ "${ONLY:-}" = ours ]] && exit $failed
 scan "file:$JAR" high || failed=1
-sed -n 's/^ *image: *//p' infra/docker-compose.yml | sort -u | xargs -P "${JOBS:-2}" -n 1 "$0" --one || failed=1
+sed -n 's/^ *image: *\([^ #]*\).*/\1/p' infra/docker-compose.yml | sort -u | xargs -P "${JOBS:-2}" -n 1 "$0" --one || failed=1
 [[ $failed = 0 ]] && echo "No known vulnerability with a fix that would have to be fixed first." ||
   { echo "Update what is listed as bad. If there is no newer version, .grype.yaml takes exceptions, with a reason."; exit 1; }

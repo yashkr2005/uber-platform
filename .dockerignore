@@ -1,0 +1,13 @@
+# What the two Dockerfiles may see. Everything else stays out of the build, above all
+# infra/.env with its secrets: a file that is not sent cannot end up in an image.
+*
+!api/proto
+!services/core-platform/pom.xml
+!services/core-platform/src/main
+!services/location-gateway/go.mod
+!services/location-gateway/go.sum
+!services/location-gateway/cmd
+!services/location-gateway/gen
+!services/location-gateway/internal
+**/*_test.go
+**/.DS_Store

@@ -1,0 +1,200 @@
+# =============================================================================
+# The production profile: laid over docker-compose.yml, which has the same services,
+# certificates, logins and rights.
+#
+#   make images                 builds the images of our two services
+#   make prod-up                starts everything as in production
+#   make prod-up STAND_INS=yes  the same, but with stand-ins for what costs money or needs a
+#                               company: SMS, the payment provider, the CAPTCHA key, a mail inbox
+#
+# What is different from the laptop's stack:
+#   - Both services run as images: small, without a shell, as a user without rights, with a
+#     read-only disk. The database is migrated by a step of its own (core-migrate).
+#   - Only Envoy's HTTPS port is open. Databases, Redis, Kafka, metrics and Envoy's admin
+#     page have no port at all. Grafana, behind its login, listens on this machine only
+#     (from elsewhere: ssh -L 3000:localhost:3000 SERVER).
+#   - Each service sees only the networks it needs. Whoever breaks into the rate limiter
+#     finds no database next to it.
+#   - Without STAND_INS, core-platform and Alertmanager refuse to start as long as something
+#     only pretends to work.
+#   - Every container has a memory limit, restarts by itself, and its log cannot fill the disk.
+#
+# A server that runs for months: `make certs-renew` once a week (cron) replaces certificates
+# in their last 30 days, without a restart where the program allows it. The alert
+# CertificateExpiresSoon says when nobody did.
+# =============================================================================
+name: uber-platform
+
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+# What both of our programs have in common.
+x-ours: &ours
+  <<: *service
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+
+services:
+  # ---------------------------------------------------------------------------
+  # Ours
+  # ---------------------------------------------------------------------------
+  core-migrate:
+    image: ${IMAGES:-uber}/core-platform:${VERSION:-local}
+    container_name: uber-core-migrate
+    <<: *ours
+    restart: "no"
+    command: ["com.uber.common.db.Migrate"]
+    depends_on:
+      db-roles: { condition: service_completed_successfully }
+    environment:
+      SPRING_FLYWAY_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      SPRING_FLYWAY_USER: ${POSTGRES_USER}
+      SPRING_FLYWAY_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["tls_public:/tls:ro"]
+    tmpfs: ["/tmp:size=16m"]
+    mem_limit: 384m
+    networks: [data]
+
+  core-platform:
+    image: ${IMAGES:-uber}/core-platform:${VERSION:-local}
+    container_name: uber-core-platform
+    build: { context: .., dockerfile: services/core-platform/Dockerfile, provenance: false }   # else every build is a "new" image and restarts it
+    <<: *ours
+    depends_on:
+      certs: { condition: service_completed_successfully }
+      core-migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      kafka-init: { condition: service_completed_successfully }
+    environment:
+      SPRING_PROFILES_ACTIVE: stand-ins-${STAND_INS:-no}   # there is only a file for "yes"
+      DB_URL: jdbc:postgresql://pgbouncer:5432/${POSTGRES_DB}
+      DB_PASSWORD: ${APP_DB_PASSWORD}
+      DB_REPLICA_URL: jdbc:postgresql://pgbouncer:5432/uber_core_replica
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD_CORE}
+      KAFKA_BROKERS: kafka:29092
+      GATEWAY_GRPC_ADDR: location-gateway:9090
+      GATEWAY_GRPC_TOKEN: ${GATEWAY_GRPC_TOKEN:?run make env}
+      OSRM_BASE_URL: http://osrm:5000
+      MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: http://jaeger:4318/v1/traces
+      AUTH_JWT_PRIVATE_KEY: ${AUTH_JWT_PRIVATE_KEY:?run make env}
+      AUTH_JWT_OTHER_KEYS: ${AUTH_JWT_OTHER_KEYS:-}
+      AUTH_PHONE_PEPPER: ${AUTH_PHONE_PEPPER:?run make env}
+      AUTH_PII_KEY: ${AUTH_PII_KEY:?run make env}
+      AUTH_PII_KEY_VERSION: ${AUTH_PII_KEY_VERSION:-1}
+      AUTH_PII_OTHER_KEYS: ${AUTH_PII_OTHER_KEYS:-}
+      QUOTE_SIGNING_KEY: ${QUOTE_SIGNING_KEY:?run make env}
+      QUOTE_OTHER_KEYS: ${QUOTE_OTHER_KEYS:-}
+      RIDE_PIN_KEY: ${RIDE_PIN_KEY:?run make env}
+      RIDE_PIN_OTHER_KEYS: ${RIDE_PIN_OTHER_KEYS:-}
+      TURNSTILE_SECRET: ${TURNSTILE_SECRET:?see infra/.env.example}
+      PAYMENT_PROVIDER_URL: ${PAYMENT_PROVIDER_URL:-http://payment-simulator:8095}
+      PAYMENT_API_KEY: ${PAYMENT_API_KEY}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET}
+      PAYMENT_WEBHOOK_OTHER_SECRETS: ${PAYMENT_WEBHOOK_OTHER_SECRETS:-}
+      # Without a value here: taken from infra/.env if it is there, else not set at all.
+      TELEGRAM_BOT_TOKEN:
+      TELEGRAM_CHAT_ID:
+      BREVO_SMTP_LOGIN:
+      BREVO_SMTP_KEY:
+      MAIL_FROM: ${MAIL_FROM:-Uber platform <no-reply@uber-platform.test>}
+      SAFETY_OPS_MAIL:
+      MAILPIT_HOST: mailpit
+    volumes: ["tls_core_platform:/tls:ro"]
+    # Java libraries with a part in C (H3, compression) unpack it here and load it, so this is
+    # the one place files may be run from. It lives in memory and is gone with the container.
+    tmpfs: ["/tmp:exec,size=64m,mode=1777"]
+    stop_grace_period: 45s              # finishes running requests first (30 s)
+    mem_limit: ${CORE_MEMORY:-768m}
+    networks: [edge, data, routing, monitoring, internet]
+
+  location-gateway:
+    image: ${IMAGES:-uber}/location-gateway:${VERSION:-local}
+    container_name: uber-location-gateway
+    build: { context: .., dockerfile: services/location-gateway/Dockerfile, provenance: false }   # else every build is a "new" image and restarts it
+    <<: *ours
+    depends_on:
+      certs: { condition: service_completed_successfully }
+      core-platform: { condition: service_healthy }   # it is ready once it has the public keys from there
+    environment:
+      POD_NAME: location-gateway
+      GRPC_ADVERTISE_ADDR: location-gateway:9090
+      REDIS_PASSWORD: ${REDIS_PASSWORD_GATEWAY}
+      GATEWAY_GRPC_TOKEN: ${GATEWAY_GRPC_TOKEN}
+      GATEWAY_GRPC_TOKEN_BEFORE: ${GATEWAY_GRPC_TOKEN_BEFORE:-}
+      OTLP_TRACES_ADDR: jaeger:4317
+    volumes: ["tls_location_gateway:/tls:ro"]
+    stop_grace_period: 45s              # sends the phones to other pods first (5 s + 30 s), then the last positions to Kafka
+    mem_limit: ${GATEWAY_MEMORY:-256m}
+    networks: [edge, data, monitoring]
+
+  # ---------------------------------------------------------------------------
+  # The door
+  # ---------------------------------------------------------------------------
+  envoy:
+    <<: *service
+    command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]   # admin page: for this container itself only
+    # On a server: PUBLIC_ADDRESS=0.0.0.0 PUBLIC_PORT=443. On a laptop it stays on the laptop.
+    ports: !override ["${PUBLIC_ADDRESS:-127.0.0.1}:${PUBLIC_PORT:-8443}:8443"]
+    mem_limit: 256m
+    networks: !override [public, edge, limits, monitoring]
+  ratelimit: { <<: *service, mem_limit: 64m, networks: !override [limits] }
+  redis-ratelimit: { <<: *service, mem_limit: 96m, networks: !override [limits] }
+  redis-ratelimit-exporter: { <<: *service, networks: !override [limits, monitoring] }
+
+  # ---------------------------------------------------------------------------
+  # What keeps the data: no ports
+  # ---------------------------------------------------------------------------
+  postgres: { <<: *service, ports: !reset [], mem_limit: 768m, networks: !override [data] }
+  postgres-replica: { <<: *service, networks: !override [data] }
+  pgbouncer: { <<: *service, ports: !reset [], mem_limit: 64m, networks: !override [data] }
+  redis: { <<: *service, ports: !reset [], mem_limit: 640m, networks: !override [data] }
+  kafka: { <<: *service, ports: !reset [], mem_limit: 1g, networks: !override [data] }
+  kafka-init: { networks: !override [data] }
+  db-roles: { networks: !override [data] }
+  osrm: { <<: *service, networks: !override [routing] }
+
+  # ---------------------------------------------------------------------------
+  # Monitoring: Grafana is the only door, and it asks for a password
+  # ---------------------------------------------------------------------------
+  postgres-exporter: { <<: *service, networks: !override [data, monitoring] }
+  pgbouncer-exporter: { <<: *service, networks: !override [data, monitoring] }
+  redis-exporter: { <<: *service, networks: !override [data, monitoring] }
+  kafka-exporter: { <<: *service, networks: !override [data, monitoring] }
+  jaeger: { <<: *service, ports: !reset [], mem_limit: 256m, networks: !override [monitoring] }
+  prometheus: { <<: *service, ports: !reset [], networks: !override [monitoring] }
+  alertmanager:
+    <<: *service
+    ports: !reset []
+    environment: { STAND_INS: "${STAND_INS:-no}" }
+    networks: !override [monitoring, internet]
+  grafana: { <<: *service, networks: !override [monitoring, public] }
+
+  # ---------------------------------------------------------------------------
+  # Stand-ins, only with STAND_INS=yes
+  # ---------------------------------------------------------------------------
+  payment-simulator:
+    <<: *service
+    profiles: [stand-ins]
+    ports: !reset []
+    networks: !override [edge]
+  mailpit:
+    <<: *service
+    profiles: [stand-ins]
+    networks: !override [monitoring, public]
+
+networks:
+  public:                               # has ports to the outside: Envoy, Grafana
+  internet:                             # may call out: CAPTCHA check, SMS, mail
+  edge: { internal: true }              # Envoy and what it calls
+  data: { internal: true }
+  limits: { internal: true }
+  routing: { internal: true }
+  monitoring: { internal: true }
