@@ -733,6 +733,11 @@ static_resources:
       # one thread blocked another thread's queue until its requests timed
       # out (found by `make edge-verify`).
       #
+      # max_pending_requests is as large as max_requests: nobody waits for a free
+      # place here, only for a new connection, and an encrypted one takes some
+      # milliseconds to open. With half of it, a sudden burst was refused while
+      # most places were free: 98 of 300 requests got through on half a CPU.
+      #
       # Retry budget: retries in flight may be at most 20% of the requests in
       # flight (but always 3 allowed, so a quiet system still retries). In an
       # outage every failed request wants a retry; a fixed count would double
@@ -741,14 +746,14 @@ static_resources:
         thresholds:
           - priority: HIGH
             max_requests: 192
-            max_pending_requests: 96
+            max_pending_requests: 192
             max_connections: 768
             retry_budget:
               budget_percent: { value: 20.0 }
               min_retry_concurrency: 3
           - priority: DEFAULT
             max_requests: 64
-            max_pending_requests: 32
+            max_pending_requests: 64
             max_connections: 256
             retry_budget:
               budget_percent: { value: 20.0 }

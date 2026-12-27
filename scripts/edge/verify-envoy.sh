@@ -102,8 +102,9 @@ stubs_up || { docker logs "$RUN_ID-stub-a"; echo "stubs did not start" >&2; exit
 for _ in $(seq 1 30); do docker logs "$RUN_ID-ratelimit" 2>&1 | grep -q "Listening for gRPC" && break; sleep 1; done
 
 # Envoy also joins a second network as envoy-b, and so does the checker:
-# requests through envoy-b come from a second client address.
-docker run -d --name "$RUN_ID-envoy" --network "$RUN_ID" --network-alias envoy "${ENVOY_CONF[@]}" "$ENVOY_IMAGE" >/dev/null
+# requests through envoy-b come from a second client address. ENVOY_CPUS=0.5 makes a small
+# machine of it: opening encrypted connections takes longer there, and bursts have to wait.
+docker run -d --name "$RUN_ID-envoy" ${ENVOY_CPUS:+--cpus "$ENVOY_CPUS"} --network "$RUN_ID" --network-alias envoy "${ENVOY_CONF[@]}" "$ENVOY_IMAGE" >/dev/null
 docker network connect --alias envoy-b "$RUN_ID-b" "$RUN_ID-envoy"
 # Envoy's admin page is only for Envoy's own container, and this is the real file. The
 # checker needs its counters: a door inside that container's network, on :9903.

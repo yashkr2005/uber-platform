@@ -771,9 +771,10 @@ func checkPriorities() {
 	}
 	expect(highOK == 40, "all 40 logged-in calls succeed during a login flood", "%d of 40 succeeded, others %v", highOK, highOther)
 	// 200 requests is less than the 256 the two pools hold together: logins are
-	// held to their own pool even though the HIGH pool has room to spare.
+	// held to their own pool even though the HIGH pool has room to spare. (A few
+	// more than 64 may pass: Envoy's threads count at the same moment.)
 	expect(lowShed > 0 && lowOK >= 64 && lowOK <= 96 && len(lowOther) == 0,
-		"logins get no more than their own pool (64 in flight, 32 waiting); the rest get 503 at once",
+		"logins get no more than their own pool (64 in flight); the rest get 503 at once",
 		"logins: %d ok, %d shed, other %v", lowOK, lowShed, lowOther)
 }
 
