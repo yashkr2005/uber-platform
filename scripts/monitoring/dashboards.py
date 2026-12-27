@@ -307,6 +307,31 @@ DASHBOARDS = {
               *[(r, f'sum(rate(auth_captcha_checks_total{{result="{r}"}}{RATE}))') for r in ("passed", "refused", "unavailable")], unit="ops"),
         graph("Users logged out everywhere", "Per hour, by reason. Their tokens and sockets end at once",
               ("{{why}}", "sum by (why) (increase(auth_sessions_ended_total[1h]))"))),
+
+    "payments": dashboard("payments", "10. Payments and history",
+        stat("Differences in the books (7 days)", "Trips, ledger and the provider's statement are compared every night. Anything but 0 is a mistake that somebody has to look at",
+             "max(payments_reconciliation_differences)", width=6, bad=1),
+        stat("Last comparison", "Since the end of the last day that was compared: 4 to 28 hours is normal", "min(payments_reconciliation_age_hours)", "h", width=6, warn=29, bad=30),
+        stat("Oldest open order", "Money of which nobody knows yet where it is", "max(payments_orders_oldest_seconds)", "s", width=6, warn=120, bad=900),
+        stat("Payment provider circuit breaker", "0 closed (normal), 1 open (the provider is failing: rides go on, payments wait), 2 testing",
+             "max(payment_provider_circuit_state)", width=6, bad=1),
+        graph("Payments", "pending: a trip is over, or the rider pays again; failed: declined, the rider owes it; waived: support let it go",
+              *[(s, f'sum(rate(payments_changes_total{{status="{s}"}}{RATE}))') for s in ("pending", "paid", "failed", "waived")], unit="ops"),
+        graph("Finished trips that wait for their payment to start", "Events in Kafka that the reader \"payments\" has not seen yet",
+              ("events", 'sum(kafka_consumergroup_lag{consumergroup="payments"}) or vector(0)')),
+        graph("Calls to the provider", "failed: no answer, or not a usable one; the order is sent again with the same ID",
+              *[(f"{call} {result}", f'sum(rate(payments_provider_calls_seconds_count{{call="{call}",result="{result}"}}{RATE}))')
+                for call in ("submit", "look") for result in ("ok", "failed")], unit="ops"),
+        graph("Time of a call to the provider", "95 of 100 are faster",
+              ("p95", f"histogram_quantile(0.95, sum by (le) (rate(payments_provider_calls_seconds_bucket{RATE})))"), unit="s", limit=3),
+        graph("Messages of the provider", "repeated: seen before, nothing happens; forged and too old: refused; unreadable: signed, but not what we expect",
+              *[(r.replace("_", " "), f'sum(rate(payments_webhooks_total{{result="{r}"}}{RATE}))') for r in ("accepted", "repeated", "forged", "too_old", "unreadable")], unit="ops"),
+        graph("What its answers changed", "mismatch: another amount than we asked for; too late: \"declined\" after \"paid\"; unknown: not our order",
+              *[(r.replace("_", " "), f'sum(rate(payments_provider_answers_total{{result="{r}"}}{RATE}))') for r in ("applied", "processing", "repeated", "too_late", "mismatch", "unknown")], unit="ops"),
+        graph("Who answers history", "own change: the user has just changed something; behind, failed: the copy cannot; refused: too many at once for the main database",
+              *[(r.replace("_", " "), f'sum(rate(replica_reads_total{{result="{r}"}}{RATE}))') for r in ("replica", "own_change", "behind", "failed", "refused")], unit="ops"),
+        graph("How far the copy is behind", "Measured once a second, so about 1 s is as good as it gets; a gap means unknown", ("seconds", "max(replica_lag_seconds)"), unit="s", limit=5),
+        graph("Ratings", "Per hour", ("{{stars}} stars", "sum by (stars) (increase(ratings_given_total[1h]))"))),
 }
 
 

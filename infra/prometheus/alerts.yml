@@ -351,6 +351,92 @@ groups:
           summary: "{{ $value | printf \"%.1f\" }} wrong codes per second, more than right ones"
           action: "Each code allows five tries, so nobody gets far. Did it start with a new app release? If not, lower the limit of /api/v1/auth/ in infra/ratelimit until it stops"
 
+  - name: payments
+    rules:
+      # Trips, ledger and the provider's statement say different things about the same day.
+      # Each of these should be impossible, so the first one is already a reason to look.
+      - alert: BooksDoNotFit
+        expr: max(payments_reconciliation_differences) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} differences between trips, books and the payment provider in the last 7 days"
+          action: "GET /api/v1/admin/reconciliations/<day> lists them. Nothing is repaired by itself; correct it with a new entry, then the day can be compared again"
+
+      # Compared at 04:00 for the day before: 28 hours is the most there can be.
+      - alert: BooksNotCompared
+        expr: min(payments_reconciliation_age_hours) > 30
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "The books were last compared {{ $value | printf \"%.0f\" }} hours after the end of a day"
+          action: "reconciliation_failed_will_retry in core-platform's log has the reason. Missed days are done one after the other"
+
+      - alert: PaymentsStuck
+        expr: max(payments_orders_oldest_seconds) > 900
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "An order to the payment provider has been open for {{ $value | humanizeDuration }}"
+          action: "payment_provider_gave_no_answer in core-platform's log. Orders are repeated with the same ID, so waiting is safe; never create a new one by hand"
+
+      - alert: PaymentProviderFailing
+        expr: |
+          sum(rate(payments_provider_calls_seconds_count{result="failed"}[5m])) > 0.05
+          and sum(rate(payments_provider_calls_seconds_count{result="failed"}[5m]))
+            / sum(rate(payments_provider_calls_seconds_count[5m])) > 0.2
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The payment provider does not answer: {{ $value | printf \"%.1f\" }} failed calls per second"
+          action: "Rides go on and payments wait. HTTP 401 in the log: is PAYMENT_API_KEY right? Otherwise see the provider's status page"
+
+      # About one card in twenty is declined. Many at once are not poor riders but our fault, or stolen cards.
+      - alert: ManyPaymentsDeclined
+        expr: |
+          sum(increase(payments_changes_total{status="failed"}[15m])) > 10
+          and sum(increase(payments_changes_total{status="failed"}[15m]))
+            / sum(increase(payments_changes_total{status=~"failed|paid"}[15m])) > 0.3
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} payments were declined in 15 minutes"
+          action: "The table payments has the provider's failure_code. The same one for all: a setting at the provider. Different ones: fraud with stolen cards?"
+
+      # Another amount than we asked for, or "declined" after "paid". Nothing was changed.
+      - alert: PaymentProviderDisagrees
+        expr: sum by (result) (increase(payments_provider_answers_total{result=~"mismatch|too_late"}[15m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "The payment provider says something else about an order than our books ({{ $labels.result }})"
+          action: "payment_provider_disagrees in core-platform's log has the order. Compare it with the provider's own page before anything is changed"
+
+      - alert: PaymentMessagesRefused
+        expr: sum by (result) (increase(payments_webhooks_total{result=~"forged|too_old|unreadable"}[10m])) > 10
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} messages to the payment webhook were refused in 10 minutes ({{ $labels.result }})"
+          action: "forged: another PAYMENT_WEBHOOK_SECRET than the provider's, or an attack. too_old: our clock? unreadable: the provider has changed its format. Payments still arrive, later: we ask by ourselves"
+
+      # KafkaConsumerLagHigh would only notice at 10,000 trips.
+      - alert: TripsNotCharged
+        expr: sum(kafka_consumergroup_lag{consumergroup="payments"}) > 200
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} events of trips wait for the payments to read them"
+          action: "Is core-platform's listener payments running? It waits while Postgres is away. Nothing is lost: the topic keeps 7 days"
+
+      # History comes from the main database then, a few reads at a time: it works, but there is no spare left.
+      - alert: ReplicaNotUsed
+        expr: min(replica_usable) == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "The copy of the database is away or too far behind; the main one answers history"
+          action: "docker logs uber-postgres-replica. If it says 'requested WAL segment has already been removed', it was away for too long: make replica-rebuild"
+
   - name: location-gateway
     rules:
       - alert: GatewayNearlyFull
