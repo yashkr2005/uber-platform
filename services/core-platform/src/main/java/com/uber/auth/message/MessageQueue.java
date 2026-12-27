@@ -131,7 +131,7 @@ public class MessageQueue {
     }
 
     @PreDestroy
-    void close() {
+    public void close() {
         kafka.destroy();
     }
 }

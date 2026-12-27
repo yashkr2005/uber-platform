@@ -313,7 +313,15 @@ class CodesIT extends IntegrationTest {
         var nobodyThere = new DefaultKafkaProducerFactory<String, String>(Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, "127.0.0.1:1",
                 ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class, ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class));
         SimpleMeterRegistry meters = new SimpleMeterRegistry();
-        Codes withoutKafka = new Codes(redis, phones, cipher, new MessageQueue(redis, cipher, json, meters, nobodyThere), properties, meters);
+        MessageQueue queue = new MessageQueue(redis, cipher, json, meters, nobodyThere);
+        try {
+            costsNothing(new Codes(redis, phones, cipher, queue, properties, meters));
+        } finally {
+            queue.close();   // else it tries to connect until the end of all tests
+        }
+    }
+
+    private void costsNothing(Codes withoutKafka) {
         String phone = newPhone();
         Subject subject = Subject.of(phones.hash(phone));
         String key = "otp:{" + phones.hash(phone) + "}:phone:";
