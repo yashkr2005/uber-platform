@@ -8,6 +8,7 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.header.Header;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -16,6 +17,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.ApplicationContext;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -109,14 +111,18 @@ class ReplayDeadLettersCommand implements ApplicationRunner {
         return sent;
     }
 
-    /** As it was: without the notes about the failure. */
+    /** As it was, without the notes about the failure, and only for the reader that failed. */
     private static ProducerRecord<String, String> back(ConsumerRecord<String, String> record, String topic) {
         ProducerRecord<String, String> back = new ProducerRecord<>(topic, record.key(), record.value());
         record.headers().forEach(h -> {
-            if (!h.key().startsWith("kafka_dlt-")) {
+            if (!h.key().startsWith("kafka_dlt-") && !h.key().equals(DeadLetters.ONLY_FOR)) {
                 back.headers().add(h);
             }
         });
+        Header reader = record.headers().lastHeader(KafkaHeaders.DLT_ORIGINAL_CONSUMER_GROUP);
+        if (reader != null) {
+            back.headers().add(DeadLetters.ONLY_FOR, reader.value());
+        }
         return back;
     }
 }

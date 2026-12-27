@@ -1,6 +1,7 @@
 package com.uber.common.kafka;
 
 import com.uber.common.resilience.Outages;
+import org.apache.kafka.common.header.Header;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.kafka.autoconfigure.ConcurrentKafkaListenerContainerFactoryConfigurer;
@@ -13,6 +14,8 @@ import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.ExponentialBackOff;
+
+import java.nio.charset.StandardCharsets;
 
 /**
  * What happens to a record that a listener cannot process.
@@ -27,6 +30,11 @@ import org.springframework.util.backoff.ExponentialBackOff;
  * moving them all would only make a second queue that somebody has to empty by hand.
  * So the listener waits until they are back, however long that takes.
  *
+ * <p>Several readers share a topic, and its dead-letter topic too: a record that two of
+ * them cannot read is there twice. When it is sent again, each copy is only for the reader
+ * that failed ({@link #ONLY_FOR}). Otherwise both would read both, and a record that is
+ * still broken would double with every replay.
+ *
  * <p>For listeners with {@code containerFactory = DeadLetters.FACTORY}. Not for
  * positions of drivers: the next one comes within seconds.
  */
@@ -36,6 +44,8 @@ public class DeadLetters {
     private static final Logger log = LoggerFactory.getLogger(DeadLetters.class);
     public static final String FACTORY = "deadLetterListeners";
     static final String SUFFIX = ".DLT";
+    /** Header with a consumer group: all others skip the record. */
+    static final String ONLY_FOR = "only-for";
 
     /** Thrown by a listener for a record that no retry can help: unreadable, or without a trip. */
     public static class NeverWorks extends RuntimeException {
@@ -51,6 +61,11 @@ public class DeadLetters {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumers);
         factory.setCommonErrorHandler(errorHandler(kafka));
+        factory.setRecordInterceptor((record, consumer) -> {
+            Header only = record.headers().lastHeader(ONLY_FOR);
+            boolean ours = only == null || new String(only.value(), StandardCharsets.UTF_8).equals(consumer.groupMetadata().groupId());
+            return ours ? record : null;   // null: done, without asking the listener
+        });
         return factory;
     }
 
