@@ -208,7 +208,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 **Shown by**
 - 508 Java tests, in the usual order and in reverse, against Postgres, PgBouncer, Redis and Kafka with certificates and the rights of production; all Go tests with the race detector, and again against the real Redis and Kafka.
-- The production profile started with its stand-ins: 97 checks of the services, and `make audit`: 82 attacks and searches, none got through. A whole ride with two phones is part of it. On the laptop's setup 108 and 79.
+- The production profile started with its stand-ins, here and on GitHub: 98 checks of the services, and `make audit`: 82 attacks and searches, none got through. A whole ride with two phones is part of it. On the laptop's setup 109 and 79.
 - `EveryEndpointIT`: an endpoint taken out of its table fails the build, and so does one that lets in too many.
 - The keys for tokens, personal data and prices of the running system were changed: whoever was logged in stayed logged in, and every phone number was written again with the new key.
 - About fifty protections were taken out one at a time (Java, Go, Envoy, alert rules, rights in the running stack): a test or the audit noticed each. Four needed a better test first.
@@ -220,6 +220,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 - The first request for a code after a start had to open an encrypted connection to Kafka first and could end in an error. Now each pod sends one ticket for nobody when it starts.
 - A client that Spring makes for itself, for questions about Kafka, still spoke without encryption. It took the first bytes of the answer for a length and asked for more memory than there was.
 - The gateway's new login for Redis may only read whether a driver is on duty. Redis takes it that a script writes every key it is given, and refused: no position was stored and no socket registered. The tests in memory know no rights, and every service said it was well. The gateway's tests against the real Redis showed it. Now `make ride` takes a whole ride with two phones, also as a part of `make audit` and in CI, and says when Redis refuses something.
+- With encryption a connection takes longer to open, and Envoy lets only so many requests wait for one. A sudden burst was refused while most places were free. GitHub's smaller machine showed it; now `ENVOY_CPUS=0.5` makes a small machine of any.
 - PgBouncer took the usual stop signal for "wait until the last client has gone", the rate limiter's Redis never heard it, and Kafka had 10 s to write 60 partitions to disk. All of them could be killed in the middle.
 
 **Not encrypted, on purpose:** OSRM (public road data, asked without a name), traces, metrics and the counters of the rate limiter. None of them holds personal data, and in the production profile only the services that need them share a network with them.
