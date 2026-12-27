@@ -203,7 +203,7 @@ services:
         # driver.location    12          2 h    (key: driver ID, so each driver's positions stay in order)
         # trip.events        12          7 d    (key: trip_id, written by the outbox relay)
         # trip.events.DLT    12          14 d   (same partition count as its source topic)
-        # safety.alerts      12          30 d   (key: trip_id)
+        # safety.alerts      12          30 d   (key: the case; no places and no names)
         # auth.otp.dispatch  12          5 min  (key: request ID; "send this message", without the message)
         $$KT --create --if-not-exists --topic driver.location --partitions 12 --replication-factor 1 --config retention.ms=7200000
         $$KT --create --if-not-exists --topic trip.events     --partitions 12 --replication-factor 1 --config retention.ms=604800000

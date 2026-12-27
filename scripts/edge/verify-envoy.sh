@@ -3,10 +3,10 @@
 # verify-envoy.sh: tests infra/envoy/envoy.yaml for real. It starts the same
 # Envoy image as docker-compose.yml with that exact file, puts two stub backends
 # behind it (scripts/edge/stub), the global rate limit service with its own
-# Redis, and runs scripts/edge/check against it: routing, request IDs, ID
-# validation, path cleaning, untrusted headers, access tokens, timeouts,
-# circuit breaker, local and global rate limits, priority load shedding,
-# outlier detection, retries, WebSockets and the access log.
+# Redis and Jaeger, and runs scripts/edge/check against it: routing, request
+# IDs, traces, ID validation, path cleaning, untrusted headers, access tokens,
+# timeouts, circuit breaker, local and global rate limits, priority load
+# shedding, outlier detection, retries, WebSockets and the access log.
 #
 # Everything runs on a private Docker network that is removed afterwards; the
 # local stack is not touched. Usage: make edge-verify
@@ -23,9 +23,10 @@ export PATH="$PATH:$HOME/.docker/bin"   # Docker Desktop's CLI location on macOS
 image() { sed -n "s/^[[:space:]]*image:[[:space:]]*\($1:[^[:space:]]*\).*/\1/p" "$ROOT/infra/docker-compose.yml" | head -1; }
 ENVOY_IMAGE=$(image 'envoyproxy\/envoy')
 RATELIMIT_IMAGE=$(image 'envoyproxy\/ratelimit')
+JAEGER_IMAGE=$(image 'jaegertracing\/jaeger')
 REDIS_IMAGE=$(image 'redis')   # the rate limit service's own Redis (redis-ratelimit)
 GO_IMAGE="${GO_IMAGE:-golang:1.27.5-trixie}"
-for i in "$ENVOY_IMAGE" "$RATELIMIT_IMAGE" "$REDIS_IMAGE"; do
+for i in "$ENVOY_IMAGE" "$RATELIMIT_IMAGE" "$REDIS_IMAGE" "$JAEGER_IMAGE"; do
   [[ -n "$i" ]] || { echo "An image is missing from infra/docker-compose.yml" >&2; exit 1; }
 done
 
@@ -41,7 +42,7 @@ RATELIMIT_DIR="${RATELIMIT_DIR:-$ROOT/infra/ratelimit}"
 
 cleanup() {
   docker rm -f "$RUN_ID-check" "$RUN_ID-check-2" "$RUN_ID-envoy" "$RUN_ID-stub-a" "$RUN_ID-stub-b" "$RUN_ID-stub-c" \
-    "$RUN_ID-ratelimit" "$RUN_ID-redis" >/dev/null 2>&1 || true
+    "$RUN_ID-ratelimit" "$RUN_ID-redis" "$RUN_ID-jaeger" >/dev/null 2>&1 || true
   docker network rm "$RUN_ID" "$RUN_ID-b" >/dev/null 2>&1 || true
   rm -f "$KEYS_DIR/signing.pem" "$KEYS_DIR/jwks.json"
   rmdir "$KEYS_DIR" 2>/dev/null || true
@@ -63,6 +64,8 @@ docker run -d --name "$RUN_ID-ratelimit" --network "$RUN_ID" --network-alias rat
   -e REDIS_SOCKET_TYPE=tcp -e REDIS_URL=redis:6379 -e RUNTIME_ROOT=/data -e RUNTIME_SUBDIRECTORY=ratelimit \
   -e RUNTIME_WATCH_ROOT=false -e RUNTIME_IGNOREDOTFILES=true -e USE_STATSD=false -e LOG_FORMAT=json \
   -v "$RATELIMIT_DIR:/data/ratelimit:ro" "$RATELIMIT_IMAGE" >/dev/null
+# Envoy sends its spans here; the checker reads them back.
+docker run -d --name "$RUN_ID-jaeger" --network "$RUN_ID" --network-alias jaeger "$JAEGER_IMAGE" >/dev/null
 # Three pods, each of them core-platform (:8080) and location-gateway (:8090).
 # Stub b's /api/flaky is broken (outlier detection). The checker tells single
 # pods to refuse connections or to leave, by their own names stub-a, b and c.
@@ -101,9 +104,10 @@ if [[ -n "$warnings" ]]; then
   status=1
 fi
 
-# Phase 2: the global rate limit service goes away. Envoy must fail open, and
-# priority load shedding (normally hidden behind the login limit) can be seen.
-docker stop -t 2 "$RUN_ID-ratelimit" >/dev/null
+# Phase 2: the global rate limit service goes away, and Jaeger too. Envoy must
+# fail open, and priority load shedding (normally hidden behind the login limit)
+# can be seen.
+docker stop -t 2 "$RUN_ID-ratelimit" "$RUN_ID-jaeger" >/dev/null
 docker create --name "$RUN_ID-check-2" --network "$RUN_ID" "${GO[@]}" go run ./check -phase ratelimit-down >/dev/null
 docker network connect "$RUN_ID-b" "$RUN_ID-check-2"
 docker start -a "$RUN_ID-check-2" || status=$?

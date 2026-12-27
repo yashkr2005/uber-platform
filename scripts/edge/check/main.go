@@ -4,8 +4,8 @@
 //	check -make-keys DIR   writes the test signing key and its JWKS into DIR
 //	check                  requests through http://envoy:8000, plus the admin API
 //	check -phase ratelimit-down
-//	                       with the global rate limit service stopped: fail-open
-//	                       and priority load shedding
+//	                       with the global rate limit service and Jaeger stopped:
+//	                       fail-open and priority load shedding
 //	check -access-log      checks Envoy's access log, read from stdin
 package main
 
@@ -31,6 +31,8 @@ import (
 const (
 	edge  = "http://envoy:8000"
 	admin = "http://envoy:9901"
+	// Jaeger's search API: the spans Envoy has sent.
+	jaeger = "http://jaeger:16686"
 	// The same Envoy reached over a second Docker network, so these requests
 	// come from another client address (a second user, for the rate limit).
 	edgeB = "http://envoy-b:8000"
@@ -146,6 +148,21 @@ func checkTraffic() {
 	r = get(edge+"/api/v1/echo", http.Header{"X-Request-Id": {strings.Repeat("a", 64)}})
 	expect(r.status == 200 && r.upstream("X-Request-Id") == strings.Repeat("a", 64),
 		"an X-Request-Id of exactly 64 safe characters is kept", "status %d", r.status)
+
+	checkTracing()
+
+	// The service goals (infra/prometheus/alerts.yml) are measured with these.
+	fmt.Println("Counters of single routes")
+	answers := func(route, class string) int {
+		return max(stat("vhost.uber_platform.route."+route+".upstream_rq_"+class), 0)
+	}
+	booked, slow := answers("booking", "2xx"), answers("login", "5xx")
+	post(edge+"/api/v1/trips", nil)
+	get(edge+"/api/v1/trips", nil)
+	post(edge+"/api/v1/trips/"+uuid7+"/cancel", nil)
+	get(edge+"/api/v1/auth/slow?ms=4000", nil)
+	expect(answers("booking", "2xx") == booked+1, "a booking is counted, other calls about trips are not", "%d -> %d", booked, answers("booking", "2xx"))
+	expect(answers("login", "5xx") == slow+1, "a login that got no answer in time counts as an error", "%d -> %d", slow, answers("login", "5xx"))
 
 	fmt.Println("IDs in paths")
 	for _, path := range []string{
@@ -396,6 +413,115 @@ func checkGlobalRateLimits() {
 		"the payment provider has a limit of its own, 6,000 a minute per address", "status %d, limit %q", r.status, r.header.Get("X-Ratelimit-Limit"))
 }
 
+// checkTracing: every trace starts in Envoy, an app has no say in it, and a span
+// says nothing about a person.
+func checkTracing() {
+	fmt.Println("Traces")
+	const forged = "4bf92f3577b34da6a3ce929d0e0e4736"
+	parent := regexp.MustCompile(`^00-([0-9a-f]{32})-[0-9a-f]{16}-01$`)
+	private := []string{"edge-secret-phone", uuid7, "edge-test-agent"}
+
+	r := get(edge+"/api/v1/users/"+uuid7+"?phone="+private[0], http.Header{
+		"X-Request-Id":        {uuid7},
+		"User-Agent":          {private[2]},
+		"Traceparent":         {"00-" + forged + "-00f067aa0ba902b7-01"},
+		"Tracestate":          {"edge=forged"},
+		"Baggage":             {"user=forged"},
+		"X-Client-Trace-Id":   {"forged"},
+		"X-Envoy-Force-Trace": {"true"},
+	})
+	sent := parent.FindStringSubmatch(r.upstream("Traceparent"))
+	expect(r.status == 200 && sent != nil && sent[1] != forged, "the backend gets a trace of Envoy's own, not the one the app made up",
+		"status %d, traceparent %q", r.status, r.upstream("Traceparent"))
+	expect(r.upstream("Tracestate") == "" && r.upstream("Baggage") == "" && r.upstream("X-Client-Trace-Id") == "",
+		"an app's tracestate, baggage and trace ID do not get through", "backend saw %.400s", r.body)
+	expect(r.upstream("X-Request-Id") == uuid7 && r.header.Get("X-Request-Id") == uuid7,
+		"tracing does not change a UUID the app sent as X-Request-Id", "backend saw %q, response had %q",
+		r.upstream("X-Request-Id"), r.header.Get("X-Request-Id"))
+	if sent == nil {
+		return
+	}
+	span, raw := edgeSpan(sent[1])
+	expect(span["name"] == "GET api-with-id" && span["guid:x-request-id"] == uuid7 && span["http.status_code"] == "200",
+		"Jaeger gets the span: which route, the result and the request ID", "span: %v", span)
+	raw = strings.Replace(raw, uuid7, "", 1) // the request ID; a second one would be the user ID of the path
+	leaked := span["http.url"] != "-" || span["peer.address"] != "-" || span["user_agent"] != "-"
+	for _, text := range private {
+		leaked = leaked || strings.Contains(raw, text)
+	}
+	expect(raw != "" && !leaked, "no address, user agent, URL or query string in it", "span: %v", span)
+
+	// The trace of a refused request is known to nobody, so look for its name.
+	get(edge+"/api/v1/echo", http.Header{"X-Request-Id": {strings.Repeat("too-long-", 500)}})
+	var refused map[string]string
+	for range 24 {
+		for _, s := range spans("query.service_name=envoy-edge&query.num_traces=1000&query.start_time_min=" +
+			time.Now().Add(-time.Minute).UTC().Format(time.RFC3339) + "&query.start_time_max=" + time.Now().Add(time.Minute).UTC().Format(time.RFC3339)) {
+			if strings.HasPrefix(s["guid:x-request-id"], "too-long-") {
+				refused = s
+			}
+		}
+		if refused != nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	expect(refused["name"] == "GET invalid-request-id" && len(refused["guid:x-request-id"]) == 64,
+		"a refused request ID is cut to 64 characters in its span", "span: %.300v", refused)
+}
+
+// edgeSpan waits for Envoy's own span of a trace (sent every 5 seconds) and
+// returns it with the trace as Jaeger answers it.
+func edgeSpan(trace string) (map[string]string, string) {
+	for range 24 {
+		r := get(jaeger+"/api/v3/traces/"+trace, nil)
+		for _, s := range parseSpans(r.body) {
+			if s["parent"] == "" {
+				return s, string(r.body)
+			}
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return nil, ""
+}
+
+func spans(query string) []map[string]string {
+	return parseSpans(get(jaeger+"/api/v3/traces?"+query, nil).body)
+}
+
+// parseSpans returns each span as its attributes, plus "name" and "parent".
+func parseSpans(body []byte) []map[string]string {
+	var answer struct {
+		Result struct {
+			ResourceSpans []struct {
+				ScopeSpans []struct {
+					Spans []struct {
+						Name, ParentSpanID string
+						Attributes         []struct {
+							Key   string
+							Value struct{ StringValue string }
+						}
+					}
+				}
+			}
+		}
+	}
+	_ = json.Unmarshal(body, &answer)
+	var all []map[string]string
+	for _, resource := range answer.Result.ResourceSpans {
+		for _, scope := range resource.ScopeSpans {
+			for _, s := range scope.Spans {
+				span := map[string]string{"name": s.Name, "parent": s.ParentSpanID}
+				for _, a := range s.Attributes {
+					span[a.Key] = a.Value.StringValue
+				}
+				all = append(all, span)
+			}
+		}
+	}
+	return all
+}
+
 // checkWithoutRateLimitService runs after verify-envoy.sh stopped the global
 // rate limit service.
 func checkWithoutRateLimitService() {
@@ -408,6 +534,16 @@ func checkWithoutRateLimitService() {
 	expect(codes[200] == 5, "requests still go through: the edge fails open, rides do not stop", "status codes: %v", codes)
 	expect(stat("cluster.core_platform.ratelimit.failure_mode_allowed") >= before+5, "Envoy counted each fail-open",
 		"failure_mode_allowed %d -> %d", before, stat("cluster.core_platform.ratelimit.failure_mode_allowed"))
+
+	fmt.Println("Jaeger down")
+	slowest := time.Duration(0)
+	codes = map[int]int{}
+	for range 20 {
+		r := get(edge+"/api/v1/echo", nil)
+		codes[r.status]++
+		slowest = max(slowest, r.elapsed)
+	}
+	expect(codes[200] == 20 && slowest < time.Second, "requests do not notice it", "status codes: %v, slowest %v", codes, slowest)
 
 	fmt.Println("Priority load shedding")
 	checkPriorities()

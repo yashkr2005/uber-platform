@@ -113,6 +113,67 @@ static_resources:
                 generate_request_id: true
                 preserve_external_request_id: true
                 always_set_request_id_in_response: true
+                # By default Envoy decides from the request ID whether to trace a
+                # request, and writes the decision into the ID. Then an app could
+                # switch tracing on or off with the ID it sends, and would get
+                # another ID back than the one it sent. Both are off.
+                request_id_extension:
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig
+                    pack_trace_reason: false
+                    use_request_id_for_trace_sampling: false
+
+                # --- Tracing: every trace starts here ----------------------------
+                # Envoy gives the request a trace ID and sends it on as
+                # "traceparent". core-platform joins that trace and carries it
+                # through Kafka, the payment provider's answer and the calls to
+                # location-gateway: one ride is one trace in Jaeger
+                # (http://localhost:16686), from the tap to the payment.
+                #
+                # Whether a trace is recorded is decided here and nowhere else
+                # (sampling_percentage): all of them on this stack, a few percent
+                # in production. Trace headers an app sends are removed before
+                # Envoy reads them: they could join strangers' requests into one
+                # trace or switch recording on for each request of a flood.
+                #
+                # An open socket is one request that lasts for hours: it is a
+                # trace of its own, written when it closes.
+                early_header_mutation_extensions:
+                  - name: envoy.http.early_header_mutation.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                      mutations:
+                        - remove: traceparent
+                        - remove: tracestate
+                        - remove: baggage
+                        - remove: x-client-trace-id
+                tracing:
+                  provider:
+                    name: envoy.tracers.opentelemetry
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig
+                      service_name: envoy-edge
+                      grpc_service:
+                        envoy_grpc: { cluster_name: traces }
+                        timeout: 1s
+                      sampler:
+                        name: envoy.tracers.opentelemetry.samplers.trace_id_ratio_based
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.tracers.opentelemetry.samplers.v3.TraceIdRatioBasedSamplerConfig
+                          sampling_percentage: { numerator: 100, denominator: HUNDRED }
+                  # What a span may hold: the kind of route, the result and the
+                  # times. Envoy would also write the client's address, the app's
+                  # name and version, and the URL with its query string and the IDs
+                  # in it. It has no switch for leaving them out, so each is
+                  # overwritten. The request ID stays, at most 64 characters of it:
+                  # with it you find a rider's complaint in the logs and in Jaeger.
+                  operation: "%REQ(:METHOD)% %ROUTE_NAME%"
+                  max_path_tag_length: 0
+                  custom_tags:
+                    - { tag: http.url, literal: { value: "-" } }
+                    - { tag: peer.address, literal: { value: "-" } }
+                    - { tag: user_agent, literal: { value: "-" } }
+                    - { tag: "guid:x-request-id", value: "%REQ(X-REQUEST-ID):64%" }
 
                 # WebSocket upgrades are off by default and allowed on /ws/ only.
                 upgrade_configs:
@@ -215,10 +276,15 @@ static_resources:
                   virtual_hosts:
                     - name: uber_platform
                       domains: ["*"]
+                      # name: how the route is called in traces. stat_prefix: its
+                      # answers are counted on their own, also when no backend is
+                      # there to count them; the service goals (infra/prometheus/
+                      # alerts.yml) are measured with them.
                       routes:
                         # Any path: an X-Request-Id that breaks the rule above gets
                         # 400 here, before it reaches a log line or a backend.
-                        - match:
+                        - name: invalid-request-id
+                          match:
                             prefix: "/"
                             headers:
                               - name: x-request-id
@@ -236,7 +302,9 @@ static_resources:
                               header: { key: x-edge-rejected, value: invalid-request-id }
 
                         # Driver and rider apps: long-lived WebSockets to the Go gateway.
-                        - match: { prefix: "/ws/" }
+                        - name: socket
+                          match: { prefix: "/ws/" }
+                          stat_prefix: socket
                           route:
                             cluster: location_gateway
                             upgrade_configs:
@@ -278,7 +346,8 @@ static_resources:
                         # script: no extra code runs per request. The query
                         # string is not part of the match. To guard another
                         # resource, add it to both patterns.
-                        - match:
+                        - name: api-with-id
+                          match:
                             safe_regex:
                               regex: "^/api/v1/(trips|drivers|users|driver/offers)/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(/.*)?$"
                           # &core_api names this route action so /api/ below reuses
@@ -323,7 +392,8 @@ static_resources:
                                       metadata_key:
                                         key: envoy.filters.http.jwt_authn
                                         path: [{ key: jwt_payload }, { key: sub }]
-                        - match:
+                        - name: invalid-id
+                          match:
                             safe_regex: { regex: "^/api/v1/(trips|drivers|users|driver/offers)/[^/]+(/.*)?$" }
                           direct_response:
                             status: 400
@@ -340,7 +410,9 @@ static_resources:
                         # core-platform's capacity, so a login flood cannot crowd
                         # out riders who are already logged in (HIGH). Global limit:
                         # 30 a minute per client address, across all Envoy pods.
-                        - match: { prefix: "/api/v1/auth/" }
+                        - name: auth
+                          match: { prefix: "/api/v1/auth/" }
+                          stat_prefix: login
                           route:
                             cluster: core_platform
                             priority: DEFAULT
@@ -356,7 +428,8 @@ static_resources:
                         # it reads one. The limit (6,000 a minute per address) is for
                         # everybody else who finds this path; the provider repeats a
                         # refused message later.
-                        - match: { prefix: "/api/v1/webhooks/" }
+                        - name: webhook
+                          match: { prefix: "/api/v1/webhooks/" }
                           route:
                             cluster: core_platform
                             priority: DEFAULT
@@ -367,8 +440,19 @@ static_resources:
                                   - generic_key: { descriptor_key: route_group, descriptor_value: webhooks }
                                   - remote_address: {}
 
+                        # Booking a ride: like all other calls, only counted on its own.
+                        - name: booking
+                          match:
+                            path: /api/v1/trips
+                            headers:
+                              - name: ":method"
+                                string_match: { exact: POST }
+                          stat_prefix: booking
+                          route: *core_api
+
                         # All other REST calls to Spring Boot (same route action).
-                        - match: { prefix: "/api/" }
+                        - name: api
+                          match: { prefix: "/api/" }
                           route: *core_api
 
                 # Filters run top to bottom on every request: the cheapest refusal
@@ -658,3 +742,24 @@ static_resources:
               - endpoint:
                   address:
                     socket_address: { address: ratelimit, port_value: 8081 }
+
+    # -------------------------------------------------------------------------
+    # Traces go to Jaeger (OTLP over gRPC). Nothing waits for it: spans are sent
+    # in the background, and lost while Jaeger is away.
+    # -------------------------------------------------------------------------
+    - name: traces
+      type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
+      connect_timeout: 1s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: traces
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: jaeger, port_value: 4317 }

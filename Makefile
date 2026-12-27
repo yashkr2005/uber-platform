@@ -125,6 +125,7 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
 	  -e DB_REPLICA_URL=jdbc:postgresql://pgbouncer:5432/uber_core_replica \
 	  -e PAYMENT_PROVIDER_URL=http://payment-simulator:8095 \
+	  -e OTLP_TRACES_URL=http://jaeger:4318/v1/traces \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
 
 # Runs core-platform once, on a free port and without its background work, and ends.
@@ -204,6 +205,7 @@ gateway-run: env ## Run location-gateway on the local stack (WebSockets :8090 vi
 	GATEWAY_GRPC_TOKEN="$$(sed -n 's/^GATEWAY_GRPC_TOKEN=//p' infra/.env)" $(GO_DOCKER) -e GATEWAY_GRPC_TOKEN \
 	  -i $$([ -t 0 ] && echo -t) --name uber-location-gateway --network $(STACK_NET) --network-alias location-gateway \
 	  -p 127.0.0.1:8090:8090 -p 127.0.0.1:8091:8091 --stop-timeout 45 -e GRPC_ADVERTISE_ADDR=location-gateway:9090 \
+	  -e OTLP_TRACES_ADDR=jaeger:4317 \
 	  $(GO_IMAGE) sh -c 'cd $(GATEWAY_DIR) && go build -o /tmp/gateway ./cmd/gateway && exec /tmp/gateway'
 
 gateway-call: ## Call the gateway like core-platform does: RPC=SyncTripTracking DATA='{"trip_id":"..."}'
