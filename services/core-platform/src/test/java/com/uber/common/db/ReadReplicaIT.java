@@ -114,6 +114,9 @@ class ReadReplicaIT extends IntegrationTest {
             assertThat((System.nanoTime() - started) / 1_000_000).as("Envoy gives up after 2.5 s").isLessThan(2_500);
         }
         assertThat(road.book(road.rider())).isNotNull();
+        // Otherwise a read that began before that can still wait for a connection, get one from the copy that is
+        // back, and look like "in use again" while the next read rightly goes to the main database.
+        await("the outage was noticed", () -> !inUse(UUID.randomUUID()));
         REPLICA.getDockerClient().startContainerCmd(REPLICA.getContainerId()).exec();
         for (int i = 0; i < 4 && !eventually(() -> inUse(UUID.randomUUID())); i++) {
             // PgBouncer waits up to 15 s before it tries a server again that was away

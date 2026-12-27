@@ -6,6 +6,10 @@ Riders book and drivers drive (tests/load), and in the middle of it four attacks
 everybody at the same place at the same moment. The attackers must get nothing. The riders must
 get what they always get.
 
+The same attack comes once before, while the platform warms up. It is not judged: a Java program
+that has just started is busy compiling what refuses attackers, and how long that takes says
+something about the first minutes after a release, not about attacks.
+
 Python standard library only; k6 runs in a container.
 """
 import argparse
@@ -20,6 +24,7 @@ from apps import check, failed  # noqa: E402
 
 K6 = "grafana/k6:2.4.0@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e"
 BOTS = 60   # accounts of attackers
+REHEARSAL, CALM = 80, 70   # seconds. Alarms about floods look at the last minute: the second attack must find everything calm
 SERVICES = ("core-platform", "envoy", "location-gateway", "postgres", "pgbouncer", "redis", "kafka", "ratelimit", "load-phones", "load-bots")
 
 
@@ -27,7 +32,8 @@ def attackers(bed, seconds, rate):
     """k6 with an address of its own for every connection, out of a range that nobody else has."""
     net = bed.addresses().rsplit(".", 2)[0]
     where = f"{net}.64.0/18"
-    (pathlib.Path(bed.folder.name) / "attacks.json").unlink(missing_ok=True)
+    for old in ("attacks.json", "bots"):   # of the rehearsal
+        (pathlib.Path(bed.folder.name) / old).unlink(missing_ok=True)
     begin = time.time()
     code, text = run("docker", "run", "-d", "--name", "uber-load-bots", "--network", "uber-platform_public", "--user", "0", "--cap-add", "NET_ADMIN",
                      "--sysctl", "net.ipv4.ip_nonlocal_bind=1", "--sysctl", "net.ipv4.conf.all.arp_announce=2", "--ulimit", "nofile=50000:50000",
@@ -60,18 +66,26 @@ def main():
         tokens = docker("run", "--rm", "--network", "none", "-e", "AUTH_JWT_PRIVATE_KEY", "-v", "uber-go:/go:ro", "alpine:3.22", "/go/load", "tokens",
                         "-drivers", str(riders), "-riders", str(BOTS), env=bed.keys())
         (pathlib.Path(bed.folder.name) / "tokens").write_text(tokens)
-        started = []
-        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", "150s", "-for", f"{o.seconds + 20}s",
+        started, summary = [], pathlib.Path(bed.folder.name) / "attacks.json"
+
+        def wait_for(what):
+            while not any(line.startswith(what) for line in started):
+                assert bed.phones.poll() is None, started
+                time.sleep(0.5)
+        bed.start("rides", "-drivers", str(drivers), "-riders", str(riders), "-open", "20", "-rate", str(o.rate), "-warm", f"{REHEARSAL + CALM + 30}s", "-for", f"{o.seconds + 20}s",
                   log=lambda line: started.append(line))
-        while not any(line.startswith("measuring") for line in started):
-            assert bed.phones.poll() is None, started
-            time.sleep(0.5)
-        time.sleep(5)
+        wait_for("warm-up")
         accounts = sql("SELECT count(*) FROM users")
+        attackers(bed, REHEARSAL, o.attack)
+        before, ended = json.loads(summary.read_text()), time.time()
+        wait_for("measuring")
+        time.sleep(max(5, ended + CALM - time.time()))
         used, log, took = attackers(bed, o.seconds, o.attack)
         riders_saw = bed.results()
 
-        found = json.loads((pathlib.Path(bed.folder.name) / "attacks.json").read_text())
+        shares = [f"{100 * before.get(f'answered_right{{attack:{name}}}', {}).get('rate', 0):.1f} %" for name in ("random_ids", "login_flood", "code_flood", "same_place")]
+        print(f"\nThe rehearsal, right after the start: {', '.join(shares)} of the four kinds answered as they should be (not judged)")
+        found = json.loads(summary.read_text())
         print(f"\nThe attackers ({4 * o.attack} requests a second for {o.seconds} s, each connection from another address)")
         for name, what in (("random_ids", "made-up IDs of trips: no trip, and no hint whether one exists"), ("login_flood", "guessed passwords: nobody gets in"),
                            ("code_flood", "requests for codes: accepted or refused, never a mistake of ours"), ("same_place", "everybody at the same place: a price or 'too many', never a mistake of ours")):

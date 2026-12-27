@@ -61,6 +61,32 @@ public class ReadReplica {
     private record Mark(long atMs, long position) {
     }
 
+    /** Works out from the positions in the log up to which moment the copy has everything. For one thread only. */
+    static final class Progress {
+        static final long SAME_AS_BEFORE = -1;
+        static final long UNKNOWN = 0;
+        private final Deque<Mark> marks = new ArrayDeque<>();
+        private long last;
+
+        void mainHasWritten(long atMs, long position) {
+            marks.addLast(new Mark(atMs, position));
+            if (marks.size() > 120) {
+                marks.removeFirst();
+            }
+        }
+
+        /** @return the moment, {@link #SAME_AS_BEFORE} or {@link #UNKNOWN} */
+        long copyHasRead(long position) {
+            // After a crash, a copy opens again as soon as its files fit together. That can be before the point it had reached.
+            long complete = position < last ? UNKNOWN : SAME_AS_BEFORE;
+            last = position;
+            while (!marks.isEmpty() && marks.getFirst().position() <= position) {
+                complete = marks.removeFirst().atMs();
+            }
+            return complete;
+        }
+    }
+
     private final JdbcClient main;
     private final StringRedisTemplate redis;
     private final Settings settings;
@@ -69,7 +95,7 @@ public class ReadReplica {
     private final JdbcClient replica;
     private final MeterRegistry meters;
     /** Only touched by the one thread of {@link #look}. */
-    private final Deque<Mark> marks = new ArrayDeque<>();
+    private final Progress progress = new Progress();
     /** The copy has everything that was saved before this moment. 0: unknown. */
     private volatile long completeUntilMs;
     private boolean wasUsable = true;
@@ -207,17 +233,11 @@ public class ReadReplica {
         boolean usable = false;
         try {
             long now = System.currentTimeMillis();
-            marks.addLast(new Mark(now, main.sql("SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0')").query(Long.class).single()));
-            if (marks.size() > 120) {
-                marks.removeFirst();
-            }
+            progress.mainHasWritten(now, main.sql("SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0')").query(Long.class).single());
             // NULL when it is no copy at all but a main database: then it has nothing to say here.
             Long read = replica.sql("SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(), '0/0')").query(Long.class).optional().orElse(null);
-            long complete = 0;
-            while (read != null && !marks.isEmpty() && marks.getFirst().position() <= read) {
-                complete = marks.removeFirst().atMs();
-            }
-            if (complete != 0) {
+            long complete = read == null ? Progress.SAME_AS_BEFORE : progress.copyHasRead(read);
+            if (complete != Progress.SAME_AS_BEFORE) {
                 completeUntilMs = complete;
             }
             usable = isUsable();

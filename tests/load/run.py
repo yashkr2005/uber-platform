@@ -3,6 +3,7 @@
 
   make load-test                               5 bookings a second with 200 drivers and 400 riders
   make load-test RATE=20 DRIVERS=600 RIDERS=1200
+  make load-test RATE=10 WARM=600              ten minutes of rides before measuring: a program that has been running for a while
   make load-test SOCKETS=4000                  so many phones are connected; what does each one cost?
   make load-test PROFILE=yes                   what does core-platform use its CPU time for?
   make load-test TRACES=yes                    with a trace of every request sent to Jaeger: what does that cost?
