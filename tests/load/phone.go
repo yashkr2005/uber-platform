@@ -223,8 +223,15 @@ func (p *phone) once(method, path string, content []byte, headers []string) answ
 // server wants to be asked again. Every request of
 // this test may be sent twice; that is part of what is tested. The first answer goes into the
 // statistics, the repetitions are counted on their own.
+//
+// The longest pause is 8 s for somebody who has tapped and waits, and 30 s for what the app does by
+// itself, as docs/DESIGN.md says. With 8 s for everything, thousands of phones without an answer were
+// more than the computer could even refuse, and they kept it from ever getting better.
 func (p *phone) insist(ctx context.Context, name, method, path string, body any, headers ...string) answer {
-	pause, maybe := 500*time.Millisecond, false
+	pause, longest, maybe := 500*time.Millisecond, 8*time.Second, false
+	if name == "go online" || name == "what is going on" {
+		longest = longestPause
+	}
 	for try := 0; ; try++ {
 		a := p.call(method, path, body, headers...)
 		switch a.what() {
@@ -245,7 +252,7 @@ func (p *phone) insist(ctx context.Context, name, method, path string, body any,
 		if !sleep(ctx, max(pause/2, a.later)+mrand.N(pause)) { // not all at the same moment
 			return a
 		}
-		pause = min(2*pause, 8*time.Second)
+		pause = min(2*pause, longest)
 	}
 }
 
@@ -291,24 +298,28 @@ type message struct {
 	Lng     float64 `json:"lng"`
 }
 
+// Between two tries to open a socket the app waits a random time: up to 1 s, then up to twice as
+// long after each failure, and in the end up to this (docs/DESIGN.md, "A pod stops").
+const longestPause = 30 * time.Second
+
 // keepSocket holds the phone's socket open until the test ends, and opens it again whenever
 // it is lost, as the app does.
 func (p *phone) keepSocket(ctx context.Context) {
-	pause := 250 * time.Millisecond
+	pause := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
 		conn, in, err := p.open(ctx)
 		if err != nil {
 			p.stats.answered("open socket", answer{err: err, status: refusal(err)})
-			if !sleep(ctx, pause/2+mrand.N(pause)) {
+			if !sleep(ctx, mrand.N(pause)) {
 				return
 			}
-			pause = min(2*pause, 8*time.Second)
+			pause = min(2*pause, longestPause)
 			continue
 		}
 		p.stats.took("open socket", time.Since(start))
 		p.stats.sockets.Add(1)
-		pause = 250 * time.Millisecond
+		pause = time.Second
 		p.socketMu.Lock()
 		p.socket = conn
 		p.socketMu.Unlock()
@@ -320,7 +331,7 @@ func (p *phone) keepSocket(ctx context.Context) {
 		conn.Close()
 		if ctx.Err() == nil {
 			p.stats.count("socket lost: " + why)
-			sleep(ctx, wait+mrand.N(500*time.Millisecond))
+			sleep(ctx, wait+mrand.N(time.Second))
 		}
 	}
 }

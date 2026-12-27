@@ -169,6 +169,7 @@ class Testbed:
         ready.unlink(missing_ok=True)
         command = ["docker", "run", "--rm", "--name", "uber-load-phones", "--network", "uber-platform_public", "--cap-add", "NET_ADMIN", "--sysctl", "net.ipv4.ip_nonlocal_bind=1",
                    "--sysctl", "net.ipv4.conf.all.arp_announce=2",   # asks for Envoy with its own address, not with that of a phone
+                   "--cpu-shares", "8192",   # real phones do not share a computer with the platform
                    "--ulimit", "nofile=100000:100000", "-e", "AUTH_JWT_PRIVATE_KEY", "-v", "uber-go:/go:ro", "-v", "uber-platform_tls_public:/tls:ro", "-v", f"{self.folder.name}:/out",
                    ALPINE, "sh", "-c", f'ip route add local {where} dev lo && until [ -f /out/go ]; do sleep 0.1; done; exec /go/load {test} -addresses {where} -out /out/results.json "$@"', "load", *options]
         self.phones = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,

@@ -592,7 +592,7 @@ Closing every socket at once would make up to 20,000 apps reconnect in the same 
 - If the time left is too short for that speed, the turns come closer together. No socket is cut off without a word.
 - **Measured:** one of two gateways with 3,000 sockets stopped, through the real Envoy: all 3,000 were back on the other pod within about 8 s, none refused, and every position sent on the way was acknowledged. Opening a new socket took 0.05 s (median); when everybody moved at once, 2.4 s. The 2,700 apps that knew the message always had a socket; 300 that did not were without one for at most 0.4 s.
 
-**What an app must do when the connection is lost without a message** (tunnel, crashed pod): wait a random time between 0 and 1 s and try again; after each failure double the limit, up to 30 s. The randomness matters: without it all apps of a crashed pod come back in the same second, again and again. After `4001` get a new access token first; after `4002` do not reconnect.
+**What an app must do when the connection is lost without a message** (tunnel, crashed pod): wait a random time between 0 and 1 s and try again; after each failure double the limit, up to 30 s. The randomness matters: without it all apps of a crashed pod come back in the same second, again and again. After `4001` get a new access token first; after `4002` do not reconnect. The same pauses are right for requests that the app makes by itself (go online, what is going on). Only while somebody has tapped and is waiting is the longest one 8 s. The 30 s matter: in a test with 10,000 phones, all of them asked again at least every 8 s, and a busy machine could not even refuse that many.
 
 ### Calls from core-platform (`internal/rpc`, gRPC on 9090)
 

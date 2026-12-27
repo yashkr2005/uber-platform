@@ -138,6 +138,7 @@ services:
       OTLP_TRACES_ADDR: jaeger:4317
       WS_MAX_CONNECTIONS: ${GATEWAY_SOCKETS:-4000}   # they must fit into the memory below: 52 KB each and 48 MB for itself, or it does not start
     volumes: ["tls_location_gateway:/tls:ro"]
+    cpu_shares: 4096
     stop_grace_period: 45s              # sends the phones to other pods first (5 s + 30 s), then the last positions to Kafka
     mem_limit: ${GATEWAY_MEMORY:-256m}
     memswap_limit: ${GATEWAY_MEMORY:-256m}
@@ -146,26 +147,31 @@ services:
   # ---------------------------------------------------------------------------
   # The door
   # ---------------------------------------------------------------------------
+  # cpu_shares: who goes first while there is not enough CPU for everybody (else it changes nothing; by
+  # default 1024). First come those that others wait for and that do little work themselves. core-platform
+  # comes after them, because it is the one that can refuse work in time (RequestLimit). Without this,
+  # a Java program that has just started took the CPU from Envoy and Redis, and their connections broke off.
   envoy:
     <<: *service
+    cpu_shares: 4096
     command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]   # admin page: for this container itself only
     # On a server: PUBLIC_ADDRESS=0.0.0.0 PUBLIC_PORT=443. On a laptop it stays on the laptop.
     ports: !override ["${PUBLIC_ADDRESS:-127.0.0.1}:${PUBLIC_PORT:-8443}:8443"]
     mem_limit: ${ENVOY_MEMORY:-512m}
     memswap_limit: ${ENVOY_MEMORY:-512m}
     networks: !override [public, edge, limits, monitoring]
-  ratelimit: { <<: *service, mem_limit: 64m, networks: !override [limits] }
-  redis-ratelimit: { <<: *service, mem_limit: 96m, networks: !override [limits] }
+  ratelimit: { <<: *service, cpu_shares: 4096, mem_limit: 64m, networks: !override [limits] }
+  redis-ratelimit: { <<: *service, cpu_shares: 4096, mem_limit: 96m, networks: !override [limits] }
   redis-ratelimit-exporter: { <<: *service, networks: !override [limits, monitoring] }
 
   # ---------------------------------------------------------------------------
   # What keeps the data: no ports
   # ---------------------------------------------------------------------------
-  postgres: { <<: *service, ports: !reset [], mem_limit: 768m, memswap_limit: 768m, networks: !override [data] }
-  postgres-replica: { <<: *service, networks: !override [data] }
-  postgres-backup: { <<: *service, networks: !override [data] }
-  pgbouncer: { <<: *service, ports: !reset [], mem_limit: 64m, networks: !override [data] }
-  redis: { <<: *service, ports: !reset [], mem_limit: 640m, memswap_limit: 640m, networks: !override [data] }
+  postgres: { <<: *service, cpu_shares: 2048, ports: !reset [], mem_limit: 768m, memswap_limit: 768m, networks: !override [data] }
+  postgres-replica: { <<: *service, cpu_shares: 512, networks: !override [data] }
+  postgres-backup: { <<: *service, cpu_shares: 512, networks: !override [data] }
+  pgbouncer: { <<: *service, cpu_shares: 4096, ports: !reset [], mem_limit: 64m, networks: !override [data] }
+  redis: { <<: *service, cpu_shares: 4096, ports: !reset [], mem_limit: 640m, memswap_limit: 640m, networks: !override [data] }
   kafka: { <<: *service, ports: !reset [], mem_limit: 1g, memswap_limit: 1g, networks: !override [data] }
   kafka-init: { networks: !override [data] }
   db-roles: { networks: !override [data] }
@@ -178,14 +184,14 @@ services:
   pgbouncer-exporter: { <<: *service, networks: !override [data, monitoring] }
   redis-exporter: { <<: *service, networks: !override [data, monitoring] }
   kafka-exporter: { <<: *service, networks: !override [data, monitoring] }
-  jaeger: { <<: *service, ports: !reset [], mem_limit: 256m, networks: !override [monitoring] }
-  prometheus: { <<: *service, ports: !reset [], networks: !override [monitoring] }
+  jaeger: { <<: *service, cpu_shares: 256, ports: !reset [], mem_limit: 256m, networks: !override [monitoring] }
+  prometheus: { <<: *service, cpu_shares: 512, ports: !reset [], networks: !override [monitoring] }
   alertmanager:
     <<: *service
     ports: !reset []
     environment: { STAND_INS: "${STAND_INS:-no}" }
     networks: !override [monitoring, internet]
-  grafana: { <<: *service, networks: !override [monitoring, public] }
+  grafana: { <<: *service, cpu_shares: 256, networks: !override [monitoring, public] }
 
   # ---------------------------------------------------------------------------
   # Stand-ins, only with STAND_INS=yes

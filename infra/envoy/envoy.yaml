@@ -861,7 +861,9 @@ static_resources:
     - name: location_gateway
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
-      connect_timeout: 1s
+      # Includes the encryption. Together with max_pending_requests below: a gateway that manages
+      # 85 new sockets a second finishes every one that Envoy has begun.
+      connect_timeout: 3s
       # For WebSockets "requests in flight" = open sockets, so this sends a new
       # driver to the gateway pod holding fewer sockets. Round robin would keep
       # sending half of them to a pod that is already full while a freshly
@@ -898,7 +900,11 @@ static_resources:
           - priority: DEFAULT
             max_connections: 50000      # one connection per WebSocket
             max_requests: 50000
-            max_pending_requests: 4096  # sockets waiting to connect (e.g. after a pod restart)
+            # Sockets that are just being opened. Whoever comes on top is refused at once and tries again a
+            # little later, which costs almost nothing. It was 4096, with 1 s of patience: when 10,000 phones
+            # came at once to a busy machine, a third of all openings was given up half done, the phones
+            # tried again, and after seven minutes there were still only 3,900 connected.
+            max_pending_requests: 256
             # At most this many handshakes are being retried at once (Envoy's
             # default is 3, too few when a pod with thousands of sockets leaves).
             retry_budget:
