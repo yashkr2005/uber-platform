@@ -56,7 +56,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		"LOG_LEVEL": "debug", "DRAIN_DELAY": "0s", "SHUTDOWN_TIMEOUT": "2m",
 		"JWKS_URL": "https://auth.example/jwks", "JWT_ISSUER": "iss", "JWT_AUDIENCE": "aud", "WS_MAX_CONNECTIONS": "500", "WS_RECONNECTS_PER_SECOND": "50",
 		"REDIS_ADDR": "10.0.0.5:6380", "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "30s",
-		"KAFKA_BROKERS": "k1:9092, k2:9093", "GRPC_PORT": "9091", "GATEWAY_GRPC_TOKEN": strings.Repeat("k", 32),
+		"KAFKA_BROKERS": "k1:9092, k2:9093", "GRPC_PORT": "9091", "GATEWAY_GRPC_TOKEN": strings.Repeat("k", 32), "OTLP_TRACES_ADDR": "jaeger:4317",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 || cfg.ReconnectsPerSec != 50 ||
 		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second ||
 		cfg.GRPCPort != 9091 || cfg.GRPCToken.Reveal() != strings.Repeat("k", 32) ||
-		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) {
+		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) || cfg.TracesAddr != "jaeger:4317" {
 		t.Fatalf("got %+v", cfg)
 	}
 }
@@ -110,6 +110,7 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 		"Redis without a port":    {"REDIS_ADDR": "redis"},
 		"Redis port out of range": {"REDIS_ADDR": "redis:70000"},
 		"Redis as a URL":          {"REDIS_ADDR": "redis://redis:6379"},
+		"traces to a URL":         {"OTLP_TRACES_ADDR": "http://jaeger:4317"},
 		"Kafka without a port":    {"KAFKA_BROKERS": "kafka-1:9092,kafka-2"},
 		"Kafka list with a gap":   {"KAFKA_BROKERS": "kafka-1:9092,,kafka-2:9092"},
 		"advertise without host":  {"GRPC_ADVERTISE_ADDR": ":9090"},

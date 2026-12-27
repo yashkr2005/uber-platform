@@ -178,7 +178,7 @@ func (p *Producer) flush() {
 }
 
 // record is what consumers read: JSON, with the field names of the Redis
-// hash driver:loc. A driver ID with positions is personal data: nothing else
+// hash driver:loc, and impact_g, which is only here. A driver ID with positions is personal data: nothing else
 // about the driver belongs in here.
 type record struct {
 	DriverID  string   `json:"driver_id"`
@@ -190,6 +190,7 @@ type record struct {
 	Heading   *float64 `json:"heading,omitempty"`
 	SpeedMps  *float64 `json:"speed_mps,omitempty"`
 	AccuracyM *float64 `json:"accuracy_m,omitempty"`
+	ImpactG   *float64 `json:"impact_g,omitempty"`
 }
 
 // send hands one batch to Kafka and waits for its answer, as long as Kafka
@@ -200,7 +201,7 @@ func (p *Producer) send(batch []item) {
 		pos := &batch[i].pos
 		value, _ := json.Marshal(record{DriverID: pos.DriverID, CityID: pos.CityID, H3: pos.Cell,
 			Lat: pos.Lat, Lng: pos.Lng, SeenMs: pos.SeenMs,
-			Heading: pos.Heading, SpeedMps: pos.SpeedMps, AccuracyM: pos.AccuracyM}) // finite numbers only: cannot fail
+			Heading: pos.Heading, SpeedMps: pos.SpeedMps, AccuracyM: pos.AccuracyM, ImpactG: pos.ImpactG}) // finite numbers only: cannot fail
 		records[i] = &kgo.Record{Topic: p.topic, Key: []byte(pos.DriverID), Value: value,
 			Timestamp: time.UnixMilli(pos.SeenMs)}
 	}

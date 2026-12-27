@@ -192,7 +192,7 @@ enum CancelledBy {
   CANCELLED_BY_SYSTEM = 3;
 }
 
-// Safety check-in: "Is everything OK?" shown to rider and driver.
+// Safety check-in: "Is everything all right?" Only for the rider: it may be the driver who is the danger.
 message RideCheckAlert {
   RideCheckReason reason = 1;
 }
@@ -203,6 +203,10 @@ enum RideCheckReason {
   RIDE_CHECK_REASON_LONG_STOP = 1;
   // The car is far off the expected route.
   RIDE_CHECK_REASON_ROUTE_DEVIATION = 2;
+  // A hard impact, and the car does not go on.
+  RIDE_CHECK_REASON_POSSIBLE_CRASH = 3;
+  // The driver's phone has said nothing for a while.
+  RIDE_CHECK_REASON_DRIVER_SILENT = 4;
 }
 
 // --- SyncTripTracking --------------------------------------------------------

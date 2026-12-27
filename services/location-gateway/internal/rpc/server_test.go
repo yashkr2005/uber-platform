@@ -9,12 +9,14 @@ import (
 	"math"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,6 +30,7 @@ import (
 	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracing"
 )
 
 const (
@@ -111,6 +114,8 @@ type env struct {
 	sockets  *fakeSockets
 	tracking *fakeTracking
 	logs     *syncBuffer
+	spans    *tracetest.InMemoryExporter
+	tracer   *tracing.Tracer
 	served   chan error
 
 	mu      sync.Mutex
@@ -125,9 +130,10 @@ func (e *env) counted() string {
 
 func setup(t *testing.T) *env {
 	t.Helper()
-	e := &env{sockets: &fakeSockets{}, tracking: &fakeTracking{}, logs: &syncBuffer{}, served: make(chan error, 1)}
+	e := &env{sockets: &fakeSockets{}, tracking: &fakeTracking{}, logs: &syncBuffer{}, spans: tracetest.NewInMemoryExporter(), served: make(chan error, 1)}
+	e.tracer = tracing.To(e.spans, "gw", "gw-1")
 	e.srv = New(Options{Token: token, Pod: "gw-1", Log: logging.New(e.logs, "gw", "gw-1", slog.LevelDebug),
-		Sockets: e.sockets, Tracking: e.tracking, Count: func(method, result string) {
+		Sockets: e.sockets, Tracking: e.tracking, Tracer: e.tracer, Count: func(method, result string) {
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			e.results = append(e.results, method+"="+result)
@@ -196,6 +202,45 @@ func TestEveryCallNeedsTheToken(t *testing.T) {
 	}
 	if got := e.counted(); strings.Count(got, "=UNAUTHENTICATED") != 28 {
 		t.Fatalf("counted %s", got)
+	}
+}
+
+// core-platform names the trace of the ride; our part of the work goes into it.
+func TestACallIsAPartOfTheRidesTrace(t *testing.T) {
+	e := setup(t)
+	const traceID = "0af7651916cd43dd8448eb211c80319c"
+	traced := func(ctx context.Context) context.Context {
+		return metadata.AppendToOutgoingContext(ctx, "traceparent", "00-"+traceID+"-b7ad6b7169203331-01")
+	}
+	if _, err := e.client.PushRideOffer(traced(authed(t, 5*time.Second)), anOffer(time.Now().Add(15*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.client.PushRideOffer(traced(authed(t, 5*time.Second)), &dispatchv1.PushRideOfferRequest{TripId: "+919876543210"}); err == nil {
+		t.Fatal("an offer without anything was taken")
+	}
+	if _, err := e.client.PushRideOffer(traced(context.Background()), anOffer(time.Now().Add(15*time.Second))); err == nil {
+		t.Fatal("no token")
+	}
+	if _, err := e.client.PushRideOffer(authed(t, 5*time.Second), anOffer(time.Now().Add(15*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(e.logs.String(), `"trace_id":"`+traceID+`"`); n != 2 {
+		t.Errorf("trace_id in %d log lines: %s", n, e.logs.String())
+	}
+	if err := e.tracer.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, s := range e.spans.GetSpans() {
+		line := s.Name + " " + s.SpanContext.TraceID().String()
+		for _, a := range s.Attributes {
+			line += " " + string(a.Key) + "=" + a.Value.AsString()
+		}
+		got = append(got, line)
+	}
+	want := []string{"PushRideOffer " + traceID + " result=DELIVERED trip_id=" + tripID, "PushRideOffer " + traceID + " result=INVALID_ARGUMENT"}
+	if !slices.Equal(got, want) {
+		t.Errorf("spans\n%q, want (nothing for a caller without the token, and no number)\n%q", got, want)
 	}
 }
 

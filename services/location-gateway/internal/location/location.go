@@ -26,6 +26,7 @@ type Ping struct {
 	Heading   *float64 // degrees from north, when the phone knows it
 	SpeedMps  *float64
 	AccuracyM *float64
+	ImpactG   *float64 // the hardest since the last position, if there was one; for the safety check, not kept in Redis
 }
 
 // Position is an accepted Ping, exactly as Redis stored it.
@@ -50,7 +51,7 @@ func Cell(lat, lng float64) (string, error) {
 // cell again gets the same one, also right on a border.
 func round6(degrees float64) float64 { return math.Round(degrees*1e6) / 1e6 }
 
-// round1 rounds heading, speed and accuracy to 1 decimal.
+// round1 rounds heading, speed, accuracy and impact to 1 decimal.
 func round1(v *float64) *float64 {
 	if v == nil {
 		return nil

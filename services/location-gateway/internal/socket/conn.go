@@ -456,7 +456,7 @@ func (c *conn) handle(msg []byte) {
 // position itself is never logged.
 func (c *conn) store(m inbound) {
 	err := c.hub.opt.Sink.Publish(c.hub.ctx, location.Ping{DriverID: c.claims.UserID, CityID: c.claims.CityID,
-		Lat: *m.Lat, Lng: *m.Lng, Heading: m.Heading, SpeedMps: m.SpeedMps, AccuracyM: m.AccuracyM})
+		Lat: *m.Lat, Lng: *m.Lng, Heading: m.Heading, SpeedMps: m.SpeedMps, AccuracyM: m.AccuracyM, ImpactG: m.ImpactG})
 	var impossible location.ImpossibleMove
 	switch {
 	case err == nil:

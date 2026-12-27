@@ -76,6 +76,9 @@ type Config struct {
 	// drivers still look online, against one Redis write per socket per
 	// renewal.
 	RegistryTTL time.Duration
+
+	// TracesAddr is where spans go (host:port, OTLP over gRPC). Empty: nowhere.
+	TracesAddr string
 }
 
 // Load reads the settings through getenv (os.Getenv in main, a map in tests).
@@ -100,6 +103,7 @@ func Load(getenv func(string) string) (Config, error) {
 		GRPCToken:        r.secret("GATEWAY_GRPC_TOKEN"),
 		AdvertiseAddr:    r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
 		RegistryTTL:      r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
+		TracesAddr:       r.hostPort("OTLP_TRACES_ADDR", ""),
 	}
 	if full := time.Duration(cfg.MaxConnections) * time.Second / time.Duration(cfg.ReconnectsPerSec); full+socket.ShutdownReserve > cfg.ShutdownTimeout {
 		r.fail("SHUTDOWN_TIMEOUT (%s) is too short: %d sockets at WS_RECONNECTS_PER_SECOND=%d need %s and %s for the last ones",

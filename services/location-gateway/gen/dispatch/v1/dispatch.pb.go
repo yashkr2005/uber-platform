@@ -161,6 +161,10 @@ const (
 	RideCheckReason_RIDE_CHECK_REASON_LONG_STOP RideCheckReason = 1
 	// The car is far off the expected route.
 	RideCheckReason_RIDE_CHECK_REASON_ROUTE_DEVIATION RideCheckReason = 2
+	// A hard impact, and the car does not go on.
+	RideCheckReason_RIDE_CHECK_REASON_POSSIBLE_CRASH RideCheckReason = 3
+	// The driver's phone has said nothing for a while.
+	RideCheckReason_RIDE_CHECK_REASON_DRIVER_SILENT RideCheckReason = 4
 )
 
 // Enum value maps for RideCheckReason.
@@ -169,11 +173,15 @@ var (
 		0: "RIDE_CHECK_REASON_UNSPECIFIED",
 		1: "RIDE_CHECK_REASON_LONG_STOP",
 		2: "RIDE_CHECK_REASON_ROUTE_DEVIATION",
+		3: "RIDE_CHECK_REASON_POSSIBLE_CRASH",
+		4: "RIDE_CHECK_REASON_DRIVER_SILENT",
 	}
 	RideCheckReason_value = map[string]int32{
 		"RIDE_CHECK_REASON_UNSPECIFIED":     0,
 		"RIDE_CHECK_REASON_LONG_STOP":       1,
 		"RIDE_CHECK_REASON_ROUTE_DEVIATION": 2,
+		"RIDE_CHECK_REASON_POSSIBLE_CRASH":  3,
+		"RIDE_CHECK_REASON_DRIVER_SILENT":   4,
 	}
 )
 
@@ -1021,7 +1029,7 @@ func (x *PaymentUpdated) GetCurrency() string {
 	return ""
 }
 
-// Safety check-in: "Is everything OK?" shown to rider and driver.
+// Safety check-in: "Is everything all right?" Only for the rider: it may be the driver who is the danger.
 type RideCheckAlert struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Reason        RideCheckReason        `protobuf:"varint,1,opt,name=reason,proto3,enum=dispatch.v1.RideCheckReason" json:"reason,omitempty"`
@@ -1401,11 +1409,13 @@ const file_dispatch_v1_dispatch_proto_rawDesc = "" +
 	"\x18CANCELLED_BY_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12CANCELLED_BY_RIDER\x10\x01\x12\x17\n" +
 	"\x13CANCELLED_BY_DRIVER\x10\x02\x12\x17\n" +
-	"\x13CANCELLED_BY_SYSTEM\x10\x03*|\n" +
+	"\x13CANCELLED_BY_SYSTEM\x10\x03*\xc7\x01\n" +
 	"\x0fRideCheckReason\x12!\n" +
 	"\x1dRIDE_CHECK_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bRIDE_CHECK_REASON_LONG_STOP\x10\x01\x12%\n" +
-	"!RIDE_CHECK_REASON_ROUTE_DEVIATION\x10\x022\xf8\x02\n" +
+	"!RIDE_CHECK_REASON_ROUTE_DEVIATION\x10\x02\x12$\n" +
+	" RIDE_CHECK_REASON_POSSIBLE_CRASH\x10\x03\x12#\n" +
+	"\x1fRIDE_CHECK_REASON_DRIVER_SILENT\x10\x042\xf8\x02\n" +
 	"\x16LocationGatewayService\x12V\n" +
 	"\rPushRideOffer\x12!.dispatch.v1.PushRideOfferRequest\x1a\".dispatch.v1.PushRideOfferResponse\x12V\n" +
 	"\rPushTripEvent\x12!.dispatch.v1.PushTripEventRequest\x1a\".dispatch.v1.PushTripEventResponse\x12_\n" +

@@ -180,7 +180,7 @@ func TestAPingStoresThePositionAndTheCell(t *testing.T) {
 	before := time.Now().Add(-time.Second)
 	e.online("d1")
 	err := e.Publish(ctx, Ping{DriverID: "d1", CityID: e.city, Lat: 12.97160049, Lng: lng0,
-		Heading: ptr(90), SpeedMps: ptr(8.33), AccuracyM: ptr(5)})
+		Heading: ptr(90), SpeedMps: ptr(8.33), AccuracyM: ptr(5), ImpactG: ptr(6.24)}) // the impact is not for Redis
 	if err != nil {
 		t.Fatal(err)
 	}

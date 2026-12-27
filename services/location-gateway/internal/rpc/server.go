@@ -35,6 +35,7 @@ import (
 	dispatchv1 "github.com/yashkr2005/uber-platform/services/location-gateway/gen/dispatch/v1"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracing"
 )
 
 const (
@@ -63,6 +64,7 @@ type Options struct {
 	Log      *slog.Logger
 	Sockets  Sockets
 	Tracking Tracking
+	Tracer   *tracing.Tracer
 	Count    func(method, result string)
 }
 
@@ -123,6 +125,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // around runs every call: token, time limit, panics, metrics, one log line.
 func (s *Server) around(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 	start, method := time.Now(), path.Base(info.FullMethod)
+	traced := func(string, string, bool) {} // not for a caller without our token
 	defer func() {
 		if p := recover(); p != nil { // gRPC would let it end the process, and with it every socket
 			s.opt.Log.Error("grpc_panicked", "method", method,
@@ -131,9 +134,13 @@ func (s *Server) around(ctx context.Context, req any, info *grpc.UnaryServerInfo
 		}
 		result := resultOf(resp, err)
 		s.opt.Count(method, result)
+		traced(result, tripOf(req), err != nil)
 		if status.Code(err) != codes.Unauthenticated {
-			s.opt.Log.Info("grpc_call_completed", append(idsOf(req), "method", method, "result", result,
-				"duration_ms", time.Since(start).Milliseconds())...)
+			fields := append(idsOf(req), "method", method, "result", result, "duration_ms", time.Since(start).Milliseconds())
+			if id := tracing.ID(ctx); id != "" {
+				fields = append(fields, "trace_id", id)
+			}
+			s.opt.Log.Info("grpc_call_completed", fields...)
 		}
 	}()
 	if !s.authorized(ctx) {
@@ -146,9 +153,10 @@ func (s *Server) around(ctx context.Context, req any, info *grpc.UnaryServerInfo
 		}
 		return nil, status.Error(codes.Unauthenticated, "a valid service token is required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, maxCall)
+	ctx, traced = s.opt.Tracer.Call(ctx, method)
+	limited, cancel := context.WithTimeout(ctx, maxCall)
 	defer cancel()
-	return handler(ctx, req)
+	return handler(limited, req)
 }
 
 // authorized compares hashes, so the time it takes tells a caller neither the
@@ -268,6 +276,14 @@ var errorNames = map[codes.Code]string{
 	codes.Unauthenticated: "UNAUTHENTICATED", codes.InvalidArgument: "INVALID_ARGUMENT",
 	codes.FailedPrecondition: "FAILED_PRECONDITION", codes.DeadlineExceeded: "DEADLINE_EXCEEDED",
 	codes.Canceled: "CANCELLED", codes.Unavailable: "UNAVAILABLE", codes.Internal: "INTERNAL",
+}
+
+// tripOf is for the trace. Like in the log, only what has the form of an ID.
+func tripOf(req any) string {
+	if r, ok := req.(interface{ GetTripId() string }); ok && uuid.MatchString(r.GetTripId()) {
+		return r.GetTripId()
+	}
+	return ""
 }
 
 // idsOf returns the log attributes that say which trip and user a call was

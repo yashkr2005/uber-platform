@@ -14,10 +14,14 @@ import (
 // and may carry a "seq" number, which the answer repeats so the app can
 // match them:
 //
-//	app → gateway   {"type":"location","seq":7,"lat":12.9716,"lng":77.5946,"heading":90,"speed_mps":8.3,"accuracy_m":5}
+//	app → gateway   {"type":"location","seq":7,"lat":12.9716,"lng":77.5946,"heading":90,"speed_mps":8.3,"accuracy_m":5,"impact_g":6.2}
 //	gateway → app   {"type":"ack","seq":7}
 //	gateway → app   {"type":"error","seq":7,"code":"INVALID_LOCATION","message":"lat must be between -90 and 90"}
 //	gateway → app   {"type":"reconnect","in_ms":7300}   this pod stops: see Hub.Shutdown
+//
+// impact_g is only sent after a hard one: the hardest the phone has felt since the last
+// position that was acknowledged, in multiples of gravity. core-platform decides whether
+// it was a crash or a pothole.
 type inbound struct {
 	Type      string   `json:"type"`
 	Seq       uint64   `json:"seq"`
@@ -26,6 +30,7 @@ type inbound struct {
 	Heading   *float64 `json:"heading"`
 	SpeedMps  *float64 `json:"speed_mps"`
 	AccuracyM *float64 `json:"accuracy_m"`
+	ImpactG   *float64 `json:"impact_g"`
 }
 
 type reply struct {
@@ -79,6 +84,8 @@ func checkLocation(m inbound) string {
 		return fmt.Sprintf("speed_mps must be between 0 and %d", maxSpeedMps)
 	case m.AccuracyM != nil && (!finite(*m.AccuracyM) || *m.AccuracyM < 0 || *m.AccuracyM > 10_000):
 		return "accuracy_m must be between 0 and 10000"
+	case m.ImpactG != nil && (!finite(*m.ImpactG) || *m.ImpactG < 0 || *m.ImpactG > 1000):
+		return "impact_g must be between 0 and 1000"
 	}
 	return ""
 }

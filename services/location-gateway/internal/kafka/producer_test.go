@@ -197,7 +197,7 @@ func ptr(f float64) *float64 { return &f }
 
 func at(driver string, seenMs int64) location.Position {
 	return location.Position{Ping: location.Ping{DriverID: driver, CityID: "BLR", Lat: 12.9716, Lng: 77.5946,
-		Heading: ptr(90), SpeedMps: ptr(8.3), AccuracyM: ptr(5)}, Cell: "8860145b49fffff", SeenMs: seenMs}
+		Heading: ptr(90), SpeedMps: ptr(8.3), AccuracyM: ptr(5), ImpactG: ptr(6.2)}, Cell: "8860145b49fffff", SeenMs: seenMs}
 }
 
 // --- what consumers get -----------------------------------------------------------
@@ -206,7 +206,7 @@ func TestAPositionArrivesAsDocumented(t *testing.T) {
 	e := setup(t)
 	p := e.producer(nil)
 	seen := time.Now().UnixMilli()
-	// The sample that core-platform's test of surge pricing reads.
+	// The sample that core-platform's tests of surge pricing and of the safety check read.
 	sample, err := os.ReadFile("../../../../api/testdata/driver-location.json")
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +214,7 @@ func TestAPositionArrivesAsDocumented(t *testing.T) {
 	const d1 = "0198c0de-0000-7000-8000-000000000001"
 	p.Add(at(d1, seen))
 	bare := at("d2", seen+1)
-	bare.Heading, bare.SpeedMps, bare.AccuracyM = nil, nil, nil // the phone does not know them
+	bare.Heading, bare.SpeedMps, bare.AccuracyM, bare.ImpactG = nil, nil, nil, nil // the phone does not know them
 	p.Add(bare)
 	closeWithin(p, 10*time.Second)
 

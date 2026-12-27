@@ -27,6 +27,7 @@ import (
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/rpc"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/server"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/socket"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracing"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/tracking"
 )
 
@@ -124,12 +125,22 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		func() float64 { return float64(positions.Waiting()) })
 	stats.Gauge("gateway_kafka_behind_seconds", "How long the oldest position that Kafka has not confirmed has been waiting.",
 		func() float64 { return positions.Behind().Seconds() })
+	tracer, err := tracing.New(cfg.TracesAddr, cfg.ServiceName, cfg.PodName, log)
+	if err != nil {
+		log.Error("traces_config_invalid", "error", err)
+		return 1
+	}
+	defer func() { // after the last call was answered; whatever does not arrive in time is not worth waiting for
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = tracer.Close(ctx)
+	}()
 	srv := server.New(cfg, log, server.Options{
 		Routes:     func(mux *http.ServeMux) { mux.Handle("/ws/connect", hub) },
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer
 		Metrics:    stats.Handler(),
 		OnShutdown: hub.Shutdown, // move every app to another pod
-		GRPC: rpc.New(rpc.Options{Token: cfg.GRPCToken, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker,
+		GRPC: rpc.New(rpc.Options{Token: cfg.GRPCToken, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker, Tracer: tracer,
 			Count: stats.GRPCCall}),
 	})
 	if err := srv.Listen(); err != nil {

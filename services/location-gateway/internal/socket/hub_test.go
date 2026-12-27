@@ -313,6 +313,21 @@ func TestADriverSendsALocationAndGetsAnAck(t *testing.T) {
 	}
 }
 
+// The phone felt something hard: the safety check in core-platform has to hear of it.
+func TestAnImpactIsPassedOn(t *testing.T) {
+	e := setup(t, nil)
+	c := e.dial(t, "driver-token")
+	c.text(`{"type":"location","seq":1,"lat":12.9716,"lng":77.5946,"impact_g":6.2}`)
+	if r := c.reply(); r["type"] != "ack" {
+		t.Fatalf("reply %v", r)
+	}
+	e.sink.mu.Lock()
+	defer e.sink.mu.Unlock()
+	if len(e.sink.locs) != 1 || e.sink.locs[0].ImpactG == nil || *e.sink.locs[0].ImpactG != 6.2 {
+		t.Fatalf("sink got %+v", e.sink.locs)
+	}
+}
+
 func TestMessagesAreChecked(t *testing.T) {
 	e := setup(t, nil)
 	driver, rider := e.dial(t, "driver-token"), e.dial(t, "rider-token")
@@ -328,6 +343,8 @@ func TestMessagesAreChecked(t *testing.T) {
 		{`{"type":"location","seq":5,"lat":12.97}`, "INVALID_LOCATION"},
 		{`{"type":"location","seq":6,"lat":12.97,"lng":77.59,"speed_mps":400}`, "INVALID_LOCATION"},
 		{`{"type":"location","seq":7,"lat":12.97,"lng":77.59,"heading":360}`, "INVALID_LOCATION"},
+		{`{"type":"location","seq":9,"lat":12.97,"lng":77.59,"impact_g":-1}`, "INVALID_LOCATION"},
+		{`{"type":"location","seq":9,"lat":12.97,"lng":77.59,"impact_g":1001}`, "INVALID_LOCATION"},
 		{`not json`, "BAD_JSON"},
 		{`[1,2]`, "BAD_JSON"},
 		{`{"type":"teleport","seq":8}`, "UNKNOWN_TYPE"},

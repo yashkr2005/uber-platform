@@ -153,7 +153,7 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 		return errors.New("a position needs a driver and a city")
 	}
 	p.Lat, p.Lng = round6(p.Lat), round6(p.Lng)
-	p.Heading, p.SpeedMps, p.AccuracyM = round1(p.Heading), round1(p.SpeedMps), round1(p.AccuracyM)
+	p.Heading, p.SpeedMps, p.AccuracyM, p.ImpactG = round1(p.Heading), round1(p.SpeedMps), round1(p.AccuracyM), round1(p.ImpactG)
 	cell, err := Cell(p.Lat, p.Lng)
 	if err != nil {
 		return err
