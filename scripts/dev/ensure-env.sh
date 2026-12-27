@@ -68,4 +68,7 @@ for user in ADMIN CORE GATEWAY MONITOR LIMITS; do
   add "REDIS_PASSWORD_$user" "$(openssl rand -hex 24)"
 done
 
+# Day 25: the login of the backups (infra/postgres/backup.sh).
+add BACKUP_DB_PASSWORD "$(openssl rand -hex 24)"
+
 chmod 600 "$ENV_FILE"

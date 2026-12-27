@@ -40,7 +40,7 @@ class OwnMigrationsIT extends IntegrationTest {
             database.migrate();   // a second time changes nothing
 
             JdbcClient jdbc = JdbcClient.create(app);
-            assertThat(jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single()).isGreaterThanOrEqualTo(8);
+            assertThat(jdbc.sql("SELECT count(*) FROM flyway_schema_history WHERE success").query(Integer.class).single()).isGreaterThanOrEqualTo(9);
             jdbc.sql("SELECT ensure_trip_partitions()").query(Integer.class).single();   // the one thing about tables it may do
             for (String no : new String[]{"DROP TABLE users", "ALTER TABLE ledger_entries DISABLE TRIGGER ALL", "UPDATE ledger_entries SET entry_id = entry_id", "DELETE FROM users",
                     "DELETE FROM admin_audit_log", "TRUNCATE trips", "CREATE TABLE mine (x int)", "DELETE FROM flyway_schema_history", "UPDATE key_fingerprints SET fingerprint = repeat('0', 64)",

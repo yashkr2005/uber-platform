@@ -49,9 +49,11 @@ type Config struct {
 	JWTIssuer   string
 	JWTAudience string
 	// MaxConnections caps the WebSockets one pod holds; above it the
-	// handshake gets 503 and Envoy's next attempt picks another pod. Size it
-	// from the measured memory per socket (see the README).
+	// handshake gets 503 and Envoy's next attempt picks another pod. They must
+	// fit into the pod's memory (see checkMemory).
 	MaxConnections int
+	// MemoryLimit is what the container may use, in bytes; 0: no limit.
+	MemoryLimit int64
 	// ReconnectsPerSec: how many apps per second a stopping pod sends to the
 	// other pods, which must take them on top of their own work. A full pod
 	// has to be empty within ShutdownTimeout.
@@ -124,6 +126,8 @@ func Load(getenv func(string) string) (Config, error) {
 		r.fail("SHUTDOWN_TIMEOUT (%s) is too short: %d sockets at WS_RECONNECTS_PER_SECOND=%d need %s and %s for the last ones",
 			cfg.ShutdownTimeout, cfg.MaxConnections, cfg.ReconnectsPerSec, full.Round(time.Second), socket.ShutdownReserve)
 	}
+	cfg.MemoryLimit = containerMemory()
+	r.checkMemory(cfg.MaxConnections, cfg.MemoryLimit)
 	ports := map[int]string{}
 	for _, p := range []struct {
 		name string
@@ -135,6 +139,37 @@ func Load(getenv func(string) string) (Config, error) {
 		ports[p.port] = p.name
 	}
 	return cfg, errors.Join(r.errs...)
+}
+
+// What a full pod needs, measured with 10,000 phones (make load-test).
+const (
+	memoryForItself = 48 << 20
+	memoryPerSocket = 48 << 10
+)
+
+// checkMemory refuses a limit of sockets that the container has no room for.
+// Linux kills a pod that wants more than its limit, and with it every socket it
+// holds; those phones go to the other pods, which then die of the same. A pod
+// that is full says so instead, and the next phone goes elsewhere.
+func (r *reader) checkMemory(sockets int, limit int64) {
+	if need := memoryForItself + int64(sockets)*memoryPerSocket; limit > 0 && need > limit {
+		r.fail("WS_MAX_CONNECTIONS=%d needs %d MB of memory and this container may use %d MB, enough for %d",
+			sockets, need>>20, limit>>20, max(0, (limit-memoryForItself)/memoryPerSocket))
+	}
+}
+
+// containerMemory asks Linux what this container may use (cgroup v2: Docker and
+// Kubernetes write the limit there). 0 without a limit and outside a container.
+var containerMemory = func() int64 {
+	text, err := os.ReadFile("/sys/fs/cgroup/memory.max")
+	if err != nil {
+		return 0
+	}
+	limit, err := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64)
+	if err != nil { // "max"
+		return 0
+	}
+	return limit
 }
 
 func hostname() string {

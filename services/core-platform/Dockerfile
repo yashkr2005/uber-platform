@@ -35,5 +35,7 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=3 \
 # Java is process 1 and gets the stop signal itself: it finishes running requests first (30 s,
 # so give it 45). Out of memory, it ends and is started again, instead of going on half dead.
 # (No heap dump: it would hold phone numbers and keys.)
-ENTRYPOINT ["java", "-XX:MaxRAMPercentage=60", "-XX:+UseG1GC", "-XX:+ExitOnOutOfMemoryError", "-cp", "core-platform.jar"]
+# Java needs much more than its heap: classes, compiled code, threads, network buffers. Each has a limit
+# here, so that all of them together fit into the container (mem_limit in docker-compose.prod.yml).
+ENTRYPOINT ["java", "-XX:MaxRAMPercentage=45", "-XX:ReservedCodeCacheSize=128m", "-XX:MaxDirectMemorySize=64m", "-XX:+UseG1GC", "-XX:+ExitOnOutOfMemoryError", "-cp", "core-platform.jar"]
 CMD ["com.uber.CorePlatformApplication"]

@@ -12,6 +12,10 @@ rule_files:
   - /etc/prometheus/alerts.yml
 
 alerting:
+  # Each alert carries the link to its runbook: docs/RUNBOOKS.md has a chapter with its name.
+  alert_relabel_configs:
+    - { source_labels: [alertname], action: lowercase, target_label: runbook }
+    - { source_labels: [runbook], target_label: runbook, replacement: "https://github.com/yashkr2005/uber-platform/blob/main/docs/RUNBOOKS.md#$1" }
   alertmanagers:
     - static_configs:
         - targets: ["alertmanager:9093"]

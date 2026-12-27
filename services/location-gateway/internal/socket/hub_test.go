@@ -40,6 +40,9 @@ const (
 type fakeVerifier map[string]auth.Claims
 
 func (f fakeVerifier) Verify(_ context.Context, token string) (auth.Claims, error) {
+	if token == "before-the-keys" {
+		return auth.Claims{}, auth.ErrNoKeys
+	}
 	if c, ok := f[token]; ok {
 		return c, nil
 	}
@@ -259,6 +262,7 @@ func TestTheHandshakeIsCheckedBeforeTheUpgrade(t *testing.T) {
 		{"no token", "GET", "", upgrade, 401, "UNAUTHENTICATED"},
 		{"not a Bearer token", "GET", "", with(map[string]string{"Authorization": "Basic ZHJpdmVyOnB3"}), 401, "UNAUTHENTICATED"},
 		{"bad token", "GET", "", with(map[string]string{"Authorization": "Bearer forged"}), 401, "UNAUTHENTICATED"},
+		{"a token, but no keys to check it with", "GET", "", with(map[string]string{"Authorization": "Bearer before-the-keys"}), 503, "DEPENDENCY_UNAVAILABLE"},
 		{"plain HTTP", "GET", "", map[string]string{"Authorization": "Bearer driver-token"}, 426, "WEBSOCKET_REQUIRED"},
 	}
 	for _, tc := range cases {

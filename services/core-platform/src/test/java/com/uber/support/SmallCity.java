@@ -62,7 +62,7 @@ public final class SmallCity {
         return new Routes(new RoutingProperties(URI.create("http://" + start().getHost() + ":" + osrm.getMappedPort(5000)),
                 timeout, 64, 1000, new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35), "BLR",
                 new RoutingProperties.Cache(Duration.ofNanos(1), 100, Duration.ofMinutes(5), Duration.ofMillis(50)),
-                new CircuitBreakers.Settings(50, 20, 10, Duration.ofSeconds(5), 3)), JsonMapper.builder().build(), redis.template(),
+                new CircuitBreakers.Settings(50, Duration.ofSeconds(5), 10, Duration.ofSeconds(5), 3)), JsonMapper.builder().build(), redis.template(),
                 new SimpleMeterRegistry());
     }
 

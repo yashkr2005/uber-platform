@@ -258,7 +258,7 @@ class RoutesTest {
         return new Routes(new RoutingProperties(URI.create("http://127.0.0.1:" + osrm.port()), Duration.ofMillis(200), maxConcurrent, 1000,
                 new RoutingProperties.Area(77.30, 12.70, 77.90, 13.35), "BLR",
                 new RoutingProperties.Cache(Duration.ofNanos(1), 100, Duration.ofMinutes(5), Duration.ofMillis(50)),
-                new CircuitBreakers.Settings(50, 20, 10, Duration.ofSeconds(1), 3)), JsonMapper.builder().build(), redis.template(), meters);
+                new CircuitBreakers.Settings(50, Duration.ofSeconds(5), 10, Duration.ofSeconds(1), 3)), JsonMapper.builder().build(), redis.template(), meters);
     }
 
     private long count(String result) {

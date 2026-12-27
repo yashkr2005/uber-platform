@@ -273,6 +273,31 @@ class DispatchIT extends IntegrationTest {
         assertThat((System.nanoTime() - started) / 1_000_000).isLessThan(2000);
     }
 
+    /** After an outage everybody who has waited is due at once. They are served, but not all in one moment (see Pace). */
+    @Test
+    void anOutageMakesItCarefulAndThenEverybodyIsServed() {
+        int riders = 60;
+        for (int i = 0; i < riders; i++) {
+            road.driver(VehicleTier.MINI, north(PICKUP, 25 * i));
+        }
+        jdbc.execute("ALTER TABLE active_trips ADD CONSTRAINT it_broken CHECK (offer_id IS NULL) NOT VALID");
+        try {
+            for (int i = 0; i < riders; i++) {
+                road.book(road.rider());
+            }
+            await("only a few still try", () -> allowed() == 4);
+            assertThat(GATEWAY.offers).isEmpty();
+        } finally {
+            jdbc.execute("ALTER TABLE active_trips DROP CONSTRAINT it_broken");
+        }
+        offeredTo(riders);
+        assertThat(allowed()).as("it dares more again").isGreaterThan(20);
+    }
+
+    private double allowed() {
+        return meters.get("dispatch.allowed").gauge().value();
+    }
+
     /** Another pod has taken the trip and hangs in the middle of the search. Ten seconds later this one goes on. */
     @Test
     void aTripIsTakenOverWhenTheLeaseOfAPodEnds() throws Exception {

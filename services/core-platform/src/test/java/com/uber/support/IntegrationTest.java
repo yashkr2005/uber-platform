@@ -92,6 +92,7 @@ import java.util.stream.Stream;
                 // The tests call the app like a browser would, not through Envoy. The real thing: EncryptedConnectionsIT.
                 "server.ssl.enabled=false",
                 "uber.migrations=run",
+                "uber.log-queue=0",   // tests read what was logged; LogQueueTest has the queue
                 // Spring Boot turns metric exports off in tests; MetricsIT reads this one.
                 "management.prometheus.metrics.export.enabled=true",
                 "management.tracing.export.enabled=true",   // the same for traces; they go to Spans

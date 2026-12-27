@@ -18,6 +18,12 @@ started = datetime.datetime.strptime(sys.argv[1][:19] + "+0000", "%Y-%m-%dT%H:%M
 sys.exit(0 if os.path.getmtime(sys.argv[2]) > started else 1)
 PY
   then
+    # A mistake in the new file must not end the Envoy that still works with the old one.
+    if [[ "$container" == uber-envoy ]] && ! wrong=$(docker run --rm --network none -v "$ROOT/infra/envoy:/etc/envoy:ro" \
+        "$(docker inspect -f '{{.Config.Image}}' uber-envoy)" envoy --mode validate -c /etc/envoy/envoy.yaml --log-level error 2>&1); then
+      printf '%s is not valid; Envoy goes on with the one it has:\n%s\n' "$file" "$wrong" >&2
+      exit 1
+    fi
     echo "$file has changed: restarting $container"
     docker restart "$container" >/dev/null
     for _ in $(seq 1 30); do

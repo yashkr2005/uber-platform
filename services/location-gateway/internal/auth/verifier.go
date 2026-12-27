@@ -54,7 +54,7 @@ type Config struct {
 	// MinFetchGap: at most one fetch per gap, whatever triggers it: a token
 	// with an unknown key ID, a failed fetch, a retry. Without it, a flood of
 	// tokens with made-up key IDs would turn into a flood of requests to
-	// core-platform.
+	// core-platform. A pod without any key asks more often: see gap.
 	MinFetchGap time.Duration
 }
 
@@ -65,6 +65,7 @@ const (
 	maxKeyBits    = 8192     // bigger keys only cost CPU on every check
 	fetchTimeout  = 3 * time.Second
 	clockLeeway   = 30 * time.Second
+	firstKeysGap  = time.Second // between two tries while there are no keys at all
 )
 
 var (
@@ -75,6 +76,11 @@ var (
 	// ErrInvalidToken is returned for every refused token. The reason is in
 	// the wrapped error, for logs; callers answer a plain 401.
 	ErrInvalidToken = errors.New("invalid access token")
+
+	// ErrNoKeys: no token can be checked yet, because core-platform has not sent its
+	// keys. That says nothing about the token. An app that got a 401 for it would
+	// throw its good login away.
+	ErrNoKeys = errors.New("no keys to check tokens with yet")
 )
 
 // Verifier checks tokens. Verify never waits for the network when it knows
@@ -134,7 +140,7 @@ func (v *Verifier) Ready() bool {
 // Fetches returns how many times the key set was requested.
 func (v *Verifier) Fetches() int64 { return v.fetches.Load() }
 
-// Run loads the keys, retrying every MinFetchGap until it works, then
+// Run loads the keys, retrying every second (gap) until it works, then
 // refreshes them every RefreshEvery until ctx ends. A failed refresh keeps
 // the keys already loaded.
 //
@@ -146,7 +152,7 @@ func (v *Verifier) Run(ctx context.Context) {
 		_ = v.Refresh(ctx) // failures are logged by Refresh
 		wait := v.cfg.RefreshEvery
 		if !v.Ready() {
-			wait = v.cfg.MinFetchGap
+			wait = v.gap()
 		}
 		select {
 		case <-ctx.Done():
@@ -155,8 +161,17 @@ func (v *Verifier) Run(ctx context.Context) {
 	}
 }
 
-// Refresh fetches the key set now, unless a fetch happened less than
-// MinFetchGap ago.
+// gap is the shortest time between two fetches. While there are no keys nobody can
+// come in, so waiting 30 s for the next try would lock out everybody for that long:
+// it happened whenever core-platform was slow at the moment a pod started.
+func (v *Verifier) gap() time.Duration {
+	if !v.Ready() {
+		return min(v.cfg.MinFetchGap, firstKeysGap)
+	}
+	return v.cfg.MinFetchGap
+}
+
+// Refresh fetches the key set now, unless a fetch happened a moment ago (gap).
 func (v *Verifier) Refresh(ctx context.Context) error {
 	v.fetchMu.Lock()
 	defer v.fetchMu.Unlock()
@@ -177,7 +192,7 @@ func (v *Verifier) refreshLocked(ctx context.Context) error {
 	// Monotonic: a wall-clock step (an NTP correction) must neither allow a
 	// burst of fetches nor block them.
 	now := int64(time.Since(v.born)) + 1 // never 0
-	if last := v.lastFetch.Load(); last != 0 && time.Duration(now-last) < v.cfg.MinFetchGap {
+	if last := v.lastFetch.Load(); last != 0 && time.Duration(now-last) < v.gap() {
 		return nil // someone just fetched (or tried): use that result
 	}
 	v.lastFetch.Store(now)
@@ -271,8 +286,8 @@ type accessClaims struct {
 	Generation int64  `json:"gen"` // missing in tokens from before it existed: 0
 }
 
-// Verify checks a token and returns its claims. The error wraps
-// ErrInvalidToken with the reason, for logs only.
+// Verify checks a token and returns its claims. The error wraps ErrNoKeys when no token can
+// be checked, else ErrInvalidToken; the reason in it is for logs only.
 func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	if len(token) > maxTokenBytes {
 		return Claims{}, fmt.Errorf("%w: longer than %d bytes", ErrInvalidToken, maxTokenBytes)
@@ -294,6 +309,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 		return nil, fmt.Errorf("unknown key ID %q", kid)
 	})
 	if err != nil {
+		if !v.Ready() {
+			return Claims{}, ErrNoKeys
+		}
 		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if !uuidPattern.MatchString(claims.Subject) {

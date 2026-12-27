@@ -1,0 +1,142 @@
+package com.uber.common.web;
+
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import jakarta.servlet.FilterChain;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class RequestLimitTest {
+
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final RequestLimit limit = new RequestLimit(new RequestLimit.Limits(Duration.ofMillis(200),
+            new RequestLimit.Limits.Range(4, 8, 16), new RequestLimit.Limits.Range(2, 2, 2)), meters, JsonMapper.shared());
+
+    private MockHttpServletResponse send(String path, FilterChain work) throws Exception {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        limit.doFilter(new MockHttpServletRequest("GET", path), response, work);
+        return response;
+    }
+
+    private double gauge(String name, String kind) {
+        return meters.get(name).tag("kind", kind).gauge().value();
+    }
+
+    @Test
+    void whatDoesNotFitIsRefusedAtOnceAndEverythingElseIsFinished() throws Exception {
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<MockHttpServletResponse>> inWork = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                inWork.add(threads.submit(() -> send("/api/v1/me/trip", (request, response) -> await(finish))));
+            }
+            while (gauge("requests.taken", "rides") < 8) {
+                Thread.sleep(5);
+            }
+            MockHttpServletResponse refused = send("/api/v1/me/trip", (request, response) -> {
+                throw new AssertionError("must not be begun");
+            });
+            assertThat(refused.getStatus()).isEqualTo(503);
+            assertThat(refused.getHeader("Retry-After")).isEqualTo("1");
+            assertThat(refused.getContentAsString()).contains("\"code\":\"OVERLOADED\"");
+            assertThat(meters.get("requests.refused").tag("kind", "rides").counter().count()).isEqualTo(1);
+
+            // Whoever wants to log in has other places, and the gateway always gets the public keys.
+            assertThat(send("/api/v1/auth/login", (request, response) -> { }).getStatus()).isEqualTo(200);
+            assertThat(send("/.well-known/jwks.json", (request, response) -> { }).getStatus()).isEqualTo(200);
+
+            finish.countDown();
+            for (var answer : inWork) {
+                assertThat(answer.get().getStatus()).isEqualTo(200);
+            }
+        }
+        assertThat(gauge("requests.taken", "rides")).isZero();
+    }
+
+    @Test
+    void aFloodOfLoginsDoesNotTakeThePlacesOfTheRides() throws Exception {
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<MockHttpServletResponse>> flood = new ArrayList<>();
+            for (int i = 0; i < 50; i++) {
+                flood.add(threads.submit(() -> send("/api/v1/auth/login", (request, response) -> await(finish))));
+            }
+            while (meters.get("requests.refused").tag("kind", "logins").counter().count() < 48) {
+                Thread.sleep(5);
+            }
+            assertThat(send("/api/v1/me/trip", (request, response) -> { }).getStatus()).isEqualTo(200);
+            finish.countDown();
+        }
+    }
+
+    @Test
+    void lateAnswersMakeItSmallerAndAnswersInTimeLargerAgain() throws Exception {
+        for (int i = 0; i < 20; i++) {
+            send("/api/v1/me/trip", (request, response) -> sleep(210));
+        }
+        assertThat(gauge("requests.limit", "rides")).as("never below the least").isEqualTo(4);
+
+        for (int i = 0; i < 20; i++) {
+            send("/api/v1/me/trip", (request, response) -> { });
+        }
+        assertThat(gauge("requests.limit", "rides")).as("one at a time says nothing about more").isEqualTo(4);
+
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int round = 0; round < 20; round++) {
+                CountDownLatch together = new CountDownLatch((int) gauge("requests.limit", "rides"));
+                int many = (int) together.getCount();
+                List<Future<MockHttpServletResponse>> answers = new ArrayList<>();
+                for (int i = 0; i < many; i++) {
+                    answers.add(threads.submit(() -> send("/api/v1/me/trip", (request, response) -> {
+                        together.countDown();
+                        await(together);
+                    })));
+                }
+                for (var answer : answers) {
+                    answer.get();
+                }
+            }
+        }
+        assertThat(gauge("requests.limit", "rides")).as("never above the most").isEqualTo(16);
+    }
+
+    @Test
+    void aRequestThatFailsGivesItsPlaceBack() {
+        for (int i = 0; i < 50; i++) {
+            try {
+                send("/api/v1/me/trip", (request, response) -> {
+                    throw new IllegalStateException("bug");
+                });
+            } catch (Exception expected) {
+                // as it should
+            }
+        }
+        assertThat(gauge("requests.taken", "rides")).isZero();
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void sleep(int millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

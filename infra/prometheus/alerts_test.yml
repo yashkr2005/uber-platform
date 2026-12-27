@@ -352,6 +352,59 @@ tests:
         alertname: RateLimitNotEnforced
         exp_alerts: []
 
+  - name: CoreRefusingRequests fires
+    interval: 1m
+    input_series:
+      - series: 'requests_refused_total{job="core-platform",instance="a",kind="rides"}'
+        values: '0+180x20'
+      - series: 'requests_refused_total{job="core-platform",instance="a",kind="logins"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CoreRefusingRequests
+        exp_alerts:
+          - exp_labels: { severity: "critical", kind: "rides" }
+            exp_annotations:
+              summary: 'core-platform refuses 3 requests per second (rides): it answers too slowly'
+              action: 'On the core-platform dashboard: what is slow, database pool, Redis, pauses, CPU? If nothing is, more pods are needed'
+
+  - name: CoreRefusingRequests stays quiet when a pod has just started
+    interval: 15s
+    input_series:
+      - series: 'requests_refused_total{job="core-platform",instance="a",kind="rides"}'
+        values: '0 150x40'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CoreRefusingRequests
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: CoreRefusingRequests
+        exp_alerts: []
+
+  - name: LogLinesLost fires
+    interval: 1m
+    input_series:
+      - series: 'log_lines_lost_total{job="core-platform",instance="a"}'
+        values: '0x5 100x15'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: LogLinesLost
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "a" }
+            exp_annotations:
+              summary: 'a has dropped 100 log lines in 5 minutes'
+              action: 'Look for one message that repeats itself (make logs s=core-platform), and whether the machine is short of CPU'
+
+  - name: LogLinesLost stays quiet
+    interval: 1m
+    input_series:
+      - series: 'log_lines_lost_total{job="core-platform",instance="a"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LogLinesLost
+        exp_alerts: []
+
   - name: CoreLatencyHigh fires
     interval: 1m
     input_series:
@@ -434,6 +487,89 @@ tests:
     alert_rule_test:
       - eval_time: 10m
         alertname: CoreRedisBreakerOpen
+        exp_alerts: []
+
+  - name: BackupTooOld and BackupNotProven fire
+    interval: 1m
+    input_series:
+      - series: 'backup_age_seconds{what="taken",instance="a:1"}'
+        values: '93600+60x30'
+      - series: 'backup_age_seconds{what="restored",instance="a:1"}'
+        values: '97200+60x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupTooOld
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'The newest copy of the database is 1d 2h 20m 0s old; there should be one every day'
+              action: 'docker logs uber-postgres-backup has the reason (disk full, login, network). Then: make backup'
+      - eval_time: 20m
+        alertname: BackupNotProven
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'No copy of the database has been restored for 1d 3h 20m 0s: nobody knows whether they work'
+              action: 'docker logs uber-postgres-backup: backup_is_worthless names the copy, the lines before it the reason. Then: make backup'
+
+  # One pod has not looked for a while: the newest answer counts.
+  - name: BackupTooOld and BackupNotProven stay quiet
+    interval: 1m
+    input_series:
+      - series: 'backup_age_seconds{what="taken",instance="a:1"}'
+        values: '90000+60x30'
+      - series: 'backup_age_seconds{what="taken",instance="b:1"}'
+        values: '100000+60x30'
+      - series: 'backup_age_seconds{what="restored",instance="a:1"}'
+        values: '90000+60x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupTooOld
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: BackupNotProven
+        exp_alerts: []
+
+  - name: BackupStreamStopped fires when nobody listens
+    interval: 1m
+    input_series:
+      - series: 'pg_replication_slots_active{slot_name="backup",instance="p:1"}'
+        values: '1x4 0x20'
+      - series: 'pg_up{instance="p:1"}'
+        values: '1x24'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupStreamStopped
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost'
+              action: 'docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it'
+
+  - name: BackupStreamStopped fires when there never was a listener
+    interval: 1m
+    input_series:
+      - series: 'pg_up{instance="p:1"}'
+        values: '1x24'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupStreamStopped
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost'
+              action: 'docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it'
+
+  - name: BackupStreamStopped stays quiet
+    interval: 1m
+    input_series:
+      - series: 'pg_replication_slots_active{slot_name="backup",instance="p:1"}'
+        values: '1x24'
+      - series: 'pg_up{instance="p:1"}'
+        values: '1x24'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BackupStreamStopped
         exp_alerts: []
 
   - name: GatewayNearlyFull fires

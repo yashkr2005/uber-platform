@@ -131,6 +131,37 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 	}
 }
 
+// A pod that accepts more sockets than it has memory for is killed by Linux, and
+// all its phones with it.
+func TestTheSocketsMustFitIntoTheMemory(t *testing.T) {
+	before := containerMemory
+	defer func() { containerMemory = before }()
+	for _, c := range []struct {
+		memoryMB int64
+		sockets  string
+		fits     bool
+	}{
+		{0, "", true}, // no limit
+		{256, "", false},
+		{256, "4000", true},
+		{256, "4500", false},
+		{1024, "20000", true},
+		{32, "1", false},
+	} {
+		containerMemory = func() int64 { return c.memoryMB << 20 }
+		cfg, err := Load(env(map[string]string{"WS_MAX_CONNECTIONS": c.sockets}))
+		if (err == nil) != c.fits {
+			t.Errorf("%q sockets in %d MB: %v", c.sockets, c.memoryMB, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "WS_MAX_CONNECTIONS") {
+			t.Errorf("the error does not name the setting: %v", err)
+		}
+		if cfg.MemoryLimit != c.memoryMB<<20 {
+			t.Errorf("limit is %d, want %d MB", cfg.MemoryLimit, c.memoryMB)
+		}
+	}
+}
+
 func TestAllPortsMayBeZeroInTests(t *testing.T) {
 	if _, err := Load(env(map[string]string{"WS_PORT": "0", "ADMIN_PORT": "0", "GRPC_PORT": "0"})); err != nil {
 		t.Fatal(err)

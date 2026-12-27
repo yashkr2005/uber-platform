@@ -42,7 +42,10 @@ thousands a minute, while everything goes on. Dashboard 13 shows how many are le
 database: a later start with another key under the same number is refused, before a single
 row is written that nobody could read.
 
-Copies of the database from before still need the old key. Keep it with them, not here.
+Backups from before still need the old key: a backup of Tuesday holds the rows as they were
+on Tuesday. Keep the old key until the last backup made with it is gone (seven days), in the
+secret store and never next to the backups. Someone who takes a backup without the keys gets
+trips, prices and names, but no phone number, no mail address and no password.
 
 ### The one that cannot be changed: `AUTH_PHONE_PEPPER`
 
@@ -65,6 +68,7 @@ These are only used inside, so they are changed with a short restart: delete the
 | `APP_DB_PASSWORD` | `uber_app` in Postgres, through PgBouncer | read and write rows. Not: change tables, delete users, edit the ledger or the audit log |
 | `MONITOR_DB_PASSWORD` | `uber_monitor` | read statistics, no rows of ours |
 | `REPLICATION_PASSWORD` | `uber_replica` | copy the database |
+| `BACKUP_DB_PASSWORD` | `uber_backup` | copy the database, for the backups. Whoever has it can read every row, so it is as valuable as the database itself |
 | `REDIS_PASSWORD_CORE`, `_GATEWAY`, `_MONITOR`, `_LIMITS` | one for each service | only the commands and keys in [users.acl](../infra/redis/users.acl) |
 | `REDIS_PASSWORD_ADMIN` | people, through `make redis-cli` | everything |
 | `GRAFANA_ADMIN_PASSWORD` | people | the dashboards. Grafana keeps it in its own database: `docker exec uber-grafana grafana cli admin reset-admin-password` |

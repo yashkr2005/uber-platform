@@ -157,6 +157,11 @@ DASHBOARDS = {
         graph("Database pool", "20 connections; waiting requests get 503 after 2 s",
               ("in use", "sum(hikaricp_connections_active)"), ("idle", "sum(hikaricp_connections_idle)"),
               ("waiting", "sum(hikaricp_connections_pending)"), limit=20),
+        graph("Requests at a time", "The limit moves by itself: up while answers are in time, down when they are late (192 and 64 at most)",
+              ("in work: {{kind}}", "sum by (kind) (requests_taken)"), ("limit: {{kind}}", "sum by (kind) (requests_limit)")),
+        graph("Refused by the app", "503 at once instead of an answer nobody waits for any more; for some seconds after a start that is normal",
+              ("{{kind}}", f"sum by (kind) (rate(requests_refused_total{RATE}))"), unit="reqps"),
+        stat("Log lines lost", "Dropped in the last hour, because they came faster than they could be written", "sum(increase(log_lines_lost_total[1h]))", width=6, warn=1),
         graph("Errors", "Requests answered with 5xx, by exception",
               ("{{exception}} {{status}}", f'sum by (exception, status) (rate(http_server_requests_seconds_count{{job="core-platform",status=~"5.."}}{RATE}))'), unit="reqps"),
         graph("Java heap", "Falls back after each garbage collection; the limit is what the JVM may use",
@@ -231,7 +236,10 @@ DASHBOARDS = {
         graph("Redis commands", "Per second", ("{{instance}}", f"sum by (instance) (rate(redis_commands_processed_total{RATE}))"), unit="ops"),
         graph("Redis lookups", "Hits found a key, misses did not",
               ("hits", f'sum(rate(redis_keyspace_hits_total{{instance="redis:6379"}}{RATE}))'), ("misses", f'sum(rate(redis_keyspace_misses_total{{instance="redis:6379"}}{RATE}))'), unit="ops"),
-        graph("Evicted keys", "Must be 0 on the app's Redis", ("{{instance}}", f"sum by (instance) (rate(redis_evicted_keys_total{RATE}))"), unit="ops")),
+        graph("Evicted keys", "Must be 0 on the app's Redis", ("{{instance}}", f"sum by (instance) (rate(redis_evicted_keys_total{RATE}))"), unit="ops"),
+        stat("Newest copy of the database", "One every day", 'min(backup_age_seconds{what="taken"})', "s", width=4, warn=25 * 3600, bad=26 * 3600),
+        stat("Last restored", "Each copy is restored into an empty database, to see that it works", 'min(backup_age_seconds{what="restored"})', "s", width=4, warn=25 * 3600, bad=27 * 3600),
+        stat("Changes since then are saved", "As they happen", 'max(pg_replication_slots_active{slot_name="backup"}) or vector(0)', width=4, words={"0": ("no", BAD), "1": ("yes", GOOD)})),
 
     "kafka": dashboard("kafka", "6. Kafka",
         stat("Brokers", "1 locally", "max(kafka_brokers)", width=6),
@@ -279,6 +287,8 @@ DASHBOARDS = {
               ("9 of 10", f"histogram_quantile(0.9, sum by (le) (rate(trips_time_to_driver_seconds_bucket{RATE})))"), unit="s"),
         graph("Offers to drivers", "taken: another trip was faster; not reached: no connection to the phone; expired: no answer in 15 s",
               *[(r.replace("_", " "), f'sum(rate(dispatch_offers_total{{result="{r}"}}{RATE}))') for r in ("made", "accepted", "declined", "expired", "taken", "not_reached")], unit="ops"),
+        graph("Searches", "allowed: how many searches one pod may do at once, normally 50. Few: searches fail, or the pod has just started",
+              ("allowed at once, the most careful pod", "min(dispatch_allowed)"), ("trips without a driver", "max(trips_searching)")),
         graph("Booking requests", "repeated: the app asked again and got the same trip; the others were refused",
               *[(r.replace("_", " "), f'sum(rate(trips_bookings_total{{result="{r}"}}{RATE}))') for r in ("created", "repeated", "trip_active", "quote_used", "key_reused")], unit="reqps"),
         graph("Calls to the gateway that failed", "Offers and news that did not arrive on a phone because the gateway did not answer",
@@ -392,8 +402,8 @@ DASHBOARDS = {
         stat("Bad tokens", "Refused by Envoy: expired, forged, or none at all. Guessed codes: dashboard 9", f'sum(rate(envoy_http_jwt_authn_denied{RATE}))', "reqps", width=6),
         graph("Not allowed, at core-platform", "401: no valid login; 403: the wrong role; 404: also somebody else's trip, which looks like one that does not exist",
               *[(code, f'sum(rate(http_server_requests_seconds_count{{status="{code}"}}{RATE}))') for code in ("401", "403", "404")], unit="reqps"),
-        graph("Not let in, at location-gateway", "Phones that wanted to open a WebSocket, by reason",
-              *[(r, f'sum(rate(gateway_ws_handshakes_total{{result="{r}"}}{RATE}))') for r in ("UNAUTHENTICATED", "TOKEN_IN_URL", "WEBSOCKET_REQUIRED", "GATEWAY_FULL")], unit="reqps")),
+        graph("Not let in, at location-gateway", "Phones that wanted to open a WebSocket, by reason. DEPENDENCY_UNAVAILABLE: the gateway does not have core-platform's keys yet",
+              *[(r, f'sum(rate(gateway_ws_handshakes_total{{result="{r}"}}{RATE}))') for r in ("UNAUTHENTICATED", "TOKEN_IN_URL", "WEBSOCKET_REQUIRED", "GATEWAY_FULL", "DEPENDENCY_UNAVAILABLE")], unit="reqps")),
 }
 
 

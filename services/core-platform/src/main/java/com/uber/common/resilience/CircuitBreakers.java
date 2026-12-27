@@ -8,6 +8,7 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
+import org.hibernate.validator.constraints.time.DurationMin;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,6 +21,11 @@ import java.util.function.Predicate;
  * <p>When most recent calls to a dependency failed, the breaker "opens": calls
  * fail at once for a while, instead of each waiting for its timeout, and the
  * fallback answers. Then a few trial calls go through; if they work, it closes.
+ *
+ * <p>"Most recent" means the last few seconds, not the last few calls: with a thousand calls
+ * a second, ten calls are ten milliseconds. One pause of our own program (half a second, for
+ * whatever reason) made ten calls in a row fail, and Redis was left alone for five seconds
+ * although nothing was wrong with it.
  *
  * <p>Only the change of state is logged, never every failed call: in an outage
  * that would be thousands of lines a second. The gauge
@@ -36,8 +42,8 @@ public final class CircuitBreakers {
     public record Settings(
             /* Open when this % of the recent calls failed ... */
             @Min(1) @Max(100) int failureRateThreshold,
-            /* ... counting the last N calls ... */
-            @Positive int slidingWindowSize,
+            /* ... counting the calls of the last seconds ... */
+            @NotNull @DurationMin(seconds = 1) Duration slidingWindow,
             /* ... once at least this many were made. */
             @Positive int minimumNumberOfCalls,
             /* How long calls fail at once before trial calls are allowed. */
@@ -49,8 +55,8 @@ public final class CircuitBreakers {
     /** @param outage which errors mean "the dependency is down"; all others are no failure of it */
     public static CircuitBreaker create(String name, Settings settings, Predicate<Throwable> outage, MeterRegistry meters) {
         CircuitBreaker breaker = CircuitBreaker.of(name, CircuitBreakerConfig.custom()
-                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
-                .slidingWindowSize(settings.slidingWindowSize())
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.TIME_BASED)
+                .slidingWindowSize((int) settings.slidingWindow().toSeconds())
                 .minimumNumberOfCalls(settings.minimumNumberOfCalls())
                 .failureRateThreshold(settings.failureRateThreshold())
                 .waitDurationInOpenState(settings.waitInOpenState())

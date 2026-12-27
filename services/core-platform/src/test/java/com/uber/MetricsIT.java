@@ -30,6 +30,7 @@ class MetricsIT extends IntegrationTest {
 
         String metrics = scrape();
         assertThat(metrics).contains(
+                "log_lines_lost_total", "requests_refused_total{kind=\"rides\"}", "requests_limit{kind=\"logins\"}", "requests_taken{kind=\"rides\"}",
                 "hikaricp_connections_pending{", "hikaricp_connections_active{", "hikaricp_connections_max{",
                 "jvm_memory_used_bytes{", "jvm_gc_pause_seconds", "process_cpu_usage", "redis_circuit_state",
                 "auth_password_busy_total", "jvm_threads_virtual_pinned_seconds",
@@ -43,7 +44,7 @@ class MetricsIT extends IntegrationTest {
                 "trips_pin_entries_total{result=\"locked\"}", "trips_time_to_driver_seconds_bucket{le=\"60.0\"}",
                 "trips_searching", "trips_riding", "trips_old", "dispatch_overdue_seconds", "dispatch_offers_total{result=\"expired\"}",
                 "dispatch_steps_seconds_count{result=\"nobody\"}", "outbox_oldest_waiting_seconds", "outbox_events_total{result=\"failed\"}",
-                "dispatch_delay_seconds_bucket{le=\"1.0\"}", "payments_decision_seconds_bucket{le=\"60.0\"}", "trips_partitions_left_seconds",
+                "dispatch_delay_seconds_bucket{le=\"1.0\"}", "payments_decision_seconds_bucket{le=\"60.0\"}", "trips_partitions_left_seconds", "backup_age_seconds{what=\"taken\"}",
                 "safety_rides_going", "safety_rides_watched", "safety_cases_oldest_urgent_seconds", "safety_cases_waiting{urgent=\"yes\"}",
                 "safety_cases_opened_total{", "safety_cases_closed_total{", "safety_positions_total{result=\"used\"}", "calls_lines_total{",
                 "trip_pushes_total{result=\"delivered\"}", "driver_silent_offline_total",

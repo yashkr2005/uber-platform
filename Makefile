@@ -14,7 +14,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify audit dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -60,10 +60,10 @@ up: env ## Start everything and wait until it is healthy
 	@echo "Stack is up. Kafka topics:"; docker logs uber-kafka-init 2>&1 | awk '/^Kafka topics:/ {t = ""; next} !/^WARNING/ {t = t "  " $$0 "\n"} END {printf "%s", t}'
 	@echo "Dashboards: http://localhost:3000 (user admin, make grafana-password)   Alerts and mail: http://localhost:8025"
 
-images: ## Build the images of core-platform and location-gateway (small, no shell, no rights)
+images: ## Build the images of core-platform and location-gateway, or get published ones: IMAGES=ghcr.io/... VERSION=...
 	@# Without the attestations (when and where it was built) the same content is the same image, and
 	@# prod-up restarts only what has changed. A variable, because older Compose has no setting for it.
-	BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build
+	$(if $(VERSION),$(PROD) pull -q core-migrate location-gateway,BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build)
 
 prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins)
 	@# The services started from source (make core-run, make gateway-run) have the same names.
@@ -127,6 +127,29 @@ replica-rebuild: ## Copy the read replica anew, e.g. after it was away for too l
 	docker run --rm --user postgres -v uber-platform_pg_replica_data:/copy postgres:16.16-alpine find /copy -mindepth 1 -delete
 	docker start uber-postgres-replica
 	@until [ "$$(docker inspect -f '{{.State.Health.Status}}' uber-postgres-replica)" = healthy ]; do sleep 1; done; echo "The copy is complete and follows the main database."
+
+backup: ## Copy the database now (it also happens every day), and restore the copy to see that it works
+	docker exec uber-postgres-backup bash /backup.sh take
+	docker exec uber-postgres-backup bash /backup.sh prove
+
+backup-list: ## Show from which moments on the database can be given back
+	@docker exec uber-postgres-backup bash /backup.sh list
+	@docker exec uber-postgres-backup sh -c 'cd /var/lib/postgresql/data && ls -d *-until-* before-restore-* 2>/dev/null' || true
+
+backup-test: ## Prove that a restored backup has every row of the running database, and that damage is noticed
+	@tests/backups.py
+
+restore: ## Give the database back as it was, e.g. AT="2026-12-27 18:30" (your time), or up to the newest change
+	@scripts/ops/restore.sh
+
+load-test: ## Measure rides with hundreds of phones, e.g. DRIVERS=400 RIDERS=800 RATE=10, or SOCKETS=4000 (make prod-up STAND_INS=yes first)
+	@tests/load/run.py $(if $(SOCKETS),--sockets $(SOCKETS),$(if $(RATE),--rate $(RATE)) $(if $(DRIVERS),--drivers $(DRIVERS)) $(if $(RIDERS),--riders $(RIDERS)) $(if $(TRACES),--traces))
+
+chaos: ## Kill and freeze one service after the other while people ride; afterwards the books must add up. One of them: DRILL=redis
+	@tests/chaos/drills.py --only "$(DRILL)"
+
+attacks: ## Made-up IDs, floods of logins and codes, everybody at one place, all at once: the riders must not notice
+	@tests/attacks.py
 
 psql: ## Open psql inside the Postgres container
 	docker exec -it uber-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
@@ -267,7 +290,7 @@ secrets-scan: ## Look for passwords, keys and tokens in all commits and in new f
 vuln-scan: ## Look for known vulnerabilities in core-platform's libraries and in all images
 	@scripts/security/vuln-scan.sh
 
-reset: ## DELETE all local Postgres and Kafka data, then start fresh
-	@read -p "Delete ALL local Postgres and Kafka data? [y/N] " a; [ "$$a" = y ] || { echo "Cancelled."; exit 1; }
+reset: ## DELETE all local data (Postgres and its backups, Kafka, certificates), then start fresh
+	@read -p "Delete ALL local data: Postgres AND its backups, Kafka, certificates? [y/N] " a; [ "$$a" = y ] || { echo "Cancelled."; exit 1; }
 	$(ANY) down -v
 	$(MAKE) up

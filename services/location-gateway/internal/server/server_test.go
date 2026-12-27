@@ -277,6 +277,20 @@ func TestServerLimits(t *testing.T) {
 	}
 }
 
+// When a whole city reconnects, thousands of handshakes are given up half-way.
+func TestFailedHandshakesWriteOneLineAndNothingElseIsLost(t *testing.T) {
+	logs := &syncBuffer{}
+	s := New(testConfig(0, time.Second), logging.New(logs, "gw", "pod", slog.LevelInfo), Options{})
+	for range 1000 {
+		s.public.ErrorLog.Printf("http: TLS handshake error from 172.21.0.4:33698: EOF")
+	}
+	s.public.ErrorLog.Printf("http: Accept error: too many open files; retrying in 5ms")
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"tls_handshake_failed"`) || !strings.Contains(lines[1], "too many open files") {
+		t.Fatalf("%d lines, want one handshake and one other error: %s", len(lines), lines[0])
+	}
+}
+
 func TestReadinessAlsoWaitsForTheAppsCondition(t *testing.T) {
 	var keysLoaded atomic.Bool
 	logs := &syncBuffer{}

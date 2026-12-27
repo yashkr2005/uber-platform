@@ -52,11 +52,11 @@ issue() {   # FOLDER "NAME ..." [VARIABLE=VALUE ...]
 }
 
 cleanup() {
-  docker rm -f "$RUN_ID-door" "$RUN_ID-check" "$RUN_ID-check-2" "$RUN_ID-envoy" "$RUN_ID-stub-a" "$RUN_ID-stub-b" "$RUN_ID-stub-c" \
+  docker rm -f "$RUN_ID-early" "$RUN_ID-check-3" "$RUN_ID-door" "$RUN_ID-check" "$RUN_ID-check-2" "$RUN_ID-envoy" "$RUN_ID-stub-a" "$RUN_ID-stub-b" "$RUN_ID-stub-c" \
     "$RUN_ID-ratelimit" "$RUN_ID-redis" "$RUN_ID-jaeger" >/dev/null 2>&1 || true
   docker network rm "$RUN_ID" "$RUN_ID-b" >/dev/null 2>&1 || true
   docker volume rm "$RUN_ID-tls" >/dev/null 2>&1 || true
-  rm -f "$KEYS_DIR/signing.pem" "$KEYS_DIR/jwks.json"
+  rm -f "$KEYS_DIR/signing.pem" "$KEYS_DIR/jwks.json" "$KEYS_DIR/early"
   rmdir "$KEYS_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -72,6 +72,11 @@ docker run --rm "${GO_BASE[@]}" -v "$KEYS_DIR:/keys" "$GO_IMAGE" go run ./check 
 
 docker network create "$RUN_ID" >/dev/null
 docker network create "$RUN_ID-b" >/dev/null
+
+# Meanwhile another Envoy, in a network without core-platform: it never gets the public keys.
+docker run -d --name "$RUN_ID-early" --network "$RUN_ID-b" --network-alias envoy-early "${ENVOY_CONF[@]}" "$ENVOY_IMAGE" >/dev/null
+docker run --rm --name "$RUN_ID-check-3" --network "$RUN_ID-b" "${GO[@]}" go run ./check -phase no-keys >"$KEYS_DIR/early" 2>&1 &
+early=$!
 
 # The global rate limit service with its own Redis, set up as in docker-compose.yml.
 docker run -d --name "$RUN_ID-redis" --network "$RUN_ID" --network-alias redis "$REDIS_IMAGE" >/dev/null
@@ -132,6 +137,9 @@ issue ours envoy -e CERT_RENEW_DAYS=91 | grep -q "^envoy: new" || { echo "the ce
 docker create --name "$RUN_ID-check-2" --network "$RUN_ID" "${GO[@]}" go run ./check -phase ratelimit-down >/dev/null
 docker network connect "$RUN_ID-b" "$RUN_ID-check-2"
 docker start -a "$RUN_ID-check-2" || status=$?
+
+wait "$early" || status=1
+cat "$KEYS_DIR/early"
 
 # Access-log lines go to stdout, written out every 10 s; stopping Envoy writes
 # the rest, so the log is complete before it is checked.

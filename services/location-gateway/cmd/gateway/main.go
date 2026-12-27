@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -82,6 +83,12 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 	}
 	log := logging.New(out, cfg.ServiceName, cfg.PodName, cfg.LogLevel)
 	slog.SetDefault(log) // libraries that log through slog get the same format and masking
+
+	if cfg.MemoryLimit > 0 && getenv("GOMEMLIMIT") == "" {
+		// Go does not know the limit of its container. Told of it, it tidies up more
+		// often before it gets there, instead of asking for more and being killed.
+		debug.SetMemoryLimit(cfg.MemoryLimit / 10 * 9)
+	}
 
 	stats := metrics.New()
 

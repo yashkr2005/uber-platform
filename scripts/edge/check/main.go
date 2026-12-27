@@ -13,6 +13,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/tls"
@@ -64,7 +65,7 @@ func main() {
 	adminDoor := flag.Bool("admin-door", false, "pass :9903 on to Envoy's admin page")
 	accessLog := flag.Bool("access-log", false, "check the access log on stdin")
 	makeKeysIn := flag.String("make-keys", "", "write a test signing key and its JWKS into this directory")
-	phase := flag.String("phase", "", "ratelimit-down: checks to run with the rate limit service stopped")
+	phase := flag.String("phase", "", "ratelimit-down: with the rate limit service stopped; no-keys: an Envoy that cannot reach core-platform")
 	flag.Parse()
 	switch {
 	case *makeKeysIn != "":
@@ -80,6 +81,8 @@ func main() {
 		checkAccessLog(os.Stdin)
 	case *phase == "ratelimit-down":
 		checkWithoutRateLimitService()
+	case *phase == "no-keys":
+		checkWithoutKeys()
 	default:
 		checkTraffic()
 	}
@@ -295,16 +298,19 @@ func checkRateLimit() {
 	var mu sync.Mutex
 	ok, limited, other := 0, 0, 0
 	var sample response
-	jobs := make(chan struct{}, n)
+	// Signed before the clock starts: a slow computer needed so long for 400 signatures that
+	// the bucket was never empty.
+	jobs := make(chan http.Header, n)
 	for range n {
-		jobs <- struct{}{}
+		jobs <- http.Header{"Authorization": {"Bearer " + tokenFor(newUser())}}
 	}
 	close(jobs)
+	start := time.Now()
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
-			for range jobs {
-				r := get(edge+"/api/v1/echo", nil)
+			for token := range jobs {
+				r := get(edge+"/api/v1/echo", token)
 				mu.Lock()
 				switch r.status {
 				case 200:
@@ -322,8 +328,10 @@ func checkRateLimit() {
 		})
 	}
 	wg.Wait()
-	expect(limited > 0 && ok >= 200 && other == 0, "a client over its budget gets 429 (bursts of 200, then 100/s)",
-		"200: %d, 429: %d, other: %d", ok, limited, other)
+	took := time.Since(start)
+	budget := 200 + 100*(int(took/time.Second)+1) // the bucket is filled up once a second
+	expect(limited > 0 && ok >= 200 && ok <= budget && other == 0, "a client over its budget gets 429 (bursts of 200, then 100/s)",
+		"200: %d (at most %d), 429: %d, other: %d, in %s", ok, budget, limited, other, took)
 	h := sample.header
 	expect(h.Get("Retry-After") == "1" && h.Get("X-Edge-Rejected") == "rate-limited" && sample.code() == "RATE_LIMITED" &&
 		h.Get("Content-Type") == "application/problem+json" && !sample.fromStub(),
@@ -389,6 +397,24 @@ func checkAccessTokens() {
 		"the payment provider needs no token, and its signature arrives unchanged", "status %d, backend saw %q", r.status, r.upstream("Payment-Signature"))
 	r = post(edgeB+"/api/v1/webhooks/../me", http.Header{"Authorization": {""}})
 	expect(r.status == 401 && !r.fromStub(), "that path is no way around the token check (/api/v1/webhooks/../me)", "status %d", r.status)
+}
+
+// checkWithoutKeys: an Envoy that has never reached core-platform cannot check any token. A
+// good one must not get the answer that ends a login in the app.
+func checkWithoutKeys() {
+	const early = "http://envoy-early:8000"
+	token := http.Header{"Authorization": {"Bearer " + tokenFor("edge-user-1")}}
+	r := get(early+"/api/v1/users/"+uuid7, token)
+	for until := time.Now().Add(20 * time.Second); r.status == 0 && time.Now().Before(until); { // it is still being started
+		time.Sleep(200 * time.Millisecond)
+		r = get(early+"/api/v1/users/"+uuid7, token)
+	}
+	expect(r.status == 503 && r.code() == "DEPENDENCY_UNAVAILABLE" && r.header.Get("Retry-After") != "",
+		"before Envoy has the keys, a good token gets 503 and 'retry in a moment', not 401", "status %d, body %.200s", r.status, r.body)
+	r = get(early+"/ws/connect", token)
+	expect(r.status == 503 && r.code() == "DEPENDENCY_UNAVAILABLE", "the same for a WebSocket", "status %d, body %.200s", r.status, r.body)
+	r = get(early+"/api/v1/users/"+uuid7, http.Header{"Authorization": {""}})
+	expect(r.status == 401 && r.code() == "UNAUTHENTICATED", "whoever has no token still gets 401", "status %d, body %.200s", r.status, r.body)
 }
 
 // checkGlobalRateLimits: 60 requests a minute per user and 30 logins a minute
@@ -570,6 +596,9 @@ func checkWithoutRateLimitService() {
 
 	fmt.Println("Priority load shedding")
 	checkPriorities()
+
+	fmt.Println("Slow uploads")
+	checkSlowUploads()
 
 	fmt.Println("Certificates")
 	served, file := servedCertificate(), ownCertificate()
@@ -776,6 +805,38 @@ func checkPriorities() {
 	expect(lowShed > 0 && lowOK >= 64 && lowOK <= 96 && len(lowOther) == 0,
 		"logins get no more than their own pool (64 in flight); the rest get 503 at once",
 		"logins: %d ok, %d shed, other %v", lowOK, lowShed, lowOther)
+}
+
+// checkSlowUploads: 80 logins whose body never arrives. If Envoy passed them on, each would
+// hold one of the 64 places for logins, and nobody else could log in.
+func checkSlowUploads() {
+	time.Sleep(time.Second) // the limit per address has room again
+	var slow []net.Conn
+	for i := range 80 {
+		conn, err := net.DialTimeout("tcp", []string{"envoy:8000", "envoy-b:8000"}[i%2], 2*time.Second)
+		if err != nil {
+			expect(false, "80 slow logins", "connection %d: %v", i, err)
+			return
+		}
+		defer conn.Close()
+		fmt.Fprint(conn, "POST /api/v1/auth/login HTTP/1.1\r\nHost: envoy\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
+		slow = append(slow, conn)
+	}
+	time.Sleep(500 * time.Millisecond)
+	waiting := stat("cluster.core_platform.upstream_rq_active")
+	r := post(edge+"/api/v1/auth/login", nil)
+	expect(r.status == 200 && waiting == 0, "80 logins that do not finish sending hold no place at the service: others can log in",
+		"status %d, %d requests held", r.status, waiting)
+	line := make([]byte, 12)
+	slow[0].SetReadDeadline(time.Now().Add(12 * time.Second))
+	_, err := io.ReadFull(slow[0], line)
+	expect(string(line) == "HTTP/1.1 408", "after 10 s they are sent away with 408", "got %q, %v", line, err)
+
+	large, err := plain.Post(edge+"/api/v1/auth/login", "application/json", bytes.NewReader(make([]byte, 70_000)))
+	if err == nil {
+		large.Body.Close()
+	}
+	expect(err == nil && large.StatusCode == http.StatusRequestEntityTooLarge, "more than 64 KB is refused with 413", "%v, %v", large, err)
 }
 
 // checkRetries makes pod c refuse connections, like a crashed pod that is still

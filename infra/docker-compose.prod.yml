@@ -18,6 +18,9 @@
 #   - Without STAND_INS, core-platform and Alertmanager refuse to start as long as something
 #     only pretends to work.
 #   - Every container has a memory limit, restarts by itself, and its log cannot fill the disk.
+#   - What answers people may not swap (memswap_limit = mem_limit). Java has to look through all of
+#     its memory now and then; with a part of it on the disk that took 12 s in a load test, and
+#     everybody waited. Out of memory, a container is started again within seconds instead.
 #
 # A server that runs for months: `make certs-renew` once a week (cron) replaces certificates
 # in their last 30 days, without a restart where the program allows it. The alert
@@ -112,7 +115,10 @@ services:
     # the one place files may be run from. It lives in memory and is gone with the container.
     tmpfs: ["/tmp:exec,size=64m,mode=1777"]
     stop_grace_period: 45s              # finishes running requests first (30 s)
-    mem_limit: ${CORE_MEMORY:-768m}
+    # Measured under load: 45% for the heap (Dockerfile), about 190 MB for classes, up to 128 MB for
+    # compiled code, the rest for threads and the network.
+    mem_limit: ${CORE_MEMORY:-1200m}
+    memswap_limit: ${CORE_MEMORY:-1200m}
     networks: [edge, data, routing, monitoring, internet]
 
   location-gateway:
@@ -130,9 +136,11 @@ services:
       GATEWAY_GRPC_TOKEN: ${GATEWAY_GRPC_TOKEN}
       GATEWAY_GRPC_TOKEN_BEFORE: ${GATEWAY_GRPC_TOKEN_BEFORE:-}
       OTLP_TRACES_ADDR: jaeger:4317
+      WS_MAX_CONNECTIONS: ${GATEWAY_SOCKETS:-4000}   # they must fit into the memory below: 48 KB each and 48 MB for itself, or it does not start
     volumes: ["tls_location_gateway:/tls:ro"]
     stop_grace_period: 45s              # sends the phones to other pods first (5 s + 30 s), then the last positions to Kafka
     mem_limit: ${GATEWAY_MEMORY:-256m}
+    memswap_limit: ${GATEWAY_MEMORY:-256m}
     networks: [edge, data, monitoring]
 
   # ---------------------------------------------------------------------------
@@ -143,7 +151,8 @@ services:
     command: ["envoy", "-c", "/etc/envoy/envoy.yaml"]   # admin page: for this container itself only
     # On a server: PUBLIC_ADDRESS=0.0.0.0 PUBLIC_PORT=443. On a laptop it stays on the laptop.
     ports: !override ["${PUBLIC_ADDRESS:-127.0.0.1}:${PUBLIC_PORT:-8443}:8443"]
-    mem_limit: 256m
+    mem_limit: ${ENVOY_MEMORY:-512m}
+    memswap_limit: ${ENVOY_MEMORY:-512m}
     networks: !override [public, edge, limits, monitoring]
   ratelimit: { <<: *service, mem_limit: 64m, networks: !override [limits] }
   redis-ratelimit: { <<: *service, mem_limit: 96m, networks: !override [limits] }
@@ -152,11 +161,12 @@ services:
   # ---------------------------------------------------------------------------
   # What keeps the data: no ports
   # ---------------------------------------------------------------------------
-  postgres: { <<: *service, ports: !reset [], mem_limit: 768m, networks: !override [data] }
+  postgres: { <<: *service, ports: !reset [], mem_limit: 768m, memswap_limit: 768m, networks: !override [data] }
   postgres-replica: { <<: *service, networks: !override [data] }
+  postgres-backup: { <<: *service, networks: !override [data] }
   pgbouncer: { <<: *service, ports: !reset [], mem_limit: 64m, networks: !override [data] }
-  redis: { <<: *service, ports: !reset [], mem_limit: 640m, networks: !override [data] }
-  kafka: { <<: *service, ports: !reset [], mem_limit: 1g, networks: !override [data] }
+  redis: { <<: *service, ports: !reset [], mem_limit: 640m, memswap_limit: 640m, networks: !override [data] }
+  kafka: { <<: *service, ports: !reset [], mem_limit: 1g, memswap_limit: 1g, networks: !override [data] }
   kafka-init: { networks: !override [data] }
   db-roles: { networks: !override [data] }
   osrm: { <<: *service, networks: !override [routing] }

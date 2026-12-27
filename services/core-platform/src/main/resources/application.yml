@@ -152,6 +152,7 @@ spring:
 # Locally they come from infra/.env (created by `make env`); in production from
 # the secret store.
 uber:
+  log-queue: 4096               # lines that wait to be written (com.uber.common.logging.LogQueue); a few MB
   migrations: check             # "run": the app also changes the schema (laptop and tests)
   auth:
     issuer: uber-platform
@@ -224,7 +225,7 @@ uber:
   redis:
     circuit-breaker:
       failure-rate-threshold: 50          # open when half ...
-      sliding-window-size: 10             # ... of the last 10 calls failed
+      sliding-window: 5s                  # ... of the calls in the last 5 s failed
       minimum-number-of-calls: 5          # (once 5 were made)
       wait-in-open-state: 5s              # then fail fast for 5 s (= Retry-After)
       permitted-calls-in-half-open-state: 3   # then 3 trial calls decide
@@ -244,7 +245,7 @@ uber:
       redis-wait: 50ms          # a slow Redis counts as "not in the cache"
     circuit-breaker:
       failure-rate-threshold: 50
-      sliding-window-size: 20
+      sliding-window: 5s
       minimum-number-of-calls: 10
       wait-in-open-state: 5s
       permitted-calls-in-half-open-state: 3
@@ -323,7 +324,7 @@ uber:
       parallel: 16              # calls at the same time from one pod
       circuit-breaker:
         failure-rate-threshold: 50
-        sliding-window-size: 20
+        sliding-window: 1m        # there are few calls to it, and it may take seconds to answer
         minimum-number-of-calls: 10
         wait-in-open-state: 5s
         permitted-calls-in-half-open-state: 3
@@ -362,6 +363,12 @@ uber:
     provider: stand-in
     valid-for: 15m              # the line ends by itself
 
+  # --- As many requests at a time as are answered in time (com.uber.common.web.RequestLimit) ---
+  requests:
+    late: 2s                    # Envoy gives up at 2.5 s
+    rides:  { least: 4, start: 32, most: 192 }    # moves between least and most by itself;
+    logins: { least: 4, start: 16, most: 64 }     # most: as in the circuit breaker in infra/envoy/envoy.yaml
+
   # --- The copy of the database for long lists of the past (com.uber.common.db.ReadReplica) ---
   replica:
     url: ${DB_REPLICA_URL:jdbc:postgresql://localhost:6432/uber_core_replica}   # empty: there is none
@@ -372,6 +379,8 @@ uber:
 server:
   port: 8080
   shutdown: graceful
+  http2:
+    enabled: true       # all of Envoy's requests over a few connections (common.web.FewConnections)
   # Only Envoy may call the API, and the gateway the public keys (common.tls.KnownCallers).
   ssl:
     bundle: internal

@@ -6,7 +6,8 @@
 #            2. access token check (JWT, RS256) for /api/* and /ws/*,
 #               except /api/v1/auth/* and /api/v1/webhooks/*    -> 401
 #            3. global rate limit (all pods, counters in Redis) -> 429
-#            4. routes:
+#            4. the whole request has to arrive within 10 s   -> 408, 413
+#            5. routes:
 #               bad X-Request-Id                  -> 400 from Envoy
 #               /ws/*                             -> location-gateway (WebSockets, Go, :8090)
 #               /api/v1/trips|drivers|users/<id>  -> core-platform if <id> is a UUID, else 400
@@ -56,6 +57,18 @@ overload_manager:
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
         max_active_downstream_connections: 60000
+    # The same for memory. A phone with an open socket costs Envoy about 100 KB, encryption on both
+    # sides included, so a small container is full long before 60,000. This monitor knows the limit
+    # of the container it runs in (nothing to keep in step here). Without it Linux would kill
+    # Envoy when the memory runs out, and with it every connection there is.
+    - name: envoy.resource_monitors.cgroup_memory
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.cgroup_memory.v3.CgroupMemoryConfig
+  actions:
+    - name: envoy.overload_actions.shrink_heap            # gives back what it only keeps in reserve
+      triggers: [{ name: envoy.resource_monitors.cgroup_memory, threshold: { value: 0.85 } }]
+    - name: envoy.overload_actions.stop_accepting_connections   # whoever is in stays in
+      triggers: [{ name: envoy.resource_monitors.cgroup_memory, threshold: { value: 0.93 } }]
 
 static_resources:
   listeners:
@@ -83,6 +96,9 @@ static_resources:
                 # which includes every container and most load balancers.
                 use_remote_address: true
                 xff_num_trusted_hops: 0
+                # What comes in on :8000 calls itself "http" and goes on encrypted. In HTTP/2 the
+                # scheme is part of the request, and Tomcat refuses one that does not fit.
+                scheme_header_transformation: { match_upstream: true }
                 internal_address_config:
                   unix_sockets: false
                   cidr_ranges:
@@ -104,10 +120,11 @@ static_resources:
                 # --- Slow or greedy clients -----------------------------------
                 # A client gets 10 s to send its headers (stops "slowloris" attacks
                 # that open thousands of connections and trickle bytes). An HTTP/2
-                # client may run 100 requests at once per connection. There is no
-                # whole-request timeout here on purpose: it would also cut off
-                # WebSockets, which are one request that lasts for hours.
+                # client may run 100 requests at once per connection. The body has
+                # to be there within 10 s as well. (A WebSocket is one request that
+                # lasts for hours, but this clock stops with our answer to it.)
                 request_headers_timeout: 10s
+                request_timeout: 10s
                 http2_protocol_options:
                   max_concurrent_streams: 100
                   initial_stream_window_size: 65536
@@ -241,6 +258,30 @@ static_resources:
                 # apps handle one format whichever layer refused them.
                 local_reply_config:
                   mappers:
+                    # Envoy has not got core-platform's keys yet (both have just been
+                    # started), so it cannot check any token. A 401 would tell the
+                    # apps that their login is over; it is only a matter of seconds.
+                    - filter:
+                        extension_filter:
+                          name: envoy.access_loggers.extension_filters.cel
+                          typed_config:
+                            "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
+                            expression: "response.code_details.startsWith('jwt_authn_access_denied{Jwks')"
+                      status_code: 503
+                      headers_to_add:
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: x-edge-rejected, value: no-keys-yet }
+                        - append_action: OVERWRITE_IF_EXISTS_OR_ADD
+                          header: { key: retry-after, value: "2" }
+                      body_format_override:
+                        content_type: application/problem+json
+                        json_format:
+                          type: about:blank
+                          title: Service Unavailable
+                          status: 503
+                          detail: Logins cannot be checked right now; retry in a moment.
+                          code: DEPENDENCY_UNAVAILABLE
+                          request_id: "%REQ(X-REQUEST-ID):64%"
                     - filter:
                         status_code_filter:
                           comparison: { op: EQ, value: { default_value: 401, runtime_key: edge.local_reply.401 } }
@@ -320,6 +361,10 @@ static_resources:
                         # Driver and rider apps: long-lived WebSockets to the Go gateway.
                         - name: socket
                           match: { prefix: "/ws/" }
+                          typed_per_filter_config:   # a socket has no end to wait for
+                            envoy.filters.http.buffer:
+                              "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.BufferPerRoute
+                              disabled: true
                           stat_prefix: socket
                           route:
                             cluster: location_gateway
@@ -574,11 +619,11 @@ static_resources:
                             # Keys are fetched at startup and every 5 minutes, so a
                             # newly added signing key is picked up without a restart.
                             # If core-platform is not up, Envoy logs a warning and
-                            # tries again every 5 s; until it has the key, calls that
-                            # need a token get 401 (nothing can be verified).
+                            # tries again every 2 s; until it has the key, calls that
+                            # need a token get 503 and not 401 (local_reply_config).
                             cache_duration: 300s
                             async_fetch:
-                              failed_refetch_duration: 5s
+                              failed_refetch_duration: 2s
                             retry_policy:
                               num_retries: 3
                               retry_back_off: { base_interval: 0.2s, max_interval: 2s }
@@ -608,6 +653,17 @@ static_resources:
                         transport_api_version: V3
                         grpc_service:
                           envoy_grpc: { cluster_name: rate_limit_service }
+
+                  # --- 4. A service only gets requests that are complete -------------
+                  # A phone in a tunnel sends slowly, an attacker does so on
+                  # purpose. Passed on at once, each such request would hold one of
+                  # the places for logins (circuit breaker below) for as long as it
+                  # likes: with 64 of them nobody could log in any more. Here it only
+                  # costs a little memory. Our largest request is a few KB.
+                  - name: envoy.filters.http.buffer
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+                      max_request_bytes: 65536
 
                   - name: envoy.filters.http.router
                     typed_config:
@@ -680,7 +736,8 @@ static_resources:
       # (LOGICAL_DNS would use only the first address: one pod, no balancing.)
       type: STRICT_DNS
       dns_lookup_family: V4_ONLY
-      connect_timeout: 0.5s
+      # Includes the encryption, for which a pod under full load needs some 100 ms.
+      connect_timeout: 1.5s
       # "Power of two choices": pick 2 hosts at random, send to the one with
       # fewer requests in flight. Steers away from a slow pod (e.g. in a GC
       # pause) without every Envoy rushing to the same "least busy" pod.
@@ -707,12 +764,21 @@ static_resources:
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          # HTTP/2: each Envoy thread needs one connection for all its requests. With
+          # HTTP/1.1 every request needs its own, and one that takes longer than 2.5 s ends by
+          # closing it: a slow app would also have to open a new encrypted connection for
+          # each of those. Here only the late request is cancelled (common.web.FewConnections
+          # in core-platform).
           explicit_http_config:
-            http_protocol_options: {}
-          # Envoy closes an idle connection to the app after 60 s, before
-          # Tomcat would (75 s, server.tomcat.keep-alive-timeout). If Tomcat
-          # closed first, Envoy could send a request down a connection at the
-          # very moment it closes, and the rider would get a random 503.
+            http2_protocol_options:
+              # Everything hangs on one connection, so a dead one has to be noticed: a pod
+              # whose machine has lost its power does not say goodbye. But a pod under full
+              # load answers late, and closing its connection ends all requests on it: with
+              # 3 s instead of 10 a load test lost 55 connections that way.
+              connection_keepalive: { interval: 10s, timeout: 10s }
+          # Envoy closes an idle connection to the app after 60 s, before Tomcat
+          # would (75 s). If Tomcat closed first, Envoy could send a request down a
+          # connection at the very moment it closes.
           common_http_protocol_options:
             idle_timeout: 60s
       # Circuit breaker: the most work Envoy lets through to core-platform at
@@ -727,11 +793,8 @@ static_resources:
       # lend each other spare room, so HIGH + DEFAULT is sized to what
       # core-platform can take.
       #
-      # max_connections is well above max_requests on purpose: idle
-      # connections count too, and each Envoy worker thread keeps its own
-      # pool; at max_connections = max_requests, idle connections parked in
-      # one thread blocked another thread's queue until its requests timed
-      # out (found by `make edge-verify`).
+      # max_connections is only a last limit: with HTTP/2 each Envoy thread
+      # opens one per pod and priority.
       #
       # max_pending_requests is as large as max_requests: nobody waits for a free
       # place here, only for a new connection, and an encrypted one takes some

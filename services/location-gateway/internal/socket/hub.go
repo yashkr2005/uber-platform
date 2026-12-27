@@ -33,6 +33,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -209,6 +210,11 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims, err := h.opt.Verifier.Verify(r.Context(), token)
+	if errors.Is(err, auth.ErrNoKeys) { // nothing is wrong with the token: never a 401
+		w.Header().Set("Retry-After", "1")
+		h.refuse(w, r, http.StatusServiceUnavailable, "DEPENDENCY_UNAVAILABLE", "Logins cannot be checked right now; retry in a moment.")
+		return
+	}
 	if err != nil {
 		log.Info("ws_token_rejected", "error", err)
 		h.unauthenticated(w, r)

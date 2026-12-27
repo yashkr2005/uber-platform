@@ -6,7 +6,8 @@
 #  - both configurations are valid;
 #  - every alert rule fires when it should and stays quiet when it should not
 #    (infra/prometheus/alerts_test.yml), and no rule is without a test;
-#  - the dashboards' JSON matches scripts/monitoring/dashboards.py.
+#  - the dashboards' JSON matches scripts/monitoring/dashboards.py;
+#  - every alert has a runbook, and what it names exists (docs/RUNBOOKS.md).
 #
 # Usage: make monitoring-verify
 # =============================================================================
@@ -31,6 +32,7 @@ docker run --rm --network none -v "$ROOT/infra/alertmanager":/etc/alertmanager:r
 if alertmanager -e STAND_INS=no; then echo "Alertmanager starts in production although nobody would get its mail"; exit 1; fi
 if alertmanager "${real[@]}"; then echo "Alertmanager starts without the key for real mail"; exit 1; fi
 python3 scripts/monitoring/dashboards.py --check
+python3 scripts/monitoring/runbooks.py
 
 names() { sed -n "s/^ *- alert: *//p" infra/prometheus/alerts.yml; }
 for alert in $(names); do

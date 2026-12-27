@@ -90,6 +90,8 @@ services:
       - "ssl_min_protocol_version=TLSv1.3"
       - "-c"
       - "wal_keep_size=512MB"           # So far the read replica may fall behind (or be stopped) and still catch up
+      - "-c"
+      - "max_slot_wal_keep_size=2GB"    # So far the backups may: a full disk here would be worse than a new copy there
       # password_encryption defaults to scram-sha-256 in PostgreSQL 14+ (MD5 is deprecated).
     shm_size: 256mb                     # Docker's default 64 MB /dev/shm breaks parallel queries
     volumes:
@@ -141,6 +143,43 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+    networks:
+      - uber-net
+
+  # ---------------------------------------------------------------------------
+  # 1c. Backups (Day 25): takes in every change as it happens, copies the whole
+  # database once a day, and restores each copy into an empty database to see that
+  # it works (postgres/backup.sh). `make restore AT=...` brings one back.
+  # ---------------------------------------------------------------------------
+  postgres-backup:
+    image: postgres:16.16-alpine
+    container_name: uber-postgres-backup
+    depends_on:
+      db-roles:                         # creates its login on the main database
+        condition: service_completed_successfully
+    user: postgres
+    entrypoint: ["bash", "/backup.sh"]
+    command: ["run"]
+    environment:
+      PRIMARY_HOST: postgres
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:?run make env}
+      PGADMIN: ${POSTGRES_USER}
+      PGDB: ${POSTGRES_DB}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+    volumes:
+      - pg_backups:/var/lib/postgresql/data
+      - tls_public:/tls:ro
+      - ./postgres/backup.sh:/backup.sh:ro
+    <<: *hardened
+    read_only: true
+    tmpfs: ["/tmp"]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "pgrep", "pg_receivewal"]   # every change arrives here
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 6
     networks:
       - uber-net
 
@@ -492,8 +531,8 @@ services:
   # so it can never push the database or Kafka out of a small Docker VM.
   # ===========================================================================
 
-  # One-shot: creates the logins of core-platform, the exporters (read-only) and the
-  # read replica, or gives them the passwords of infra/.env, then exits.
+  # One-shot: creates the logins of core-platform, the exporters (read-only), the read
+  # replica and the backups, or gives them the passwords of infra/.env, then exits.
   db-roles:
     image: postgres:16.16-alpine
     container_name: uber-db-roles
@@ -514,12 +553,14 @@ services:
       APP_DB_PASSWORD: ${APP_DB_PASSWORD}
       MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD}
       REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?run make env}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:?run make env}
     volumes:
       - ./postgres/app-role.sql:/app-role.sql:ro
       - ./postgres/monitor-role.sql:/monitor-role.sql:ro
       - ./postgres/replica-role.sql:/replica-role.sql:ro
+      - ./postgres/backup-role.sql:/backup-role.sql:ro
       - tls_public:/tls:ro
-    entrypoint: ["psql", "-q", "-f", "/app-role.sql", "-f", "/monitor-role.sql", "-f", "/replica-role.sql"]
+    entrypoint: ["psql", "-q", "-f", "/app-role.sql", "-f", "/monitor-role.sql", "-f", "/replica-role.sql", "-f", "/backup-role.sql"]
     networks:
       - uber-net
 
@@ -721,6 +762,7 @@ volumes:
   tls_location_gateway:
   pg_data:
   pg_replica_data:
+  pg_backups:
   payment_orders:
   kafka_data:
   prometheus_data:

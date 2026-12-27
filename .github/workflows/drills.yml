@@ -1,0 +1,74 @@
+# What takes too long for every push: how fast is it, does anybody notice an attack, and what
+# happens when something breaks while people ride. Once a week, and by hand (Actions, "Drills",
+# "Run workflow"). GitHub's machines are no servers, but they are always equally fast. The laptop
+# this was written on is not: hot, or with an empty battery, it is ten times slower.
+#
+# As in ci.yml: no secret is stored on GitHub, the token can only read, actions are pinned.
+name: Drills
+
+on:
+  push: { branches: [day-25] }   # only until the workflow is on main
+  schedule:
+    - cron: "47 2 * * 1"   # Mondays, 08:17 in India
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Only this one
+        type: choice
+        default: all
+        options: [all, load, sockets, attacks, outages, backups]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # with pipefail: a failed test stays failed behind "| tee"
+
+jobs:
+  which:
+    name: Which ones
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      drills: ${{ steps.pick.outputs.drills }}
+    steps:
+      - id: pick
+        env: { ONLY: "${{ inputs.only || 'all' }}" }
+        run: |
+          [[ $ONLY = all ]] && list='["load","sockets","attacks","outages","backups"]' || list="[\"$ONLY\"]"
+          echo "drills=$list" >> "$GITHUB_OUTPUT"
+
+  drill:
+    name: ${{ matrix.drill }}
+    needs: which
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        drill: ${{ fromJSON(needs.which.outputs.drills) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: make prod-up STAND_INS=yes
+      - name: Run it
+        env: { DRILL: "${{ matrix.drill }}" }
+        run: |
+          nproc; free -m | sed -n 2p
+          {
+            echo '```'
+            case $DRILL in
+              load)    for rate in 5 10 20 40; do echo "== $rate bookings a second"; make load-test RATE=$rate; done
+                       echo "== 10 bookings a second, with traces"; make load-test RATE=10 TRACES=yes ;;
+              sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
+              attacks) make attacks ;;
+              outages) make chaos ;;
+              backups) make backup-test ;;
+            esac
+            echo '```'
+          } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        run: |
+          docker ps -a --format '{{.Names}} {{.Status}}'
+          for c in core-platform location-gateway envoy postgres redis; do echo "== $c"; docker logs --tail 60 "uber-$c" 2>&1 | cut -c1-1200; done

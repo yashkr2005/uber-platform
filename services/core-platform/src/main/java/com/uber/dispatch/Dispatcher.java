@@ -1,6 +1,7 @@
 package com.uber.dispatch;
 
 import com.uber.common.db.Sql;
+import com.uber.common.resilience.Pace;
 import com.uber.common.tracing.Tracing;
 import com.uber.dispatch.DriverSearch.Candidate;
 import com.uber.driver.DriverPresence;
@@ -51,6 +52,9 @@ public class Dispatcher {
     /** Then a step gives up, long before its lease ends: Redis, map and gateway can all be slow at once. */
     private static final Duration STEP = Duration.ofSeconds(5);
 
+    /** A step usually takes 15 to 50 ms. */
+    private static final Duration QUICK = Duration.ofMillis(300);
+
     private enum Step { OFFERED, NOBODY, GAVE_UP, GONE, FAILED }
 
     private final JdbcClient jdbc;
@@ -63,6 +67,7 @@ public class Dispatcher {
     private final MeterRegistry meters;
     private final Timer delay;
     private final Semaphore slots;
+    private final Pace pace;
     private final ExecutorService threads = Executors.newVirtualThreadPerTaskExecutor();
     private volatile State state = new State(0, 0, 0, 0);
     private volatile boolean reported;
@@ -78,6 +83,7 @@ public class Dispatcher {
         this.properties = properties;
         this.meters = meters;
         this.slots = new Semaphore(properties.parallel());
+        this.pace = new Pace(properties.parallel(), QUICK);
         for (Step step : Step.values()) {
             timer(step);
         }
@@ -87,6 +93,7 @@ public class Dispatcher {
         Gauge.builder("trips.searching", () -> state.searching()).description("Trips that look for a driver").register(meters);
         Gauge.builder("trips.riding", () -> state.riding()).description("Trips with a driver that have not ended").register(meters);
         Gauge.builder("trips.old", () -> state.old()).description("Trips that have not ended after six hours").register(meters);
+        Gauge.builder("dispatch.allowed", pace::allowed).description("Trips that may be worked on at the same time: fewer after a start and after failures").register(meters);
         Gauge.builder("dispatch.overdue", () -> state.overdueSeconds()).baseUnit("seconds")
                 .description("How long the trip that waits longest should have been looked at").register(meters);
     }
@@ -118,18 +125,23 @@ public class Dispatcher {
 
     /** Not at the next round: a rider who has just booked looks at the screen. */
     private void lookNow(UUID tripId) {
-        if (slots.tryAcquire()) {
+        if (running() < pace.allowed() && slots.tryAcquire()) {
             start(() -> claim("trip_id = :trip AND", tripId, 1).forEach(this::step));
-        }   // else every slot is busy, and the next round takes it
+        }   // else there is enough to do, and the next round takes it
+    }
+
+    private int running() {
+        return properties.parallel() - slots.availablePermits();
     }
 
     @Scheduled(fixedDelay = 200)
     void round() {
+        int most = pace.allowed() - running();   // before the next line, which takes all slots
         int free = slots.drainPermits();
         int started = 0;
         try {
-            if (free > 0) {
-                for (Search trip : claim("", null, free)) {
+            if (Math.min(free, most) > 0) {
+                for (Search trip : claim("", null, Math.min(free, most))) {
                     start(() -> step(trip));
                     started++;
                 }
@@ -147,11 +159,14 @@ public class Dispatcher {
 
     /** For a caller that holds a slot; the slot is given back when the work is done. */
     private void start(Runnable work) {
+        long started = System.nanoTime();
         threads.execute(() -> {
             try {
                 work.run();
+                pace.worked(System.nanoTime() - started);
             } catch (DataAccessException | TransactionException e) {
                 // The trip is due again when its lease ends.
+                pace.failed();
                 timer(Step.FAILED).record(Duration.ZERO);
                 log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("dispatch_step_failed");
             } catch (RuntimeException e) {

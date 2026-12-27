@@ -362,6 +362,40 @@ func TestRunKeepsRetryingWhileOtherFetchesRun(t *testing.T) {
 	}
 }
 
+// core-platform was slow at the moment this pod started. With the usual gap of 30 s
+// everybody was locked out for that long, and was told that their token was wrong.
+func TestWithoutKeysItAsksEverySecondAndBlamesNoToken(t *testing.T) {
+	k1, _ := keys(t)
+	ks := newKeyServer(t, jwkOf("k1", &k1.PublicKey))
+	ks.fail(http.StatusServiceUnavailable)
+	v := NewVerifier(Config{JWKSURL: ks.URL, Issuer: "uber-platform", Audience: "uber-apps"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	good := sign(t, k1, "k1")
+	if _, err := v.Verify(context.Background(), good); !errors.Is(err, ErrNoKeys) || errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("a good token before the keys are there: %v", err)
+	}
+	for i := 0; i < 50; i++ { // a crowd at the door asks core-platform once, not fifty times
+		_, _ = v.Verify(context.Background(), good)
+	}
+	if n := ks.hits.Load(); n != 1 {
+		t.Fatalf("%d fetches within the first moment", n)
+	}
+	ks.fail(http.StatusOK)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go v.Run(ctx)
+	for deadline := time.Now().Add(5 * time.Second); !v.Ready(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no keys five seconds after core-platform was back")
+		}
+	}
+	if _, err := v.Verify(context.Background(), good); err != nil {
+		t.Fatalf("with the keys: %v", err)
+	}
+	if _, err := v.Verify(context.Background(), sign(t, k1, "unknown")); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("an unknown key ID once the keys are there: %v", err)
+	}
+}
+
 func TestRunRetriesUntilTheKeysLoad(t *testing.T) {
 	k1, _ := keys(t)
 	ks := newKeyServer(t, jwkOf("k1", &k1.PublicKey))

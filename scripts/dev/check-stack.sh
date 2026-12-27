@@ -69,7 +69,7 @@ is() { [[ "$1" == "$2" ]] || { echo "got \"$1\", not \"$2\""; return 1; }; }
 has() { grep -q -- "$1" <<<"$2" || { echo "no \"$1\" in: $(head -c 200 <<<"$2")"; return 1; }; }
 
 echo "Containers (${PRODUCTION:+production }profile${PRODUCTION:+, ${STAND_INS:+with }${STAND_INS:-without}${STAND_INS:+} stand-ins})" | sed 's/with yes/with/'
-for c in postgres postgres-replica pgbouncer redis redis-ratelimit kafka envoy prometheus alertmanager grafana; do
+for c in postgres postgres-replica postgres-backup pgbouncer redis redis-ratelimit kafka envoy prometheus alertmanager grafana; do
   check "uber-$c is healthy" healthy "uber-$c"
 done
 [[ -n $STAND_INS ]] && for c in payment-simulator mailpit; do check "uber-$c is healthy (a stand-in)" healthy "uber-$c"; done
@@ -97,6 +97,29 @@ check "follows the main database" replica_has
 check "PgBouncer reaches it as uber_core_replica" is \
   "$(sql "$APP_DB_PASSWORD" "host=pgbouncer port=5432 dbname=uber_core_replica user=uber_app" 'select pg_is_in_recovery()')" t
 refuse "nobody can write to it" sql "$PW" "host=postgres-replica dbname=$DB user=$U" "create table x()"
+
+echo "Backups"
+backup_has() {   # what the main database writes now is saved within 5 s
+  local at; at=$(own 'select pg_current_wal_flush_lsn()')
+  for _ in $(seq 25); do
+    [[ "$(own "select flush_lsn >= '$at' from pg_stat_replication where application_name = 'uber_backup'")" = t ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+proven() {       # the first one is made within a minute after the first start
+  for _ in $(seq 120); do
+    [[ "$(own "select restored_at > now() - interval '26 hours' from backups order by name desc limit 1")" = t ]] && return 0
+    sleep 0.5
+  done
+  docker logs --tail 5 uber-postgres-backup 2>&1; return 1
+}
+check "every change of the database is saved at once" backup_has
+if [[ -n "$(own "select to_regclass('backups')")" ]]; then
+  check "the newest copy is of today, and it has been restored to see that it works" proven
+else
+  printf '  \033[33mSKIP\033[0m  no copy yet: core-platform has not created the tables (make core-run)\n'
+fi
 
 echo "PgBouncer (the path the app uses)"
 P="host=pgbouncer port=5432"
@@ -136,6 +159,11 @@ TRIP="$EDGE/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218"
 check "an /api/ call without an access token gets 401 UNAUTHENTICATED from Envoy" has '"code":"UNAUTHENTICATED"' "$(edge "$TRIP")"
 check "a forged access token gets 401 from Envoy" is "$(code -H 'Authorization: Bearer forged.jwt.token' "$TRIP")" 401
 refuse "the payment provider needs no token (it signs) ..." grep -qi '^x-edge-rejected' <<<"$(edge -o /dev/null -D- -X POST "$EDGE/api/v1/webhooks/payments")"
+# The provider's stand-in comes in unencrypted, on :8000. 401 is core-platform's answer to a wrong signature.
+inner_door() {
+  docker exec uber-envoy bash -c "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'POST /api/v1/webhooks/payments HTTP/1.1\r\nHost: envoy\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}' >&3 && timeout 4 head -1 <&3" | tr -d '\r'
+}
+[[ -n $PRODUCTION ]] && check "... and its messages reach core-platform, which refuses a forged one" is "$(inner_door)" "HTTP/1.1 401 Unauthorized"
 check "... but /api/v1/webhooks/../me does" has 'x-edge-rejected: unauthenticated' "$(edge -o /dev/null -D- -X POST --path-as-is "$EDGE/api/v1/webhooks/../me" | tr 'A-Z' 'a-z')"
 check "an unsafe X-Request-Id gets 400 from Envoy" is "$(code -H 'X-Request-Id: bad id' "$EDGE/")" 400
 idle() {
@@ -179,6 +207,10 @@ else
 fi
 
 echo "Monitoring"
+if [[ -n "$(own "select to_regclass('backups')")" ]]; then
+  runbook_queries() { python3 "$ROOT/scripts/monitoring/runbooks.py" --sql | docker exec -i uber-postgres psql -U "$U" -d "$DB" -Xq -v ON_ERROR_STOP=1 >/dev/null; }
+  check "every query in the runbooks works on this database" runbook_queries
+fi
 check "Jaeger's page answers" inside uber-envoy jaeger 16686 /
 while read -r result what; do
   case $result in ok) ok "$what" ;; *) bad "$what" ;; esac

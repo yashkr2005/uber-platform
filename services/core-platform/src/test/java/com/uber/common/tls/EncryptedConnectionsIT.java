@@ -1,5 +1,6 @@
 package com.uber.common.tls;
 
+import com.uber.common.web.FewConnections;
 import com.uber.support.Certificates;
 import com.uber.support.Road;
 import io.micrometer.core.instrument.Counter;
@@ -47,6 +48,11 @@ import java.nio.file.StandardCopyOption;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,10 +70,13 @@ class EncryptedConnectionsIT {
     static Path tls;
     static ConfigurableApplicationContext app;
     static int port;
+    static final Set<Integer> CONNECTIONS = ConcurrentHashMap.newKeySet();
+    /** Opens once so many requests are inside at the same moment. */
+    static volatile CountDownLatch together = new CountDownLatch(0);
 
     /** Not annotated: the real app looks for its parts under com.uber, and in tests it sees this class too. */
     @ImportAutoConfiguration({SslAutoConfiguration.class, TomcatServletWebServerAutoConfiguration.class, KafkaAutoConfiguration.class})
-    @Import(InternalTls.class)
+    @Import({InternalTls.class, FewConnections.class})
     static class OnlyTheDoor {
         @Bean
         MeterRegistry meters() {
@@ -79,6 +88,15 @@ class EncryptedConnectionsIT {
             return new ServletRegistrationBean<>(new HttpServlet() {
                 @Override
                 protected void doGet(HttpServletRequest request, HttpServletResponse response) throws IOException {
+                    CONNECTIONS.add(request.getRemotePort());
+                    if (request.getRequestURI().equals("/together")) {
+                        together.countDown();
+                        try {
+                            together.await(20, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
                     response.getWriter().print("hello");
                 }
             }, "/*");
@@ -122,6 +140,39 @@ class EncryptedConnectionsIT {
         assertThat(answer.statusCode()).isEqualTo(200);
         assertThat(answer.body()).isEqualTo("hello");
         assertThat(answer.sslSession().orElseThrow().getProtocol()).isEqualTo("TLSv1.3");
+    }
+
+    /**
+     * With one connection per request, every request that took too long would cost a new encrypted
+     * connection, just when the app is slow already.
+     */
+    @Test
+    void allRequestsOfEnvoyShareOneConnection() throws Exception {
+        try (HttpClient envoy = HttpClient.newBuilder().sslContext(as("envoy")).build()) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create("https://localhost:" + port + "/together")).build();
+            CONNECTIONS.clear();
+            assertThat(envoy.send(request, HttpResponse.BodyHandlers.ofString()).version()).isEqualTo(HttpClient.Version.HTTP_2);
+
+            together = new CountDownLatch(200);
+            var answers = IntStream.range(0, 200).mapToObj(i -> envoy.sendAsync(request, HttpResponse.BodyHandlers.ofString())).toList();
+            assertThat(together.await(20, TimeUnit.SECONDS)).as("200 requests are being worked on at the same time").isTrue();
+            for (var answer : answers) {
+                assertThat(answer.get(20, TimeUnit.SECONDS).body()).isEqualTo("hello");
+            }
+
+            // Envoy gives up on what takes too long. That must not end the connection with all the others on it.
+            together = new CountDownLatch(1_000_000);
+            for (int round = 0; round < 6; round++) {
+                var givenUp = IntStream.range(0, 50).mapToObj(i -> envoy.sendAsync(request, HttpResponse.BodyHandlers.ofString())).toList();
+                Thread.sleep(50);
+                givenUp.forEach(answer -> answer.cancel(true));
+            }
+            while (together.getCount() > 0) {
+                together.countDown();
+            }
+            assertThat(envoy.send(request, HttpResponse.BodyHandlers.ofString()).body()).isEqualTo("hello");
+            assertThat(CONNECTIONS).as("connections for 502 requests").hasSize(1);
+        }
     }
 
     @Test

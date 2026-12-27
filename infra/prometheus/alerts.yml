@@ -159,6 +159,25 @@ groups:
           summary: "The slowest 1% of requests take over {{ $value | humanizeDuration }}; Envoy gives up at 2.5 s"
           action: "Compare database pool waits and Redis breaker state on the core-platform dashboard"
 
+      # The app itself refuses what it cannot answer in time (common.web.RequestLimit). For some
+      # seconds after a start that is normal: Java is still slow then.
+      - alert: CoreRefusingRequests
+        expr: sum by (kind) (rate(requests_refused_total[2m])) > 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "core-platform refuses {{ $value | humanize }} requests per second ({{ $labels.kind }}): it answers too slowly"
+          action: "On the core-platform dashboard: what is slow, database pool, Redis, pauses, CPU? If nothing is, more pods are needed"
+
+      # Writing the log never holds up a request (common.logging.LogQueue), so lines are lost
+      # when more is said than can be written.
+      - alert: LogLinesLost
+        expr: sum by (instance) (increase(log_lines_lost_total[5m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has dropped {{ $value | humanize }} log lines in 5 minutes"
+          action: "Look for one message that repeats itself (make logs s=core-platform), and whether the machine is short of CPU"
+
       - alert: CoreDatabasePoolExhausted
         expr: max by (instance) (hikaricp_connections_pending) > 0
         for: 1m
@@ -446,6 +465,35 @@ groups:
         annotations:
           summary: "The copy of the database is away or too far behind; the main one answers history"
           action: "docker logs uber-postgres-replica. If it says 'requested WAL segment has already been removed', it was away for too long: make replica-rebuild"
+
+  # The database, given back as it was at any second (infra/postgres/backup.sh).
+  - name: backups
+    rules:
+      - alert: BackupTooOld
+        expr: min(backup_age_seconds{what="taken"}) > 26 * 3600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The newest copy of the database is {{ $value | humanizeDuration }} old; there should be one every day"
+          action: "docker logs uber-postgres-backup has the reason (disk full, login, network). Then: make backup"
+
+      # The proof comes right after the copy, so a day without one can only mean that it failed.
+      - alert: BackupNotProven
+        expr: min(backup_age_seconds{what="restored"}) > 27 * 3600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "No copy of the database has been restored for {{ $value | humanizeDuration }}: nobody knows whether they work"
+          action: "docker logs uber-postgres-backup: backup_is_worthless names the copy, the lines before it the reason. Then: make backup"
+
+      # Without the exporter nothing is known about it: TargetDown says so.
+      - alert: BackupStreamStopped
+        expr: (max(pg_replication_slots_active{slot_name="backup"}) or vector(0)) == 0 and on() max(pg_up) == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost"
+          action: "docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it"
 
   - name: location-gateway
     rules:

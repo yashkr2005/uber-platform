@@ -27,16 +27,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdlog "log"
 	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
 // ErrShutdownTimeout: in-flight work outlived SHUTDOWN_TIMEOUT and was cut off.
@@ -84,7 +87,7 @@ type Server struct {
 // problem+json.
 func New(cfg config.Config, log *slog.Logger, opts Options) *Server {
 	s := &Server{cfg: cfg, opts: opts, log: log}
-	errorLog := slog.NewLogLogger(log.Handler(), slog.LevelWarn) // net/http's own errors, as JSON
+	errorLog := stdlog.New(&serverLog{log: log, handshakes: logging.NewThrottle(handshakeLogEvery)}, "", 0)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", httpx.NotFound)
@@ -134,6 +137,27 @@ func New(cfg config.Config, log *slog.Logger, opts Options) *Server {
 		ErrorLog:          errorLog,
 	}
 	return s
+}
+
+// handshakeLogEvery: failed handshakes write one line in this time.
+const handshakeLogEvery = 10 * time.Second
+
+// serverLog writes net/http's own errors as JSON. When a whole city reconnects,
+// thousands of handshakes are given up half-way; one line per phone would cost
+// time that the others need.
+type serverLog struct {
+	log        *slog.Logger
+	handshakes *logging.Throttle
+}
+
+func (l *serverLog) Write(line []byte) (int, error) {
+	message := strings.TrimSpace(string(line))
+	if !strings.Contains(message, "TLS handshake error") {
+		l.log.Warn(message)
+	} else if ok, held := l.handshakes.Allow(); ok {
+		l.log.Warn("tls_handshake_failed", "error", message, "similar_failures_not_logged", held)
+	}
+	return len(line), nil
 }
 
 func probe(w http.ResponseWriter, status int, state string) {
