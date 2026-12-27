@@ -172,7 +172,7 @@ uber:
     password-hashing:
       max-concurrent: 0         # Argon2id hashes at once; 0 = half the CPUs, so a login rush
                                 # leaves the other half to users already logged in
-      max-wait: 1s              # then 503 AUTH_BUSY, well inside Envoy's 2.5 s
+      max-wait: 500ms           # then 503 AUTH_BUSY: longer, and the whole pod would count as too slow (uber.requests.late)
     captcha:
       secret-key: ${TURNSTILE_SECRET}
       verify-url: https://challenges.cloudflare.com/turnstile/v0/siteverify
@@ -181,7 +181,7 @@ uber:
       phone-window: 15m         # ... within 15 minutes -> CAPTCHA first
       ip-fail-threshold: 10     # failed logins from one address ...
       ip-window: 10m            # ... within 10 minutes -> CAPTCHA first
-      all-fail-threshold: 120   # failed logins of everybody together ...
+      all-fail-threshold: 120   # failed logins of everybody together, and those that found no time ...
       all-window: 1m            # ... within a minute -> CAPTCHA first, for every login: a botnet has
                                 # an address and a phone for each try. Raise it as the platform grows:
                                 # about one honest login in ten is a typing mistake

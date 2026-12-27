@@ -18,6 +18,7 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts/lib"))
+import cpu_profile  # noqa: E402
 from apps import ENV, PATH, ROOT, check, inspect, run  # noqa: E402
 
 DB = "uber_load"
@@ -42,12 +43,15 @@ class Testbed:
 
     def __init__(self, drivers, riders, stop=(), java="", captcha=False, sockets=None, **memory):
         """captcha: with a stand-in for Cloudflare (tests/load/captcha.go);
+        PROFILE=yes in the environment: afterwards a list of what core-platform's CPU time was used for;
         sockets: how many one gateway takes, if not what production allows;
         memory: core, gateway, envoy, e.g. gateway="1g"; without it, what production has"""
         self.drivers, self.riders, self.stopped = drivers, riders, [f"uber-{name}" for name in stop]
-        self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-")
+        self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-", ignore_cleanup_errors=True)
         self.env = {"STAND_INS": "yes", "TESTBED": self.folder.name, "TESTBED_JAVA": java, **{f"{name.upper()}_MEMORY": size for name, size in memory.items()}}
-        self.phones, self.captcha = None, captcha
+        self.phones, self.captcha, self.profile = None, captcha, os.environ.get("PROFILE") == "yes"
+        if self.profile:   # it begins when the app runs and people are on their way
+            self.env["TESTBED_JAVA"] = f"{java} -XX:StartFlightRecording=delay=100s,settings=profile,dumponexit=true,filename=/out/core.jfr -XX:FlightRecorderOptions=repository=/out,stackdepth=200".strip()
         if sockets:
             self.env["GATEWAY_SOCKETS"] = str(max(sockets, 4000))
         if captcha:
@@ -63,6 +67,9 @@ class Testbed:
             files.append(pathlib.Path(self.folder.name) / "quiet.yml")
             files[-1].write_text("services:\n  core-platform:\n    environment:\n      MANAGEMENT_OPENTELEMETRY_TRACING_EXPORT_OTLP_ENDPOINT: !reset null\n"
                                  "  location-gateway:\n    environment:\n      OTLP_TRACES_ADDR: !reset null\n")
+        if ours and self.profile:
+            files.append(pathlib.Path(self.folder.name) / "profile.yml")
+            files[-1].write_text(f'services:\n  core-platform:\n    volumes: ["{self.folder.name}:/out"]\n')
         profiles = ["stand-ins"] + (["osrm"] if (ROOT / "infra/osrm/data/map.osrm.properties").exists() else [])
         return docker("compose", *(w for f in files for w in ("-f", str(ROOT / f))), *(w for p in profiles for w in ("--profile", p)), *words,
                       seconds=seconds, env=self.env if ours else {"STAND_INS": "yes"})
@@ -76,7 +83,7 @@ class Testbed:
             place = pathlib.Path(self.folder.name) / "pgbouncer.ini"
             place.write_text(settings.replace("dbname=uber_core", f"dbname={DB}"))
             place.chmod(0o644)
-            os.chmod(self.folder.name, 0o755)
+            os.chmod(self.folder.name, 0o777 if self.profile else 0o755)   # Java writes its recording there
             for name in self.stopped:
                 run("docker", "stop", "-t", "10", name)
             docker("stop", "uber-core-platform", "uber-pgbouncer")
@@ -104,6 +111,8 @@ class Testbed:
         if self.captcha:
             run("docker", "rm", "uber-load-bots")
         run("docker", "stop", "uber-core-platform", "uber-pgbouncer", seconds=120)
+        if self.profile and (pathlib.Path(self.folder.name) / "core.jfr").exists():
+            cpu_profile.show(pathlib.Path(self.folder.name) / "core.jfr")
         self.services(ours=False)
         sql(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)", ENV["POSTGRES_DB"])
         for name in self.stopped:

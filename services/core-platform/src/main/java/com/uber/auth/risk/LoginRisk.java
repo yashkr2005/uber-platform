@@ -64,6 +64,14 @@ public class LoginRisk {
     public void recordFailure(String phoneHash, String clientAddress) {
         redis.execute(COUNT, List.of(phoneKey(phoneHash)), String.valueOf(config.phoneWindow().toMillis()));
         redis.execute(COUNT, List.of(addressKey(clientAddress)), String.valueOf(config.ipWindow().toMillis()));
+        recordFlood();
+    }
+
+    /**
+     * A try nobody had the time to look at: no fault of this phone or address, but in a flood most
+     * tries end like that. Without them the count would need a quarter of the minute to see one.
+     */
+    public void recordFlood() {
         redis.execute(COUNT, List.of(EVERYBODY), String.valueOf(config.allWindow().toMillis()));
     }
 

@@ -20,6 +20,7 @@ C = {
  "limit": (lambda: sub(J + "common/web/RequestLimit.java", "(begins ? refusedToBegin : refused).increment();\n            return false;", "return true;"), mvn("RequestLimitTest")),
  "rides-first": (lambda: sub(J + "common/web/RequestLimit.java", "if (!begins || toBegin.get(until)) {", "if (!begins || toBegin != null) {"), mvn("RequestLimitTest")),
  "login-flood": (lambda: sub(J + "auth/risk/LoginRisk.java", "return count(counts, 2) >= config.allFailThreshold() ? Optional.of(Reason.EVERYBODY) : Optional.empty();", "return Optional.empty();"), mvn(it="AuthApiIT")),
+ "flood-busy": (lambda: sub(J + "auth/risk/PasswordCheck.java", "risk.recordFlood();", ""), mvn(it="AuthApiIT")),
  "log": (lambda: rx(J + "common/logging/LogQueue.java", r"super\.append\(event\);", "console.doAppend(event);"), mvn("LogQueueTest")),
  "streams": (lambda: sub(J + "common/web/FewConnections.java", "http2.setMaxConcurrentStreamExecution(AT_ONCE);", "http2.setMaxConcurrentStreamExecution(20);"), mvn(it="EncryptedConnectionsIT")),
  "age": (lambda: sub(J + "common/db/BackupAge.java", "coalesce(max(b.finished_at), v.since)", "max(b.finished_at)"), mvn(it="BackupAgeIT")),

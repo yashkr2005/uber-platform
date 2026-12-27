@@ -52,7 +52,13 @@ public class PasswordCheck {
             captcha.require(captchaToken, clientAddress);
         });
         // Always one full Argon2id check, account or not: the reply time must not reveal which.
-        boolean right = passwords.matches(password, user.map(UserEntity::getPasswordHash).orElse(null));
+        boolean right;
+        try {
+            right = passwords.matches(password, user.map(UserEntity::getPasswordHash).orElse(null));
+        } catch (ApiException busy) {   // AUTH_BUSY: more tries than we can look at are a flood too
+            risk.recordFlood();
+            throw busy;
+        }
         if (right && user.isPresent() && user.get().isActive()) {
             risk.clear(phoneHash);
             return true;

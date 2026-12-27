@@ -72,10 +72,10 @@ jobs:
           {
             echo '```'
             case $WHICH in
-              load)    for rate in 5 10 20; do echo "== $rate bookings a second"; make load-test RATE=$rate; done
-                       echo "== 10 bookings a second, with traces"; make load-test RATE=10 TRACES=yes ;;
+              load)    for rate in 10; do export PROFILE=yes; echo "== $rate bookings a second"; make load-test RATE=$rate; done
+                       true ;;
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
-              attacks) make attacks ;;
+              attacks) PROFILE=yes make attacks ;;
               outages) make chaos ;;
               backups) make ride; make backup-test ;;   # there has to be something to compare
             esac

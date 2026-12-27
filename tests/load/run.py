@@ -4,6 +4,7 @@
   make load-test                               5 bookings a second with 200 drivers and 400 riders
   make load-test RATE=20 DRIVERS=600 RIDERS=1200
   make load-test SOCKETS=4000                  so many phones are connected; what does each one cost?
+  make load-test PROFILE=yes                   what does core-platform use its CPU time for?
   make load-test TRACES=yes                    with a trace of every request sent to Jaeger: what does that cost?
 
 Hundreds of phones (tests/load) come in through Envoy with TLS and a WebSocket each. Riders come

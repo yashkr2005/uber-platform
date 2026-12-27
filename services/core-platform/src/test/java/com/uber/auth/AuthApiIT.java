@@ -25,6 +25,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -51,6 +52,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,6 +84,9 @@ class AuthApiIT extends IntegrationTest {
 
     @Autowired
     MeterRegistry meters;
+
+    @Autowired
+    com.uber.auth.crypto.PasswordHasher passwords;
 
     @Autowired
     CircuitBreaker redisCircuitBreaker;
@@ -447,6 +452,26 @@ class AuthApiIT extends IntegrationTest {
             redis.delete("risk:login:all");
         }
         assertThat(login(phone, PASSWORD, newAddress(), null).statusCode()).as("when it is over, nobody is asked any more").isEqualTo(200);
+    }
+
+    /** In a flood most tries find no time at all. They count for everybody together, and against no phone and no address. */
+    @Test
+    void triesThatFindNoTimeAreAFloodToo() throws Exception {
+        String phone = newPhone();
+        String address = newAddress();
+        Semaphore slots = (Semaphore) ReflectionTestUtils.getField(passwords, "slots");
+        redis.opsForValue().set("risk:login:all", "119", Duration.ofMinutes(1));
+        int all = slots.drainPermits();
+        try {
+            assertThat(code(login(phone, PASSWORD, address, null))).isEqualTo("AUTH_BUSY");
+            assertThat(redis.opsForValue().get("risk:login:all")).isEqualTo("120");
+            assertThat(redis.hasKey("risk:login:phone:" + hmac(phone))).isFalse();
+            assertThat(redis.hasKey("risk:login:ip:" + address)).isFalse();
+            assertThat(code(login(phone, PASSWORD, address, null))).as("and now nobody waits for a turn any more").isEqualTo("CAPTCHA_REQUIRED");
+        } finally {
+            slots.release(all);
+            redis.delete("risk:login:all");
+        }
     }
 
     @Test

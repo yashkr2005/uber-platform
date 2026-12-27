@@ -17,7 +17,8 @@ import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-@Timeout(60)   // a limit that does not work would let these tests wait for ever
+/** A limit that does not work would let these tests wait for ever, so each has a thread of its own that can be left behind. */
+@Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class RequestLimitTest {
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
