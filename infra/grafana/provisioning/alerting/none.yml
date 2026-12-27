@@ -1,0 +1,2 @@
+# Nothing here, but without the folder Grafana logs an error at each start.
+apiVersion: 1

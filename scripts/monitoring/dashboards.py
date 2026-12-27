@@ -57,8 +57,8 @@ def graph(title, why, *queries, unit="short", width=12, limit=None):
     return p
 
 
-def stat(title, why, query, unit="short", width=4, warn=None, bad=None, words=None):
-    """One number, colored by state when limits are given; or a word for each value."""
+def stat(title, why, query, unit="short", width=4, warn=None, bad=None, words=None, low=None):
+    """One number, colored by state when limits are given (low: bad below it); or a word for each value."""
     p = _panel("stat", title, why, [("", query)], unit, width, 4)
     d = p["fieldConfig"]["defaults"]
     d["noValue"] = "no data"
@@ -66,6 +66,8 @@ def stat(title, why, query, unit="short", width=4, warn=None, bad=None, words=No
     if warn is not None or bad is not None:
         steps.append({"color": GOOD, "value": 0})
     steps += [{"color": c, "value": v} for c, v in ((WARN, warn), (BAD, bad)) if v is not None]
+    if low is not None:
+        steps = [{"color": BAD, "value": None}, {"color": GOOD, "value": low}]
     d["thresholds"] = {"mode": "absolute", "steps": steps}
     if words:
         d["mappings"] = [{"type": "value", "options": {v: {"text": text, "color": color} for v, (text, color) in words.items()}}]
@@ -375,6 +377,23 @@ DASHBOARDS = {
               *[(o.replace("_", " "), f'sum(increase(safety_cases_closed_total{{outcome="{o}"}}[1h]))') for o in ("rider_ok", "false_alarm", "helped", "confirmed")]),
         graph("Calls between rider and driver", "Lines without real numbers; failed: the provider of the numbers did not answer",
               *[(r, f'sum(rate(calls_lines_total{{result="{r}"}}{RATE}))') for r in ("ok", "failed")], unit="ops")),
+
+    "security": dashboard("security", "13. Security",
+        *[stat(f"Certificate of {name}", "Valid for this long. Renewed when 30 days are left (make certs-renew); without it nobody inside talks to it any more",
+               query, "s", width=6, low=14 * 86400) for name, query in (
+            ("core-platform", "min(ssl_chain_expiry_seconds)"), ("location-gateway", "min(gateway_certificate_expires_timestamp_seconds) - time()"),
+            ("Envoy", "min(envoy_server_days_until_first_cert_expiring) * 86400"))],
+        stat("Strangers, last day", "One of our services has called a port where it has no business: a mistake, or somebody has its key",
+             "sum(increase(internal_calls_refused_total[1d])) + sum(increase(gateway_internal_calls_refused_total[1d]))", width=6, bad=1),
+        stat("Users with an old key", "After a change of the key for personal data. The old key is needed until this is 0", "max(pii_other_key_users)", width=6),
+        stat("Users nobody can reach", "Their number fits none of our keys", "max(pii_unreadable_users)", width=6, bad=1),
+        stat("Refused by Redis, last day", "Wrong passwords, and commands or keys that a login has no right to. ACL LOG says who",
+             " + ".join(f"sum(increase(redis_acl_access_denied_{what}_total[1d]))" for what in ("auth", "cmd", "key", "channel")), width=6, bad=1),
+        stat("Bad tokens", "Refused by Envoy: expired, forged, or none at all. Guessed codes: dashboard 9", f'sum(rate(envoy_http_jwt_authn_denied{RATE}))', "reqps", width=6),
+        graph("Not allowed, at core-platform", "401: no valid login; 403: the wrong role; 404: also somebody else's trip, which looks like one that does not exist",
+              *[(code, f'sum(rate(http_server_requests_seconds_count{{status="{code}"}}{RATE}))') for code in ("401", "403", "404")], unit="reqps"),
+        graph("Not let in, at location-gateway", "Phones that wanted to open a WebSocket, by reason",
+              *[(r, f'sum(rate(gateway_ws_handshakes_total{{result="{r}"}}{RATE}))') for r in ("UNAUTHENTICATED", "TOKEN_IN_URL", "WEBSOCKET_REQUIRED", "GATEWAY_FULL")], unit="reqps")),
 }
 
 

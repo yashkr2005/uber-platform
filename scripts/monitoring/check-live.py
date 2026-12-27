@@ -6,7 +6,8 @@ Prometheus, and every metric name in it must exist there: a typo, or a metric
 renamed by an upgrade, otherwise shows as an empty graph or an alert that can
 never fire. Prints one "ok <what>" or "bad <what>: <why>" line per check.
 
-Reads GRAFANA_ADMIN_PASSWORD from the environment. Standard library only.
+Asks through Grafana, the only one of them with an open port in production. Reads
+GRAFANA_ADMIN_PASSWORD from the environment. Standard library only.
 """
 import base64
 import json
@@ -17,14 +18,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROM, GRAFANA, ALERTS = "http://localhost:9090", "http://localhost:3000", "http://localhost:9093"
+GRAFANA = "http://localhost:3000"
+PROM, ALERTS = f"{GRAFANA}/api/datasources/proxy/uid/prometheus", f"{GRAFANA}/api/datasources/proxy/uid/alertmanager"
+PASSWORD = os.environ["GRAFANA_ADMIN_PASSWORD"]
 DASHBOARDS = pathlib.Path(__file__).resolve().parents[2] / "infra/grafana/dashboards"
 RULES = pathlib.Path(__file__).resolve().parents[2] / "infra/prometheus/alerts.yml"
 
 # Started by hand (make core-run, make gateway-run); their metrics can only be
 # checked while they run.
 BY_HAND = {"core-platform": ("http_server_", "hikaricp_", "jvm_", "auth_", "redis_circuit_", "osrm_circuit_", "route_", "driver_", "pricing_", "surge_",
-                              "trips_", "trip_", "dispatch_", "outbox_", "payments_", "payment_provider_", "replica_", "ratings_", "safety_", "calls_", "gateway_calls_"),   # before the gateway's own gateway_*
+                              "trips_", "trip_", "dispatch_", "outbox_", "payments_", "payment_provider_", "replica_", "ratings_", "safety_", "calls_",
+                              "pii_", "ssl_", "internal_calls_", "gateway_calls_"),   # before the gateway's own gateway_*
            "location-gateway": ("gateway_", "go_", "process_")}
 # Metrics that only appear once something happened.
 APPEAR_LATER = {
@@ -35,7 +39,7 @@ APPEAR_LATER = {
 }
 
 
-def get(url, password=None):
+def get(url, password=PASSWORD):
     request = urllib.request.Request(url)
     if password is not None:
         request.add_header("Authorization", "Basic " + base64.b64encode(f"admin:{password}".encode()).decode())
@@ -105,13 +109,15 @@ def main():
     for path in sorted(DASHBOARDS.glob("*.json")):
         d = json.loads(path.read_text())
         found = [p for panel in d["panels"] for t in panel["targets"] for p in problems(t["expr"])]
-        status, _ = get(f"{GRAFANA}/api/dashboards/uid/{d['uid']}", os.environ["GRAFANA_ADMIN_PASSWORD"])
+        status, _ = get(f"{GRAFANA}/api/dashboards/uid/{d['uid']}")
         if status != 200:
             found.append(f"not in Grafana (HTTP {status})")
         report(f"dashboard \"{d['title']}\": in Grafana, all {len(d['panels'])} panels use metrics that exist", found)
 
-    status, _ = get(f"{GRAFANA}/api/search")
+    status, _ = get(f"{GRAFANA}/api/search", None)
     report("Grafana shows nothing without logging in", [] if status == 401 else [f"HTTP {status}"])
+    status, _ = get(f"{PROM}/api/v1/query?query=up", None)
+    report("... and lets nobody ask Prometheus through it", [] if status == 401 else [f"HTTP {status}"])
     status, _ = get(f"{GRAFANA}/api/search", "admin")
     report("Grafana refuses the default password admin/admin", [] if status == 401 else [f"HTTP {status}"])
 

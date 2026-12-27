@@ -21,6 +21,15 @@ promtool check config /etc/prometheus/prometheus.yml
 promtool test rules /etc/prometheus/alerts_test.yml
 docker run --rm --network none -v "$ROOT/infra/alertmanager":/cfg:ro --entrypoint amtool "$(image alertmanager)" \
   check-config /cfg/alertmanager.yml
+# Real mail is only used in production, so a mistake there would show when it hurts.
+alertmanager() { docker run --rm --network none -v "$ROOT/infra/alertmanager":/etc/alertmanager:ro --entrypoint sh "$@" "$(image alertmanager)" /etc/alertmanager/start.sh --version >/dev/null 2>&1; }
+real=(-e STAND_INS=no -e ALERT_MAIL_TO=ops@example.com -e BREVO_SMTP_LOGIN=login -e MAIL_FROM=uber@example.com)
+docker run --rm --network none -v "$ROOT/infra/alertmanager":/etc/alertmanager:ro --entrypoint sh "${real[@]}" -e BREVO_SMTP_KEY=not-a-real-key \
+  "$(image alertmanager)" -ec 'sh /etc/alertmanager/start.sh --version >/dev/null 2>&1; amtool check-config /tmp/alertmanager.yml
+    grep -q "smarthost: smtp-relay.brevo.com:587" /tmp/alertmanager.yml && grep -q "require_tls: true" /tmp/alertmanager.yml && [ "$(cat /tmp/smtp-key)" = not-a-real-key ]
+    ! grep -q "not-a-real-key\|oncall@\|mailpit" /tmp/alertmanager.yml'
+if alertmanager -e STAND_INS=no; then echo "Alertmanager starts in production although nobody would get its mail"; exit 1; fi
+if alertmanager "${real[@]}"; then echo "Alertmanager starts without the key for real mail"; exit 1; fi
 python3 scripts/monitoring/dashboards.py --check
 
 names() { sed -n "s/^ *- alert: *//p" infra/prometheus/alerts.yml; }

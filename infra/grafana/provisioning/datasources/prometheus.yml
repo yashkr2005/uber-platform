@@ -9,3 +9,19 @@ datasources:
     editable: false
     jsonData:
       timeInterval: 15s        # = scrape_interval, so rate() windows are never too short
+  # In production these two have no port of their own: here, behind Grafana's login, is the
+  # way to them (Alerting, and Explore for one ride's trace).
+  - name: Alertmanager
+    uid: alertmanager
+    type: alertmanager
+    access: proxy
+    url: http://alertmanager:9093
+    editable: false
+    jsonData:
+      implementation: prometheus
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false

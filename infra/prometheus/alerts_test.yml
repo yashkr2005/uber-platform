@@ -1416,6 +1416,159 @@ tests:
               summary: 'Nobody watches over 61 rides: no positions of these cars arrive'
               action: "Do positions arrive at all (gateway_kafka_positions_total, lag of the group safety)? rides_not_read in core-platform's log: Postgres"
 
+  # 20 days are enough; envoy's own runs out. (core-platform: seconds left; the gateway: a date; Envoy: days.)
+  - name: CertificateExpiresSoon
+    interval: 1m
+    input_series:
+      - series: 'ssl_chain_expiry_seconds{job="core-platform",bundle="internal",chain="tls"}'
+        values: '1728000-60x40'
+      - series: 'gateway_certificate_expires_timestamp_seconds{job="location-gateway"}'
+        values: '1728000x40'
+      - series: 'envoy_server_days_until_first_cert_expiring{job="envoy"}'
+        values: '14x20 13x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CertificateExpiresSoon
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: CertificateExpiresSoon
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "envoy" }
+            exp_annotations:
+              summary: "A certificate of envoy is valid for only 13d 0h 0m 0s more"
+              action: "make certs-renew. It has not run for two weeks at least: why?"
+
+  - name: CertificateExpiresSoon also for the services
+    interval: 1m
+    input_series:
+      - series: 'ssl_chain_expiry_seconds{job="core-platform",bundle="internal",chain="tls"}'
+        values: '864000x20'
+      - series: 'gateway_certificate_expires_timestamp_seconds{job="location-gateway"}'
+        values: '864000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CertificateExpiresSoon
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "core-platform" }
+            exp_annotations:
+              summary: "A certificate of core-platform is valid for only 10d 0h 0m 0s more"
+              action: "make certs-renew. It has not run for two weeks at least: why?"
+          - exp_labels: { severity: "critical", job: "location-gateway" }
+            exp_annotations:
+              summary: "A certificate of location-gateway is valid for only 9d 23h 50m 0s more"
+              action: "make certs-renew. It has not run for two weeks at least: why?"
+
+  - name: StrangerInTheNetwork
+    interval: 1m
+    input_series:
+      - series: 'internal_calls_refused_total{job="core-platform"}'
+        values: '0x60'
+      - series: 'gateway_internal_calls_refused_total{job="location-gateway"}'
+        values: '0x20 1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: StrangerInTheNetwork
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: StrangerInTheNetwork
+        exp_alerts:
+          - exp_labels: { severity: "critical", job: "location-gateway" }
+            exp_annotations:
+              summary: "One of our services calls location-gateway on a port where it has no business"
+              action: "Its log says who (unknown_caller_refused, \"may not call this port\"). Nothing new released? Then treat that service as broken into: stop it, new certificates, new passwords"
+      - eval_time: 40m
+        alertname: StrangerInTheNetwork
+        exp_alerts: []
+
+  # Each kind of refusal is enough: a command at 20 minutes, a key at 40, a channel at 60, a password at 80.
+  - name: RedisRefusesALogin
+    interval: 1m
+    input_series:
+      - series: 'redis_acl_access_denied_cmd_total{instance="redis:6379"}'
+        values: '0x19 5x80'
+      - series: 'redis_acl_access_denied_key_total{instance="redis:6379"}'
+        values: '0x39 1x60'
+      - series: 'redis_acl_access_denied_channel_total{instance="redis:6379"}'
+        values: '0x59 1x40'
+      - series: 'redis_acl_access_denied_auth_total{instance="redis:6379"}'
+        values: '3x79 4x20'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: RedisRefusesALogin
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: RedisRefusesALogin
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "redis:6379" }
+            exp_annotations:
+              summary: "redis:6379 has refused something to one of its logins"
+              action: "make redis-cli, then ACL LOG: who wanted what. A new release that needs a new right (infra/redis/users.acl), or somebody who tries"
+      - eval_time: 39m
+        alertname: RedisRefusesALogin
+        exp_alerts: []
+      - eval_time: 42m
+        alertname: RedisRefusesALogin
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "redis:6379" }
+            exp_annotations:
+              summary: "redis:6379 has refused something to one of its logins"
+              action: "make redis-cli, then ACL LOG: who wanted what. A new release that needs a new right (infra/redis/users.acl), or somebody who tries"
+      - eval_time: 59m
+        alertname: RedisRefusesALogin
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: RedisRefusesALogin
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "redis:6379" }
+            exp_annotations:
+              summary: "redis:6379 has refused something to one of its logins"
+              action: "make redis-cli, then ACL LOG: who wanted what. A new release that needs a new right (infra/redis/users.acl), or somebody who tries"
+      - eval_time: 79m
+        alertname: RedisRefusesALogin
+        exp_alerts: []
+      - eval_time: 82m
+        alertname: RedisRefusesALogin
+        exp_alerts:
+          - exp_labels: { severity: "warning", instance: "redis:6379" }
+            exp_annotations:
+              summary: "redis:6379 has refused something to one of its logins"
+              action: "make redis-cli, then ACL LOG: who wanted what. A new release that needs a new right (infra/redis/users.acl), or somebody who tries"
+
+  - name: PersonalDataUnreadable
+    interval: 1m
+    input_series:
+      - series: 'pii_unreadable_users{instance="c:1"}'
+        values: '0x20 1x20 12x20'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PersonalDataUnreadable
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: PersonalDataUnreadable
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: "The phone numbers of 1 users fit none of our keys"
+              action: "Was an old key removed too early? Put it back into AUTH_PII_OTHER_KEYS, never throw one away while pii_other_key_users is above 0 (docs/KEYS.md)"
+
+  # All users with a new key: it takes its time, and that is all right. Then it stops at 1000.
+  - name: KeyChangeStuck
+    interval: 1m
+    input_series:
+      - series: 'pii_other_key_users{instance="c:1"}'
+        values: '0x5 100000-1000x99 1000x130'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: KeyChangeStuck
+        exp_alerts: []
+      - eval_time: 232m
+        alertname: KeyChangeStuck
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: "1000 users still need the old key for personal data, and it does not get less"
+              action: "pii_reencryption_failed_will_retry in core-platform's log says why. Keep the old key until this is 0"
+
   # What counts as good and bad, for each goal. Per minute: 60 events are 1 a second.
   - name: service goals are measured
     interval: 1m

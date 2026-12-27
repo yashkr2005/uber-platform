@@ -561,6 +561,56 @@ groups:
           summary: "Nobody watches over {{ $value | printf \"%.0f\" }} rides: no positions of these cars arrive"
           action: "Do positions arrive at all (gateway_kafka_positions_total, lag of the group safety)? rides_not_read in core-platform's log: Postgres"
 
+  - name: security
+    rules:
+      # They last 90 days and are renewed when 30 are left. Without one, a service talks to nobody.
+      - alert: CertificateExpiresSoon
+        expr: >
+          min by (job) (ssl_chain_expiry_seconds
+          or gateway_certificate_expires_timestamp_seconds - time()
+          or envoy_server_days_until_first_cert_expiring * 86400) < 14 * 86400
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "A certificate of {{ $labels.job }} is valid for only {{ $value | humanizeDuration }} more"
+          action: "make certs-renew. It has not run for two weeks at least: why?"
+
+      # Ours only call what they have to. So this is a mistake in a change just made, or somebody else has the key of one of them.
+      - alert: StrangerInTheNetwork
+        expr: sum by (job) (increase(internal_calls_refused_total[10m]) or increase(gateway_internal_calls_refused_total[10m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "One of our services calls {{ $labels.job }} on a port where it has no business"
+          action: "Its log says who (unknown_caller_refused, \"may not call this port\"). Nothing new released? Then treat that service as broken into: stop it, new certificates, new passwords"
+
+      # The same for Redis: a wrong password, or a command or key that the login has no right to.
+      - alert: RedisRefusesALogin
+        expr: >
+          sum by (instance) (increase(redis_acl_access_denied_auth_total[10m]) + increase(redis_acl_access_denied_cmd_total[10m])
+          + increase(redis_acl_access_denied_key_total[10m]) + increase(redis_acl_access_denied_channel_total[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} has refused something to one of its logins"
+          action: "make redis-cli, then ACL LOG: who wanted what. A new release that needs a new right (infra/redis/users.acl), or somebody who tries"
+
+      # Nobody can be called or written to whose number we cannot read: no code, no help.
+      - alert: PersonalDataUnreadable
+        expr: max(pii_unreadable_users) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "The phone numbers of {{ $value }} users fit none of our keys"
+          action: "Was an old key removed too early? Put it back into AUTH_PII_OTHER_KEYS, never throw one away while pii_other_key_users is above 0 (docs/KEYS.md)"
+
+      # After a change of the key every user is written again, some thousands a minute.
+      - alert: KeyChangeStuck
+        expr: max(pii_other_key_users) > 0 and max(pii_other_key_users) >= max(max_over_time(pii_other_key_users[1h] offset 5m))
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} users still need the old key for personal data, and it does not get less"
+          action: "pii_reencryption_failed_will_retry in core-platform's log says why. Keep the old key until this is 0"
+
   # What people can count on, one number for each way through the app. The goal is
   # the share that has to go well over 30 days; the rest is the error budget:
   #   login          99.5 %  sign-up, codes, passwords, tokens: no error on our side (at Envoy)
