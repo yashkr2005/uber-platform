@@ -2,6 +2,7 @@ package com.uber.dispatch;
 
 import com.uber.common.db.Sql;
 import com.uber.common.resilience.Pace;
+import com.uber.common.resilience.Rush;
 import com.uber.common.tracing.Tracing;
 import com.uber.dispatch.DriverSearch.Candidate;
 import com.uber.driver.DriverPresence;
@@ -54,6 +55,8 @@ public class Dispatcher {
 
     /** A step usually takes 15 to 50 ms. */
     private static final Duration QUICK = Duration.ofMillis(300);
+    /** Looked at so much later than it should have been: there are more trips than we can look after. */
+    private static final Duration LATE = Duration.ofSeconds(2);
 
     private enum Step { OFFERED, NOBODY, GAVE_UP, GONE, FAILED }
 
@@ -63,6 +66,7 @@ public class Dispatcher {
     private final Trips trips;
     private final DriverPresence presence;
     private final Tracing tracing;
+    private final Rush rush;
     private final DispatchProperties properties;
     private final MeterRegistry meters;
     private final Timer delay;
@@ -73,13 +77,14 @@ public class Dispatcher {
     private volatile boolean reported;
 
     public Dispatcher(JdbcClient jdbc, DriverSearch drivers, Offers offers, Trips trips, DriverPresence presence, Tracing tracing,
-                      DispatchProperties properties, MeterRegistry meters) {
+                      Rush rush, DispatchProperties properties, MeterRegistry meters) {
         this.jdbc = jdbc;
         this.drivers = drivers;
         this.offers = offers;
         this.trips = trips;
         this.presence = presence;
         this.tracing = tracing;
+        this.rush = rush;
         this.properties = properties;
         this.meters = meters;
         this.slots = new Semaphore(properties.parallel());
@@ -200,6 +205,9 @@ public class Dispatcher {
 
     private void step(Search trip) {
         long started = System.nanoTime();
+        if (trip.lateMs() > LATE.toMillis()) {
+            rush.felt();
+        }
         Step step = tracing.step("look for a driver", trip.traceParent(), trip.tripId(), () -> {
             Step result = lookForADriver(trip, started);
             Tracing.note("result", result);

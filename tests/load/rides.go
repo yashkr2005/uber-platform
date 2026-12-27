@@ -327,7 +327,11 @@ func (r *rider) book(ctx context.Context) {
 	a = r.insist(ctx, "book", "POST", "/api/v1/trips", map[string]string{"quoteToken": quote.QuoteToken, "vehicleTier": r.m.tier}, "Idempotency-Key", key)
 	var view tripView
 	if !a.ok() || json.Unmarshal(a.body, &view) != nil {
-		r.stats.count("not booked in the end: " + a.what())
+		if a.maybe {
+			r.stats.count("nobody told the rider in the end whether there is a ride")
+		} else {
+			r.stats.count("not booked in the end: " + a.what())
+		}
 		return
 	}
 	r.stats.booked()
@@ -447,6 +451,11 @@ func (m *market) run(ctx context.Context, o options, address func(int) addrOf) e
 	case <-finished:
 	case <-time.After(o.patience):
 		fmt.Printf("%d rides have not ended after %s\n", m.stats.ridesNow.Load(), o.patience)
+		stop() // whoever still waits for an answer notes that nobody gave one: once waits 10 s at most
+		select {
+		case <-finished:
+		case <-time.After(12 * time.Second):
+		}
 	case <-ctx.Done():
 	}
 	return nil

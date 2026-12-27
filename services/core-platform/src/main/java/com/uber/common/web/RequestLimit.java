@@ -1,5 +1,6 @@
 package com.uber.common.web;
 
+import com.uber.common.resilience.Rush;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -19,6 +20,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntUnaryOperator;
@@ -39,7 +41,9 @@ import java.util.function.IntUnaryOperator;
  * <p>Whoever is on a ride comes first. A ride is a dozen requests: refuse one of the later ones, and
  * the work for all before it was for nothing. In a load test with twice as much as the computer could
  * do, nearly everybody got a booking and only one in four got to the end. So prices and bookings may
- * take half of the places, never all of them, and are told to wait longer before they try again.
+ * take half of the places at most, and an eighth as soon as rides that are going on have to wait
+ * ({@link Rush}): two requests begin a ride, and it needs at least four more. An eighth, not
+ * none: otherwise somebody who only makes others wait could end all bookings.
  *
  * <p>Forty taps in the same moment are no overload: whoever finds no place waits a quarter of a
  * second for one before they are refused. That is enough for a pod that works quickly, and
@@ -66,17 +70,19 @@ public class RequestLimit extends OncePerRequestFilter {
         }
     }
 
-    private static final String LATER = "3";   // seconds: whoever only wants to begin
+    /** Seconds for whoever only wants to begin: not the same for all, or they would all come back together. */
+    private static final int LATER = 3;
+    private static final int LATEST = 10;
 
     private final long lateNanos;
     private final Places rides;
     private final Places logins;
     private final JsonMapper json;
 
-    public RequestLimit(Limits limits, MeterRegistry meters, JsonMapper json) {
+    public RequestLimit(Limits limits, Rush rush, MeterRegistry meters, JsonMapper json) {
         this.lateNanos = limits.late().toNanos();
-        this.rides = new Places("rides", limits.rides(), limits.patience(), meters);
-        this.logins = new Places("logins", limits.logins(), limits.patience(), meters);
+        this.rides = new Places("rides", limits.rides(), limits.patience(), rush, meters);
+        this.logins = new Places("logins", limits.logins(), limits.patience(), new Rush(), meters);   // that logins wait says nothing about rides
         this.json = json;
     }
 
@@ -92,7 +98,7 @@ public class RequestLimit extends OncePerRequestFilter {
         Places places = path.startsWith("/api/v1/auth/") || path.startsWith("/api/v1/webhooks/") ? logins : rides;
         boolean begins = "POST".equals(request.getMethod()) && (path.equals("/api/v1/quotes") || path.equals("/api/v1/trips"));
         if (!places.enter(begins)) {
-            response.setHeader(HttpHeaders.RETRY_AFTER, begins ? LATER : ApiExceptionHandler.BUSY_RETRY_AFTER_SECONDS);
+            response.setHeader(HttpHeaders.RETRY_AFTER, begins ? String.valueOf(ThreadLocalRandom.current().nextInt(LATER, LATEST + 1)) : ApiExceptionHandler.BUSY_RETRY_AFTER_SECONDS);
             ProblemResponses.write(response, json, HttpStatus.SERVICE_UNAVAILABLE, "OVERLOADED",
                     "Too many requests at the moment; try again shortly");
             return;
@@ -114,11 +120,13 @@ public class RequestLimit extends OncePerRequestFilter {
         private final AtomicInteger limit;
         private final Free free;
         private final Free toBegin;   // half of them: whoever begins a ride needs one of these too
+        private final Rush rush;
 
-        Places(String kind, Limits.Range range, Duration patience, MeterRegistry meters) {
+        Places(String kind, Limits.Range range, Duration patience, Rush rush, MeterRegistry meters) {
             this.least = range.least();
             this.most = range.most();
             this.patienceNanos = patience.toNanos();
+            this.rush = rush;
             this.limit = new AtomicInteger(range.start());
             this.free = new Free(range.start());
             this.toBegin = new Free(range.start() / 2);
@@ -140,17 +148,34 @@ public class RequestLimit extends OncePerRequestFilter {
         }
 
         boolean enter(boolean begins) {
-            long until = System.nanoTime() + patienceNanos;
-            if (!begins || toBegin.get(until)) {
-                if (free.get(until)) {
-                    return true;
-                }
-                if (begins) {
-                    toBegin.release();
+            long now = System.nanoTime();
+            boolean in = begins ? begin(now) : free.get(now + patienceNanos);
+            if (!begins && (!in || System.nanoTime() - now > patienceNanos / 2)) {
+                rush.felt();
+            }
+            if (!in) {
+                (begins ? refusedToBegin : refused).increment();
+            }
+            return in;
+        }
+
+        private boolean begin(long now) {
+            long until = now + patienceNanos;
+            if (rush.isOn()) {
+                until = now;   // waiting would only take a place in Envoy from the others
+                int beginning = limit.get() / 2 - toBegin.availablePermits();
+                if (beginning >= Math.max(1, limit.get() / 8)) {
+                    return false;
                 }
             }
-            (begins ? refusedToBegin : refused).increment();
-            return false;
+            if (!toBegin.get(until)) {
+                return false;
+            }
+            if (!free.get(until)) {
+                toBegin.release();
+                return false;
+            }
+            return true;
         }
 
         void leave(boolean begins, boolean inTime) {

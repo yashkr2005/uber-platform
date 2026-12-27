@@ -45,11 +45,14 @@ func (m *market) connect(ctx context.Context, o options, address func(int) addrO
 			fmt.Printf("%6d riders after %s, %d sockets open\n", i, time.Since(begin).Round(time.Second), m.stats.sockets.Load())
 		}
 	}
-	for until := time.Now().Add(time.Minute); m.stats.sockets.Load() < everybody && time.Now().Before(until); {
+	for until := time.Now().Add(3 * time.Minute); m.stats.sockets.Load() < everybody && time.Now().Before(until); {
 		sleep(ctx, 200*time.Millisecond)
 	}
-	fmt.Printf("%d of %d sockets are open\n", m.stats.sockets.Load(), everybody)
+	fmt.Printf("%d of %d sockets are open after %s\n", m.stats.sockets.Load(), everybody, time.Since(begin).Round(time.Second))
 	sleep(ctx, o.warm)
+	if open := m.stats.sockets.Load(); open < everybody {
+		return fmt.Errorf("only %d of %d sockets are open, nothing was measured", open, everybody)
+	}
 	m.stats.begin()
 	fmt.Println("measuring") // run.py now looks at the containers, and again at "enough"
 	sleep(ctx, o.length)

@@ -30,7 +30,9 @@ THREADS = (("Java compiles", r"C[12] Compiler"), ("garbage collection", r"^(G1|G
 
 def events(file, *names):
     done = subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{file.parent}:/out:ro", JDK, "jfr", "print", "--json", "--stack-depth", "200",
-                           "--events", ",".join(names), f"/out/{file.name}"], capture_output=True, text=True, env={"PATH": PATH, "HOME": str(pathlib.Path.home())}, check=True)
+                           "--events", ",".join(names), f"/out/{file.name}"], capture_output=True, text=True, env={"PATH": PATH, "HOME": str(pathlib.Path.home())})
+    if done.returncode:
+        raise SystemExit(f"{file} ({file.stat().st_size} bytes) cannot be read: {done.stdout[-300:]} {done.stderr[-300:]}")
     return json.loads(done.stdout)["recording"]["events"]
 
 

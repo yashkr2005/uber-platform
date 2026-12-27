@@ -142,6 +142,7 @@ type answer struct {
 	took   time.Duration
 	later  time.Duration // Retry-After: do not come back before
 	err    error
+	maybe  bool // no answer from the platform itself to this try or one before it: it may have been done all the same
 }
 
 func (a answer) ok() bool { return a.status >= 200 && a.status < 300 }
@@ -223,9 +224,14 @@ func (p *phone) once(method, path string, content []byte, headers []string) answ
 // this test may be sent twice; that is part of what is tested. The first answer goes into the
 // statistics, the repetitions are counted on their own.
 func (p *phone) insist(ctx context.Context, name, method, path string, body any, headers ...string) answer {
-	pause := 500 * time.Millisecond
+	pause, maybe := 500*time.Millisecond, false
 	for try := 0; ; try++ {
 		a := p.call(method, path, body, headers...)
+		switch a.what() {
+		case "no answer", "502", "503", "504": // Envoy says so; core-platform's own refusals have a code
+			maybe = true
+		}
+		a.maybe = maybe
 		if try == 0 {
 			p.stats.answered(name, a)
 		} else {

@@ -36,7 +36,7 @@ jobs:
       - id: pick
         env: { ONLY: "${{ inputs.only || 'all' }}" }
         run: |
-          [[ $ONLY = all ]] && list='["load","attacks"]' || list="[\"$ONLY\"]"
+          [[ $ONLY = all ]] && list='["load10","load20","traces","attacks"]' || list="[\"$ONLY\"]"
           echo "drills=$list" >> "$GITHUB_OUTPUT"
 
   images:
@@ -72,8 +72,9 @@ jobs:
           {
             echo '```'
             case $WHICH in
-              load)    for rate in 10; do export PROFILE=yes; echo "== $rate bookings a second"; make load-test RATE=$rate; done
-                       true ;;
+              load10)  PROFILE=yes make load-test RATE=10 ;;
+              load20)  make load-test RATE=20 ;;
+              traces)  make load-test RATE=10 TRACES=yes ;;
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
               attacks) PROFILE=yes make attacks ;;
               outages) make chaos ;;

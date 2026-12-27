@@ -1,5 +1,6 @@
 package com.uber.common.web;
 
+import com.uber.common.resilience.Rush;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.servlet.FilterChain;
 import org.junit.jupiter.api.Test;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -22,8 +24,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RequestLimitTest {
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+    private final AtomicLong clock = new AtomicLong();
+    private final Rush rush = new Rush(Duration.ofSeconds(1), clock::get);
     private final RequestLimit limit = new RequestLimit(new RequestLimit.Limits(Duration.ofMillis(200), Duration.ofMillis(100),
-            new RequestLimit.Limits.Range(4, 8, 16), new RequestLimit.Limits.Range(2, 2, 2)), meters, JsonMapper.shared());
+            new RequestLimit.Limits.Range(4, 8, 16), new RequestLimit.Limits.Range(2, 2, 2)), rush, meters, JsonMapper.shared());
 
     private MockHttpServletResponse send(String path, FilterChain work) throws Exception {
         return send("GET", path, work);
@@ -105,7 +109,7 @@ class RequestLimitTest {
                 Thread.sleep(5);
             }
             assertThat(gauge("requests.taken", "rides")).isEqualTo(4);
-            assertThat(send("POST", "/api/v1/trips", (request, response) -> { }).getHeader("Retry-After")).as("they come back later than the others").isEqualTo("3");
+            assertThat(send("POST", "/api/v1/trips", (request, response) -> { }).getHeader("Retry-After")).as("they come back later than the others").matches("[3-9]|10");
             assertThat(send("POST", "/api/v1/trips/0197a000-0000-7000-8000-000000000001/complete", (request, response) -> { }).getStatus()).isEqualTo(200);
             assertThat(send("GET", "/api/v1/trips", (request, response) -> { }).getStatus()).isEqualTo(200);
             finish.countDown();
@@ -131,6 +135,39 @@ class RequestLimitTest {
         assertThat(together.getCount()).isZero();
     }
 
+    /** Somebody on a ride found no place. For a second only one in eight may be somebody new, and nobody new waits for a place. */
+    @Test
+    void whenRidesHaveToWaitHardlyAnyNewOneBegins() throws Exception {
+        CountDownLatch full = new CountDownLatch(1);
+        CountDownLatch finish = new CountDownLatch(1);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 8; i++) {
+                threads.submit(() -> send("GET", "/api/v1/me/trip", (request, response) -> await(full)));
+            }
+            until("rides", 8);
+            assertThat(rush.isOn()).isFalse();
+            assertThat(send("GET", "/api/v1/me/trip", (request, response) -> { }).getStatus()).isEqualTo(503);
+            assertThat(rush.isOn()).isTrue();
+            full.countDown();
+            until("rides", 0);
+
+            threads.submit(() -> send("POST", "/api/v1/trips", (request, response) -> await(finish)));
+            until("rides", 1);
+            assertThat(send("POST", "/api/v1/quotes", (request, response) -> { }).getStatus()).as("a second one").isEqualTo(503);
+            assertThat(send("GET", "/api/v1/me/trip", (request, response) -> { }).getStatus()).as("on a ride").isEqualTo(200);
+
+            clock.addAndGet(Duration.ofMillis(1001).toNanos());
+            assertThat(send("POST", "/api/v1/quotes", (request, response) -> { }).getStatus()).as("a second later").isEqualTo(200);
+            finish.countDown();
+        }
+    }
+
+    private void until(String kind, int taken) throws InterruptedException {
+        while (gauge("requests.taken", kind) != taken) {
+            Thread.sleep(5);
+        }
+    }
+
     @Test
     void aFloodOfLoginsDoesNotTakeThePlacesOfTheRides() throws Exception {
         CountDownLatch finish = new CountDownLatch(1);
@@ -143,6 +180,7 @@ class RequestLimitTest {
                 Thread.sleep(5);
             }
             assertThat(send("/api/v1/me/trip", (request, response) -> { }).getStatus()).isEqualTo(200);
+            assertThat(rush.isOn()).as("logins that wait hold no ride back").isFalse();
             finish.countDown();
         }
     }

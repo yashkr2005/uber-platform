@@ -371,7 +371,7 @@ uber:
   requests:
     late: 1s                    # slower than that: too much at a time. Envoy gives up at 2.5 s
     patience: 250ms             # a burst waits so long for a place; more than that is overload
-    rides:  { least: 4, start: 32, most: 192 }    # moves between least and most by itself; half for new rides;
+    rides:  { least: 4, start: 32, most: 192 }    # moves between least and most by itself; half for new rides, an eighth in a rush;
     logins: { least: 4, start: 16, most: 64 }     # most: as in the circuit breaker in infra/envoy/envoy.yaml
 
   # --- The copy of the database for long lists of the past (com.uber.common.db.ReadReplica) ---

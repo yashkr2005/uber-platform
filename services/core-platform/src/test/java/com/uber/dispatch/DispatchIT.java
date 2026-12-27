@@ -1,5 +1,6 @@
 package com.uber.dispatch;
 
+import com.uber.common.resilience.Rush;
 import com.uber.common.web.ApiException;
 import com.uber.dispatch.DriverSearch.Candidate;
 import com.uber.common.tracing.Tracing;
@@ -78,6 +79,8 @@ class DispatchIT extends IntegrationTest {
     Hexagons hexagons;
     @Autowired
     DriverPresence presence;
+    @Autowired
+    Rush rush;
     @Autowired
     @AsAdmin
     JdbcTemplate jdbc;
@@ -309,7 +312,7 @@ class DispatchIT extends IntegrationTest {
             end.await();
             return List.of();
         });
-        Dispatcher other = new Dispatcher(client, slow, offers, trips, presence, tracing, properties, new SimpleMeterRegistry());
+        Dispatcher other = new Dispatcher(client, slow, offers, trips, presence, tracing, new Rush(), properties, new SimpleMeterRegistry());
         try {
             road.book(rider);
             for (int i = 0; i < 2000 && hangs.getCount() > 0; i++) {
@@ -338,6 +341,17 @@ class DispatchIT extends IntegrationTest {
             pause(50);
         }
         assertThat(delay.totalTime(TimeUnit.SECONDS) - before).isBetween(40.0, 60.0);
+    }
+
+    /** A trip nobody had the time to look at: whoever is waiting for a driver already comes before new riders. */
+    @Test
+    void aSearchThatComesLateHoldsNewRidesBack() {
+        UUID trip = road.book(rider).tripId();
+        pause(1500);   // whatever a test before this one has left
+        assertThat(rush.isOn()).as("looked at in time").isFalse();
+        jdbc.update("UPDATE active_trips SET next_step_at = now() - interval '3 seconds' WHERE trip_id = ?", trip);
+        await("the search was late", rush::isOn);
+        await("and then not any more", () -> !rush.isOn());
     }
 
     /** The pod was not dead, it only hung for longer than its lease. When it wakes up, the trip is not its any more. */

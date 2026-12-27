@@ -50,8 +50,6 @@ class Testbed:
         self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-", ignore_cleanup_errors=True)
         self.env = {"STAND_INS": "yes", "TESTBED": self.folder.name, "TESTBED_JAVA": java, **{f"{name.upper()}_MEMORY": size for name, size in memory.items()}}
         self.phones, self.captcha, self.profile = None, captcha, os.environ.get("PROFILE") == "yes"
-        if self.profile:   # it begins when the app runs and people are on their way
-            self.env["TESTBED_JAVA"] = f"{java} -XX:StartFlightRecording=delay=100s,settings=profile,dumponexit=true,filename=/out/core.jfr -XX:FlightRecorderOptions=repository=/out,stackdepth=200".strip()
         if sockets:
             self.env["GATEWAY_SOCKETS"] = str(max(sockets, 4000))
         if captcha:
@@ -69,7 +67,10 @@ class Testbed:
                                  "  location-gateway:\n    environment:\n      OTLP_TRACES_ADDR: !reset null\n")
         if ours and self.profile:
             files.append(pathlib.Path(self.folder.name) / "profile.yml")
-            files[-1].write_text(f'services:\n  core-platform:\n    volumes: ["{self.folder.name}:/out"]\n')
+            # It begins when the app runs and people are on their way. As arguments, not in JAVA_TOOL_OPTIONS:
+            # the health check is a Java program too, and wrote its own recording over this one.
+            files[-1].write_text(f'services:\n  core-platform:\n    volumes: ["{self.folder.name}:/out"]\n    command: ["-XX:StartFlightRecording=delay=100s,settings=profile,dumponexit=true,filename=/out/core.jfr", '
+                                 '"-XX:FlightRecorderOptions=repository=/out,stackdepth=200", "com.uber.CorePlatformApplication"]\n')
         profiles = ["stand-ins"] + (["osrm"] if (ROOT / "infra/osrm/data/map.osrm.properties").exists() else [])
         return docker("compose", *(w for f in files for w in ("-f", str(ROOT / f))), *(w for p in profiles for w in ("--profile", p)), *words,
                       seconds=seconds, env=self.env if ours else {"STAND_INS": "yes"})
@@ -229,7 +230,7 @@ class Testbed:
         told = {k: v for k, v in results["trips"].items() if v}
         check(f"every rider was told the truth ({len(told)} rides)", {k: (v, rides.get(k)) for k, v in told.items() if rides.get(k) != v} or {k: "not in the database" for k in results["trips"] if k not in rides})
         # Whoever got no answer asks again with the same key, and gets the ride. Only those whose phone was cut off before that do not know.
-        unknown, silent = [k for k in rides if k not in results["trips"]], sum(n for k, n in results["counts"].items() if k in ("book: no answer", "book: 504") and (left or "504" not in k))
+        unknown, silent = [k for k in rides if k not in results["trips"]], results["counts"].get("nobody told the rider in the end whether there is a ride", 0)
         check("no ride exists that no rider knows of", len(unknown) > silent and f"{len(unknown)}, e.g. {unknown[:3]}")
         check("every finished ride was paid once, with its own price", sql("""
             SELECT t.trip_id, t.final_fare, p.amount, p.status, (SELECT count(*) FROM payment_orders o WHERE o.payment_id = p.payment_id AND o.status = 'SUCCEEDED')
@@ -246,33 +247,43 @@ class Testbed:
         check("no event ended among the dead letters", "" if self.offsets("trip.events.DLT") == self.dead else "look at trip.events.DLT")
 
     def events(self):
-        """What the database says it has published, compared with what is really in Kafka."""
+        """What the database says it has published, compared with what is in Kafka a moment later."""
         want = {tuple(line.split("|")) for line in sql("SELECT aggregate_id, payload->>'type', payload->>'version' FROM outbox_events WHERE topic = 'trip.events' AND status = 'PUBLISHED'").split("\n") if line}
-        # While rides still end, new events come before old ones of another partition: then it reads again.
-        for _ in range(3):
-            seen = self.seen()
-            lost = want - set(seen)
-            if not lost:
-                break
+        seen = self.seen()
+        lost = want - set(seen)
         twice = sum(n - 1 for n in seen.values())
         check(f"no event is lost: all {len(want)} are in Kafka" + (f" ({twice} came twice, which is allowed)" if twice else ""), f"{len(lost)} are missing, e.g. {sorted(lost)[:3]}" if lost else "")
 
     def seen(self):
-        """How often each event is in Kafka: one reader for all partitions, which begins where this test began."""
-        many = sum(self.offsets("trip.events").values()) - sum(self.started.values())
-        seen, text = {}, ""
-        if many:
+        """How often each event is in Kafka: one reader for all partitions, which begins where this test began
+        and stops when it has reached the present end of each. (Not after a number of events: while rides
+        still end, new ones of one partition would be counted instead of old ones of another.)"""
+        ends = {p: end for p, end in self.offsets("trip.events").items() if end > self.started.get(p, 0)}
+        seen = {}
+        if ends:
             place = pathlib.Path(self.folder.name) / "offsets.csv"
             place.write_text("".join(f"trip.events,{p},{o}\n" for p, o in self.started.items()))
             docker("cp", str(place), "uber-kafka:/tmp/offsets.csv")
             self.kafka("kafka-consumer-groups", "--group", "load-test-books", "--reset-offsets", "--from-file", "/tmp/offsets.csv", "--execute")
-            text = docker("exec", "uber-kafka", "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "kafka:29092", "--command-config", "/client.properties",
-                          "--group", "load-test-books", "--topic", "trip.events", "--max-messages", str(many), "--timeout-ms", "30000", seconds=300)
-        for line in text.split("\n"):
-            if line.startswith("{"):
-                event = json.loads(line)
+            reader = subprocess.Popen(["docker", "exec", "uber-kafka", "/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server", "kafka:29092", "--command-config", "/client.properties",
+                                       "--group", "load-test-books", "--topic", "trip.events", "--timeout-ms", "30000",
+                                       "--formatter-property", "print.partition=true", "--formatter-property", "print.offset=true"],
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env={**os.environ, "PATH": PATH})
+            for line in reader.stdout:
+                if not line.startswith("Partition:"):
+                    continue
+                partition, offset, event = line.split("\t", 2)
+                partition, offset, event = int(partition[10:]), int(offset[7:]), json.loads(event)
                 key = (event["trip_id"], event["type"], str(event["version"]))
                 seen[key] = seen.get(key, 0) + 1
+                if partition in ends and offset >= ends[partition] - 1:
+                    del ends[partition]
+                    if not ends:
+                        break
+            reader.terminate()
+            reader.stdout.close()   # nobody listens any more: then the reader in the container ends too
+            reader.wait()
+            check("Kafka's topic was read to its end", {p: f"not up to {end}" for p, end in ends.items()})
         return seen
 
 
