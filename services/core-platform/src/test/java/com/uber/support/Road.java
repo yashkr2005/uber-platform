@@ -56,7 +56,7 @@ public class Road {
     private FakeGateway gateway;
     private boolean connected;
 
-    public Road(JdbcTemplate jdbc, StringRedisTemplate redis, DriverPresence presence, Hexagons hexagons, Quotes quotes, Bookings bookings,
+    public Road(@AsAdmin JdbcTemplate jdbc, @AsAdmin StringRedisTemplate redis, DriverPresence presence, Hexagons hexagons, Quotes quotes, Bookings bookings,
                 Trips trips, TripViews views, AccessTokens tokens, UserRepository users, GatewayClient client) {
         this.jdbc = jdbc;
         this.redis = redis;

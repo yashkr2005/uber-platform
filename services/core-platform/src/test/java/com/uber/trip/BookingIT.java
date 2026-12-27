@@ -1,6 +1,7 @@
 package com.uber.trip;
 
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -35,8 +36,10 @@ class BookingIT extends IntegrationTest {
     @Autowired
     Bookings bookings;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

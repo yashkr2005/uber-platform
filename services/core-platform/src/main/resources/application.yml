@@ -1,4 +1,4 @@
-# core-platform configuration.
+# core-platform configuration, as in production.
 # No secrets in this file: passwords and environment-specific values come from
 # environment variables (DB_PASSWORD has no default, so the app refuses to
 # start without it). For local runs, the "local" profile reads infra/.env.
@@ -20,10 +20,26 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: 30s
 
+  # --- Certificates (Day 24) ---------------------------------------------------
+  # Every connection in the network is TLS 1.3, and both sides show a certificate of
+  # our own authority (infra/tls). Renewed files are taken while the app runs.
+  ssl:
+    bundle:
+      pem:
+        internal:
+          reload-on-update: true
+          keystore:
+            certificate: file:${TLS_DIR:/tls}/tls.crt
+            private-key: file:${TLS_DIR:/tls}/tls.key
+          truststore:
+            certificate: file:${TLS_DIR:/tls}/ca.crt
+          options:
+            enabled-protocols: [TLSv1.3]
+
   # --- Application queries: through PgBouncer (transaction pooling) ---------
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:6432/uber_core}
-    username: ${DB_USERNAME:uber_admin}
+    username: ${DB_USERNAME:uber_app}   # reads and writes rows, and nothing else (V8)
     password: ${DB_PASSWORD}
     # Server-side prepared statements stay ON (PgJDBC default prepareThreshold=5).
     # PgBouncer 1.21+ with max_prepared_statements > 0 (infra/pgbouncer.ini)
@@ -47,6 +63,9 @@ spring:
       # good connection away by mistake is cheap: PgBouncer keeps the one behind it.
       validation-timeout: 400
       data-source-properties:
+        # Encrypted, and only with our own database: its certificate must carry the name in the URL.
+        sslmode: verify-full
+        sslrootcert: ${TLS_DIR:/tls}/ca.crt
         # Seconds. Whoever is in the middle of a query when the server freezes
         # gives the connection back after 10 s, instead of never.
         socketTimeout: 10
@@ -69,23 +88,26 @@ spring:
     properties:
       hibernate.jdbc.time_zone: UTC
 
-  # --- Migrations: DIRECT to Postgres, never through PgBouncer ---------------
-  # Flyway holds a session-level advisory lock while migrating. In transaction
-  # pooling, PgBouncer can hand each statement a different server connection,
-  # so that lock would not protect anything.
+  # --- Migrations: a step of their own, before the app starts (common.db.Migrate) ---
+  # With the login that owns the tables, which no running app has, and DIRECT to
+  # Postgres: Flyway holds a session-level advisory lock while migrating, and in
+  # transaction pooling PgBouncer can hand each statement a different connection. The app
+  # itself only checks that the schema is the one it was built for (uber.migrations).
   flyway:
-    url: ${FLYWAY_URL:jdbc:postgresql://localhost:5432/uber_core}
-    user: ${DB_USERNAME:uber_admin}
-    password: ${DB_PASSWORD}
     locations: classpath:db/migration
     # Refuse to start if an already-applied migration file was edited.
     validate-on-migrate: true
+    jdbc-properties: { sslmode: verify-full, sslrootcert: "${TLS_DIR:/tls}/ca.crt" }
 
   # --- Redis: sessions (refresh tokens), login risk counters, Bloom filter -----
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      username: ${REDIS_USER:core}      # may do what infra/redis/users.acl says
+      password: ${REDIS_PASSWORD}
+      ssl:
+        bundle: internal
       # Fail fast: a stalled Redis must not hold a request past Envoy's 2.5 s.
       timeout: 500ms
       connect-timeout: 500ms
@@ -93,6 +115,8 @@ spring:
   # --- Kafka: drivers' positions (surge) and what happens to trips ----------------
   # Not needed to start or to answer requests. Without it there is no surge, and
   # events of trips wait in the outbox (com.uber.common.outbox).
+  # Encryption and login by certificate: com.uber.common.tls.InternalTls. What core-platform
+  # may read and write: infra/kafka/rights.txt.
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
     client-id: core-platform
@@ -128,6 +152,7 @@ spring:
 # Locally they come from infra/.env (created by `make env`); in production from
 # the secret store.
 uber:
+  migrations: check             # "run": the app also changes the schema (laptop and tests)
   auth:
     issuer: uber-platform
     audience: uber-apps
@@ -347,6 +372,10 @@ uber:
 server:
   port: 8080
   shutdown: graceful
+  # Only Envoy may call the API, and the gateway the public keys (common.tls.KnownCallers).
+  ssl:
+    bundle: internal
+    client-auth: need
   # Envoy appends the real client address to X-Forwarded-For. "native" makes
   # Tomcat read it from there (trusting only private-network proxies such as
   # Envoy), so request.getRemoteAddr() is the client, not Envoy.
@@ -363,6 +392,8 @@ server:
 management:
   server:
     port: 8081
+    ssl:
+      enabled: false    # no secrets and no personal data here; a health check should not need a certificate
   endpoints:
     web:
       exposure:
@@ -421,3 +452,4 @@ logging:
       console: ecs
   level:
     root: INFO
+    org.apache.kafka.common.config: WARN   # else every client writes all its settings, 5 KB each

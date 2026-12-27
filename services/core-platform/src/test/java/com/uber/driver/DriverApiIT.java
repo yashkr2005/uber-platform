@@ -3,6 +3,7 @@ package com.uber.driver;
 import com.uber.auth.crypto.PasswordHasher;
 import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.common.background.RedisRounds;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Account;
@@ -25,6 +26,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import javax.sql.DataSource;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -46,10 +48,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DriverApiIT extends IntegrationTest {
 
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
+    @Autowired
+    DataSource connections;
     @Autowired
     JdbcClient jdbcClient;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     RedisConnectionFactory redisConnections;
@@ -355,7 +361,7 @@ class DriverApiIT extends IntegrationTest {
     @Test
     void aFrozenDatabaseIsA503BeforeEnvoyGivesUp() throws Exception {
         Account driver = api.driver();
-        HikariDataSource pool = jdbc.getDataSource().unwrap(HikariDataSource.class);
+        HikariDataSource pool = connections.unwrap(HikariDataSource.class);
         assertThat(pool.getConnectionTimeout() + pool.getValidationTimeout()).as("the last try can start just before the time is over").isLessThan(2_450);
         api.get("/api/v1/driver", driver.token());   // so that the pool has a connection that has worked a moment ago
         POSTGRES.getDockerClient().pauseContainerCmd(POSTGRES.getContainerId()).exec();

@@ -5,6 +5,7 @@ import com.uber.common.web.ApiException;
 import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
 import com.uber.grpc.dispatch.v1.PushTripEventRequest;
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -49,8 +50,10 @@ class RideIT extends IntegrationTest {
     @Autowired
     MeterRegistry meters;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

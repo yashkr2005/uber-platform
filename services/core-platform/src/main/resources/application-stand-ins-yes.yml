@@ -1,0 +1,17 @@
+# Stand-ins for what costs money or needs a company: Cloudflare's test CAPTCHA key, a payment
+# provider that moves no money, codes that go to a chat or a list instead of a phone
+# (`make sms-code PHONE=+91...` shows them), and Mailpit, which keeps every mail on this machine
+# (http://localhost:8025). With Brevo's login in infra/.env, mails go to real inboxes, and to
+# Mailpit only if that fails.
+#
+# On a laptop (application-local.yml) always; in the production profile only when somebody
+# says so: make prod-up STAND_INS=yes. Everything else stays as it is in production.
+uber:
+  auth:
+    dev-integrations-allowed: true
+  safety:
+    ops-mail: ${SAFETY_OPS_MAIL:ops@uber-platform.test}   # lands in Mailpit
+  messages:
+    email:   # a list replaces the one in application.yml as a whole
+      - { name: brevo, host: smtp-relay.brevo.com, port: 465, tls: true, login: true, username: "${BREVO_SMTP_LOGIN:}", password: "${BREVO_SMTP_KEY:}" }
+      - { name: mailpit, host: "${MAILPIT_HOST:localhost}", port: 1025, tls: false, login: false }

@@ -12,9 +12,11 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.tomcat.TomcatWebServer;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import com.uber.common.db.TripPartitionMaintenance;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.scheduling.config.CronTask;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.testcontainers.containers.GenericContainer;
@@ -59,6 +61,9 @@ class CorePlatformApplicationIT extends IntegrationTest {
 
     @Autowired
     JdbcTemplate jdbc;
+    @Autowired
+    @AsAdmin
+    JdbcTemplate owner;
 
     @Autowired
     DataSource dataSource;
@@ -68,6 +73,9 @@ class CorePlatformApplicationIT extends IntegrationTest {
 
     @Autowired
     ScheduledTaskHolder scheduledTasks;
+
+    @Autowired
+    KafkaAdmin kafka;
 
     @Autowired
     WebServerApplicationContext webServerContext;
@@ -82,6 +90,12 @@ class CorePlatformApplicationIT extends IntegrationTest {
     private final JsonMapper json = JsonMapper.builder().build();
 
     // --- Flyway ---------------------------------------------------------------
+
+    /** Tracing asks Kafka for its name. Without our settings Spring's client would speak plain text to a TLS port. */
+    @Test
+    void questionsAboutKafkaAreEncryptedToo() {
+        assertThat(kafka.clusterId()).isNotBlank();
+    }
 
     @Test
     void flywayAppliedEveryMigrationOnStartup() throws Exception {
@@ -136,7 +150,7 @@ class CorePlatformApplicationIT extends IntegrationTest {
                 """, String.class);
         double before = daysWithPartitions();
         assertThat(before).as("three whole months after this one").isBetween(88.0, 124.0);
-        jdbc.execute("DROP TABLE " + furthest);
+        owner.execute("DROP TABLE " + furthest);
         tripPartitions.measure();
         assertThat(daysWithPartitions()).as("the alert sees a missing month").isBetween(before - 31.5, before - 27.5);
 
@@ -203,7 +217,7 @@ class CorePlatformApplicationIT extends IntegrationTest {
      * for connections to our database.
      */
     private static List<Integer> preparedStatementCounts(String what) throws Exception {
-        var result = PGBOUNCER.execInContainer("psql", "-h", "127.0.0.1", "-p", "5432", "-U", USER,
+        var result = PGBOUNCER.execInContainer("psql", "-h", "127.0.0.1", "-p", "5432", "-U", "uber_monitor",
                 "-d", "pgbouncer", "-A", "-F", "|", "-P", "footer=off", "-c", "SHOW " + what);
         assertThat(result.getExitCode()).as(result.getStderr()).isZero();
 

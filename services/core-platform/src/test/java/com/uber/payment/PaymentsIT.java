@@ -4,6 +4,7 @@ import com.uber.common.id.UuidV7;
 import com.uber.common.web.ApiException;
 import com.uber.grpc.dispatch.v1.PushTripEventRequest;
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.PaymentSimulator;
 import com.uber.support.PaymentSimulator.Mode;
@@ -53,8 +54,10 @@ class PaymentsIT extends IntegrationTest {
     @Autowired
     Trips trips;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     KafkaTemplate<String, String> kafka;

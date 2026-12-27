@@ -2,6 +2,7 @@ package com.uber.common.outbox;
 
 import com.uber.common.background.Leases;
 import com.uber.common.id.UuidV7;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -57,7 +58,11 @@ class OutboxRelayIT extends IntegrationTest {
     @Autowired
     JdbcClient jdbc;
     @Autowired
+    @AsAdmin
     JdbcTemplate sql;
+    /** With the app's own connections, so that it takes part in its transactions. */
+    @Autowired
+    JdbcTemplate app;
     @Autowired
     KafkaTemplate<String, String> kafka;
     @Autowired
@@ -78,7 +83,7 @@ class OutboxRelayIT extends IntegrationTest {
         ours = new Leases(jdbc);
         takeLease(ours);
         road.clear(GATEWAY);   // the search for a driver in another test would go on, and write events
-        reader = consumers.createConsumer("it-" + UUID.randomUUID(), null);
+        reader = readerOf(consumers);
         List<TopicPartition> partitions = IntStream.range(0, 12).mapToObj(p -> new TopicPartition(TOPIC, p)).toList();
         reader.assign(partitions);
         reader.seekToEnd(partitions);
@@ -209,21 +214,19 @@ class OutboxRelayIT extends IntegrationTest {
     @Test
     void whatHappenedFirstComesFirstAndNotWhatStartedFirst() throws Exception {
         UUID trip = UuidV7.next();
-        sql.execute("CREATE TABLE IF NOT EXISTS it_lock (id int PRIMARY KEY)");
-        sql.update("INSERT INTO it_lock VALUES (1) ON CONFLICT DO NOTHING");
         CountDownLatch earlyHasStarted = new CountDownLatch(1);
         CountDownLatch lateHasTheLock = new CountDownLatch(1);
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             pool.submit(() -> transaction.executeWithoutResult(s -> {
-                sql.queryForObject("SELECT now()::text", String.class);
+                app.queryForObject("SELECT now()::text", String.class);
                 earlyHasStarted.countDown();
                 await("the other one", () -> lateHasTheLock.getCount() == 0);
-                sql.queryForObject("SELECT id FROM it_lock FOR UPDATE", Integer.class);   // waits
+                app.queryForList("SELECT pg_advisory_xact_lock(1)");   // waits
                 outbox.add(TOPIC, "TRIP", trip, TYPE, payload(trip, 2));
             }));
             earlyHasStarted.await(5, TimeUnit.SECONDS);
             transaction.executeWithoutResult(s -> {
-                sql.queryForObject("SELECT id FROM it_lock FOR UPDATE", Integer.class);
+                app.queryForList("SELECT pg_advisory_xact_lock(1)");
                 lateHasTheLock.countDown();
                 pause(200);
                 outbox.add(TOPIC, "TRIP", trip, TYPE, payload(trip, 1));

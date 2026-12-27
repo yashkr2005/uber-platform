@@ -22,9 +22,10 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>{@code trips} has no DEFAULT partition on purpose (see V2), so a trip in a
  * month without a partition is rejected. This job calls
- * {@code ensure_monthly_partitions('trips')}, which creates only the missing
- * months. The function takes an advisory lock and is idempotent, so every pod
- * may run it: no leader election is needed.
+ * {@code ensure_trip_partitions()}, which creates only the missing months. (The
+ * app's login may not create tables; that function may, and nothing else: V8.)
+ * The function takes an advisory lock and is idempotent, so every pod may run it:
+ * no leader election is needed.
  */
 @Component
 public class TripPartitionMaintenance {
@@ -55,7 +56,7 @@ public class TripPartitionMaintenance {
     /** Daily at 00:05 UTC. Returns how many partitions were created. */
     @Scheduled(cron = "0 5 0 * * *", zone = "UTC")
     public int ensureTripPartitions() {
-        Integer created = jdbc.queryForObject("SELECT ensure_monthly_partitions('trips')", Integer.class);
+        Integer created = jdbc.queryForObject("SELECT ensure_trip_partitions()", Integer.class);
         log.atInfo().addKeyValue("partitions_created", created).log("trip_partitions_ensured");
         measure();
         return created == null ? 0 : created;

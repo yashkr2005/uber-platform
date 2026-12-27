@@ -1,8 +1,11 @@
 package com.uber.gateway;
 
+import com.uber.common.tls.InternalTls;
 import com.uber.gateway.GatewayClient.Delivery;
 import com.uber.grpc.dispatch.v1.DeliveryStatus;
 import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
+import com.uber.support.AsAdmin;
+import com.uber.support.Certificates;
 import com.uber.support.FakeGateway;
 import com.uber.support.IntegrationTest;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -11,6 +14,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.ssl.DefaultSslBundleRegistry;
+import org.springframework.boot.ssl.SslBundles;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -29,7 +34,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class GatewayClientIT extends IntegrationTest {
 
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
+    @Autowired
+    SslBundles certificates;
 
     UUID driver = UUID.randomUUID();
     GatewayClient client;
@@ -43,7 +51,7 @@ class GatewayClientIT extends IntegrationTest {
 
     private GatewayClient client(String address, String token) {
         return new GatewayClient(new GatewayProperties(address, token, Duration.ofMillis(300), Duration.ofSeconds(1)), redis,
-                OpenTelemetry.noop().getTracer("it"), new SimpleMeterRegistry());
+                OpenTelemetry.noop().getTracer("it"), new SimpleMeterRegistry(), certificates);
     }
 
     private PushRideOfferRequest offer() {
@@ -121,6 +129,33 @@ class GatewayClientIT extends IntegrationTest {
         assertThat(GATEWAY.offers).isEmpty();
         assertThat(log).contains("UNAUTHENTICATED").doesNotContain("wrong-token");
         assertThat(new GatewayProperties("a:1", "wrong-token-1234567890", Duration.ofMillis(300), Duration.ofSeconds(1)).toString()).doesNotContain("wrong-token");
+    }
+
+    /** Somebody writes an address of their own into Redis, and even has a certificate of ours, that of another service. */
+    @Test
+    void anotherServiceInPlaceOfTheGatewayGetsNeitherTokenNorOffer() {
+        FakeGateway impostor = FakeGateway.start("redis");
+        try {
+            connectedTo(impostor.address() + " c1 1790000000000");
+            assertThat(client.offer(offer())).isEqualTo(Delivery.FAILED);
+            assertThat(impostor.lastCaller).as("nothing was sent").isNull();
+        } finally {
+            impostor.stop();
+        }
+    }
+
+    /** A pod runs for longer than its certificate is valid. (The next one has another name here, to tell them apart.) */
+    @Test
+    void afterARenewalTheNextCallShowsTheNewCertificate() {
+        DefaultSslBundleRegistry own = new DefaultSslBundleRegistry(InternalTls.BUNDLE, Certificates.bundle("core-platform"));
+        GatewayClient longRunning = new GatewayClient(new GatewayProperties(GATEWAY.address(), FakeGateway.TOKEN, Duration.ofMillis(300), Duration.ofSeconds(1)), redis,
+                OpenTelemetry.noop().getTracer("it"), new SimpleMeterRegistry(), own);
+        assertThat(longRunning.track(UUID.randomUUID(), driver, driver, true)).isTrue();
+        assertThat(GATEWAY.lastCaller).contains("CN=core-platform");
+        own.updateBundle(InternalTls.BUNDLE, Certificates.bundle("kafka"));
+        assertThat(longRunning.track(UUID.randomUUID(), driver, driver, true)).isTrue();
+        assertThat(GATEWAY.lastCaller).contains("CN=kafka");
+        longRunning.close();
     }
 
     /** Our token goes wherever this address points. */

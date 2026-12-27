@@ -3,6 +3,7 @@ package com.uber.safety;
 import com.uber.common.id.UuidV7;
 import com.uber.pricing.VehicleTier;
 import com.uber.routing.GeoPoint;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.trip.Trips;
@@ -32,8 +33,10 @@ class TripSignalsIT extends IntegrationTest {
     @Autowired
     TripSignals signals;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     KafkaTemplate<String, String> kafka;

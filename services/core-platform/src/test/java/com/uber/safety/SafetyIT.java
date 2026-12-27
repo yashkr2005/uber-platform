@@ -7,6 +7,7 @@ import com.uber.grpc.dispatch.v1.RideCheckReason;
 import com.uber.pricing.VehicleTier;
 import com.uber.routing.GeoPoint;
 import com.uber.safety.SafetyCases.Ride;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Mailpit;
 import com.uber.support.Road;
@@ -18,6 +19,11 @@ import com.uber.trip.Trips;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -29,7 +35,6 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -69,15 +74,17 @@ class SafetyIT extends IntegrationTest {
     @Autowired
     Leases leases;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
     JdbcClient client;
     @Autowired
     JsonMapper json;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
-    @Autowired
-    KafkaTemplate<String, String> kafka;
+    /** Only the gateway may write positions; the app itself is refused. */
+    static KafkaProducer<String, String> positions;
     @Autowired
     KafkaListenerEndpointRegistry listeners;
     @Autowired
@@ -91,6 +98,16 @@ class SafetyIT extends IntegrationTest {
     UUID trip;
     long start;
 
+    @BeforeAll
+    static void actAsTheGateway() {
+        positions = new KafkaProducer<>(kafkaAs("location-gateway"), new StringSerializer(), new StringSerializer());
+    }
+
+    @AfterAll
+    static void close() {
+        positions.close();
+    }
+
     @BeforeEach
     void setUp() {
         road.clear(GATEWAY);
@@ -99,6 +116,7 @@ class SafetyIT extends IntegrationTest {
         driver = road.login(road.driver(VehicleTier.MINI, Road.PICKUP));
         road.connect(rider.id());
         trip = road.started(rider.id(), driver.id());
+        redis.delete(redis.keys("driver:loc:*"));   // what TripSignals finds in finished trips is not looked at here
         watch.look();
         start = System.currentTimeMillis();
     }
@@ -115,9 +133,9 @@ class SafetyIT extends IntegrationTest {
     /** The clock of the phone runs ahead of ours here: what counts is the time in the positions, and nobody waits for five minutes. */
     private void stands(int fromSecond, int toSecond) {
         for (int second = fromSecond; second <= toSecond; second += 10) {
-            kafka.send("driver.location", driver.id().toString(), position(start + second * 1000L, MIDWAY, 0, null));
+            positions.send(new ProducerRecord<>("driver.location", driver.id().toString(), position(start + second * 1000L, MIDWAY, 0, null)));
         }
-        kafka.flush();
+        positions.flush();
     }
 
     private double used() {
@@ -146,7 +164,7 @@ class SafetyIT extends IntegrationTest {
 
     @Test
     void aLongStopIsOneQuestionToTheRider(CapturedOutput log) {
-        kafka.send("driver.location", driver.id().toString(), "{\"lat\":");   // does not hold up the ones behind it
+        positions.send(new ProducerRecord<>("driver.location", driver.id().toString(), "{\"lat\":"));   // does not hold up the ones behind it
         stands(0, 310);
         await("a case", () -> status(CaseKind.LONG_STOP).equals("ASKED"));
         await("the question", () -> !questions().isEmpty());
@@ -212,9 +230,9 @@ class SafetyIT extends IntegrationTest {
     void aCrashThatEndsWithSilenceIsUrgent() {
         double before = used();
         for (int i = 0; i < 5; i++) {
-            kafka.send("driver.location", driver.id().toString(), position(start + i * 4000L, Road.north(MIDWAY, i * 50), 12, i == 4 ? 9.5 : null));
+            positions.send(new ProducerRecord<>("driver.location", driver.id().toString(), position(start + i * 4000L, Road.north(MIDWAY, i * 50), 12, i == 4 ? 9.5 : null)));
         }
-        kafka.flush();
+        positions.flush();
         await("five positions", () -> used() - before >= 5);
         watch.look(start + 16_000 + 59_000);
         pause(200);
@@ -261,7 +279,7 @@ class SafetyIT extends IntegrationTest {
         watch.look();
         double before = used();
         stands(0, 310);
-        kafka.send("driver.location", UUID.randomUUID().toString(), position(start, MIDWAY, 0, null));
+        positions.send(new ProducerRecord<>("driver.location", UUID.randomUUID().toString(), position(start, MIDWAY, 0, null)));
         pause(700);
         assertThat(used()).isEqualTo(before);
         assertThat(status(CaseKind.LONG_STOP)).isEmpty();

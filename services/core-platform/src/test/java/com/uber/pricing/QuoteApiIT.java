@@ -4,6 +4,7 @@ import com.uber.common.web.ApiException;
 import com.uber.pricing.surge.CalmCity;
 import com.uber.pricing.surge.Surge;
 import com.uber.routing.GeoPoint;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Account;
@@ -41,6 +42,7 @@ class QuoteApiIT extends IntegrationTest {
     @Autowired
     JsonMapper json;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     Surge surge;

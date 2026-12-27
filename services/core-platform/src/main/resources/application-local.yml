@@ -1,16 +1,19 @@
 # Profile "local": run against the Docker stack started by `make up`.
 # Credentials are read from infra/.env (git-ignored), so nothing secret is
 # committed and nothing has to be typed by hand.
-# Used by `make core-run`; in an IDE, set the active profile to "local" and the
-# working directory to services/core-platform.
+# Used by `make core-run`; in an IDE, set the active profile to "local", the working
+# directory to services/core-platform and TLS_DIR to what `make ide-certs` prints.
 
 spring:
   config:
-    import: optional:file:../../infra/.env[.properties]
+    import: ["optional:file:../../infra/.env[.properties]", "classpath:application-stand-ins-yes.yml"]
   datasource:
-    username: ${POSTGRES_USER}
-    password: ${POSTGRES_PASSWORD}
-  flyway:
+    password: ${APP_DB_PASSWORD}
+  data:
+    redis:
+      password: ${REDIS_PASSWORD_CORE}
+  flyway:             # the owner of the tables, who changes them (uber.migrations below)
+    url: ${FLYWAY_URL:jdbc:postgresql://localhost:5432/uber_core}
     user: ${POSTGRES_USER}
     password: ${POSTGRES_PASSWORD}
 
@@ -24,16 +27,5 @@ management:
         otlp:
           endpoint: ${OTLP_TRACES_URL:http://localhost:4318/v1/traces}   # Jaeger: http://localhost:16686
 
-# Local development only: allows Cloudflare's test CAPTCHA secret (from infra/.env), the
-# dev SMS outbox (`make sms-code PHONE=+91...` shows a code), and Mailpit, which keeps every
-# mail on this machine (http://localhost:8025). With Brevo's login in infra/.env, mails go
-# to real inboxes, and to Mailpit only if that fails.
 uber:
-  auth:
-    dev-integrations-allowed: true
-  safety:
-    ops-mail: ${SAFETY_OPS_MAIL:ops@uber-platform.test}   # lands in Mailpit
-  messages:
-    email:   # a list replaces the one in application.yml as a whole
-      - { name: brevo, host: smtp-relay.brevo.com, port: 465, tls: true, login: true, username: "${BREVO_SMTP_LOGIN:}", password: "${BREVO_SMTP_KEY:}" }
-      - { name: mailpit, host: "${MAILPIT_HOST:localhost}", port: 1025, tls: false, login: false }
+  migrations: run

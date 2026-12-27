@@ -2,6 +2,7 @@ package com.uber.auth.account;
 
 import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -33,8 +34,10 @@ class MyAccountIT extends IntegrationTest {
     private static final String NEW_PASSWORD = "another good passphrase";
 
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     Road road;

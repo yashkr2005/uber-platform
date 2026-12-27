@@ -1,6 +1,7 @@
 package com.uber.admin;
 
 import com.uber.common.web.ApiException;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -43,8 +44,10 @@ class AdminApiIT extends IntegrationTest {
     @Autowired
     Road road;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     AdminAccounts admins;

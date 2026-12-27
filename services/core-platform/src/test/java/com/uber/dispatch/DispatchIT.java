@@ -10,6 +10,7 @@ import com.uber.pricing.VehicleTier;
 import com.uber.routing.GeoPoint;
 import com.uber.routing.Hexagons;
 import com.uber.routing.Routes;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -78,10 +79,12 @@ class DispatchIT extends IntegrationTest {
     @Autowired
     DriverPresence presence;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
     JdbcClient client;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

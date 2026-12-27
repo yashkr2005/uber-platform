@@ -1,6 +1,7 @@
 package com.uber.trip;
 
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,8 +26,10 @@ class LiveTrackingIT extends IntegrationTest {
     @Autowired
     LiveTracking tracking;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
 
     UUID rider;

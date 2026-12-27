@@ -1,6 +1,7 @@
 package com.uber.driver;
 
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import org.junit.jupiter.api.BeforeEach;
@@ -24,8 +25,10 @@ class SilentDriversIT extends IntegrationTest {
     @Autowired
     SilentDrivers silent;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
 
     @BeforeEach

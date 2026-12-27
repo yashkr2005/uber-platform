@@ -9,6 +9,7 @@ import com.uber.auth.message.MessageQueue;
 import com.uber.auth.otp.Codes.Purpose;
 import com.uber.auth.otp.Codes.Subject;
 import com.uber.common.web.ApiException;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -49,6 +50,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class CodesIT extends IntegrationTest {
 
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     ConsumerFactory<String, String> consumers;
@@ -220,18 +222,19 @@ class CodesIT extends IntegrationTest {
     }
 
     private Map<TopicPartition, Long> ends() {
-        try (Consumer<String, String> reader = consumers.createConsumer("reader-" + UUID.randomUUID(), "x")) {
+        try (Consumer<String, String> reader = readerOf(consumers)) {
             return reader.endOffsets(partitions());
         }
     }
 
     private List<ConsumerRecord<String, String>> since(Map<TopicPartition, Long> before) {
         List<ConsumerRecord<String, String>> records = new java.util.ArrayList<>();
-        try (Consumer<String, String> reader = consumers.createConsumer("reader-" + UUID.randomUUID(), "x")) {
+        try (Consumer<String, String> reader = readerOf(consumers)) {
             reader.assign(partitions());
             before.forEach(reader::seek);
             for (int i = 0; i < 20 && records.size() < 2; i++) {
                 reader.poll(Duration.ofMillis(500)).forEach(records::add);
+                records.removeIf(record -> record.value().endsWith("\"expiresAt\":0}"));   // the first ticket of a pod, for nobody
             }
         }
         return records;

@@ -1,5 +1,6 @@
 package com.uber.common.kafka;
 
+import com.uber.support.Certificates;
 import com.uber.support.IntegrationTest;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -16,7 +17,6 @@ import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.MessageListener;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -46,7 +46,7 @@ class ListenerStarterIT extends IntegrationTest {
         kafka.updateConfigs(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()));
         starter.startMissing();
         assertThat(listener.isRunning()).isTrue();
-        try (KafkaProducer<String, String> producer = new KafkaProducer<>(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()),
+        try (KafkaProducer<String, String> producer = new KafkaProducer<>(kafkaAs("location-gateway"),
                 new StringSerializer(), new StringSerializer())) {
             for (int i = 0; i < 100 && !received.await(200, TimeUnit.MILLISECONDS); i++) {
                 producer.send(new ProducerRecord<>("driver.location", "k", "{}"));
@@ -90,8 +90,9 @@ class ListenerStarterIT extends IntegrationTest {
     }
 
     private static DefaultKafkaConsumerFactory<String, String> kafkaAt(String servers) {
-        return new DefaultKafkaConsumerFactory<>(new HashMap<>(Map.of("bootstrap.servers", servers, "auto.offset.reset", "earliest")),
-                new StringDeserializer(), new StringDeserializer());
+        Map<String, Object> settings = Certificates.kafkaAs("kafka", servers);
+        settings.put("auto.offset.reset", "earliest");
+        return new DefaultKafkaConsumerFactory<>(settings, new StringDeserializer(), new StringDeserializer());
     }
 
     private ConcurrentMessageListenerContainer<String, String> listener(DefaultKafkaConsumerFactory<String, String> kafka) {

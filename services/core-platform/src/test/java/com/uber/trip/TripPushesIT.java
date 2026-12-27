@@ -65,7 +65,7 @@ class TripPushesIT extends IntegrationTest {
         await("the listener", () -> listeners.getListenerContainer("trip-push").getAssignedPartitions() != null
                 && listeners.getListenerContainer("trip-push").getAssignedPartitions().size() == 12);
         forgetDeadLetters();
-        deadLetters = consumers.createConsumer("it-" + UUID.randomUUID(), null);
+        deadLetters = readerOf(consumers);
         deadLetters.assign(DLT);
         deadLetters.seekToEnd(DLT);
         DLT.forEach(deadLetters::position);

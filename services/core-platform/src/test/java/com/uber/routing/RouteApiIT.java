@@ -1,5 +1,6 @@
 package com.uber.routing;
 
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Answer;
@@ -18,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RouteApiIT extends IntegrationTest {
 
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

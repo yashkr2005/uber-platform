@@ -3,6 +3,7 @@ package com.uber.trip;
 import com.uber.common.db.Sql;
 import com.uber.common.id.UuidV7;
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -39,10 +40,14 @@ class HistoryIT extends IntegrationTest {
     @Autowired
     Road road;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
+    @Autowired
+    JdbcTemplate app;
     @Autowired
     TransactionTemplate transactions;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;
@@ -121,8 +126,8 @@ class HistoryIT extends IntegrationTest {
         for (Party as : new Party[]{Party.RIDER, Party.DRIVER}) {
             // A table with a few rows is read as a whole, index or not. Asked to avoid that, Postgres does it only if there is no index.
             String plan = transactions.execute(status -> {
-                jdbc.execute("SET LOCAL enable_seqscan = off");
-                return String.join("\n", JdbcClient.create(jdbc).sql("EXPLAIN " + TripHistory.sql(as))
+                app.execute("SET LOCAL enable_seqscan = off");
+                return String.join("\n", JdbcClient.create(app).sql("EXPLAIN " + TripHistory.sql(as))
                         .param("user", rider.id()).param("until", Sql.time(Instant.now())).param("after", UuidV7.next()).param("limit", 21)
                         .query(String.class).list());
             });

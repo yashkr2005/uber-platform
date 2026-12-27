@@ -2,6 +2,7 @@ package com.uber.call;
 
 import com.uber.auth.AuthProperties;
 import com.uber.support.AuthPropertiesFixture;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -35,6 +36,7 @@ class CallIT extends IntegrationTest {
     @Autowired
     Trips trips;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

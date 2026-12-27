@@ -1,5 +1,6 @@
 package com.uber.common.tracing;
 
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.PaymentSimulator.Mode;
 import com.uber.support.Road;
@@ -33,8 +34,10 @@ class RideTraceIT extends IntegrationTest {
     @Autowired
     Spans spans;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

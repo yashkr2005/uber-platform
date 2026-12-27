@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.protobuf.Timestamp;
+import com.uber.common.tls.InternalTls;
 import com.uber.grpc.dispatch.v1.DeliveryStatus;
 import com.uber.grpc.dispatch.v1.EndSessionRequest;
 import com.uber.grpc.dispatch.v1.LocationGatewayServiceGrpc;
@@ -13,11 +14,11 @@ import com.uber.grpc.dispatch.v1.PushTripEventRequest;
 import com.uber.grpc.dispatch.v1.SyncTripTrackingRequest;
 import io.grpc.ConnectivityState;
 import io.grpc.Grpc;
-import io.grpc.InsecureChannelCredentials;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
+import io.grpc.TlsChannelCredentials;
 import io.grpc.stub.MetadataUtils;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -26,12 +27,15 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.boot.ssl.SslBundles;
+import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.context.event.EventListener;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -72,6 +76,7 @@ public class GatewayClient {
     private final StringRedisTemplate redis;
     private final MeterRegistry meters;
     private final TracedCalls traced;
+    private final SslBundles certificates;
     private final Metadata token = new Metadata();
     /** One connection per pod, shared by all calls. Pods come and go: closed after 10 minutes without a call. */
     private final Cache<String, ManagedChannel> channels = Caffeine.newBuilder()
@@ -79,11 +84,14 @@ public class GatewayClient {
             .evictionListener((String address, ManagedChannel channel, RemovalCause cause) -> channel.shutdown())
             .build();
 
-    public GatewayClient(GatewayProperties properties, StringRedisTemplate redis, Tracer tracer, MeterRegistry meters) {
+    public GatewayClient(GatewayProperties properties, StringRedisTemplate redis, Tracer tracer, MeterRegistry meters, SslBundles certificates) {
         this.properties = properties;
         this.redis = redis;
         this.traced = new TracedCalls(tracer);
         this.meters = meters;
+        this.certificates = certificates;
+        // A connection keeps the certificate it was opened with. The next call opens a new one; running calls end in peace.
+        certificates.addBundleUpdateHandler(InternalTls.BUNDLE, renewed -> List.copyOf(channels.asMap().keySet()).forEach(this::closeChannel));
         token.put(AUTHORIZATION, "Bearer " + properties.grpcToken());
         for (String method : new String[]{"offer", "event", "tracking", "end_session"}) {   // all from the start: a graph shows 0, not a gap
             timer(method, "delivered");
@@ -94,7 +102,7 @@ public class GatewayClient {
     /** The very first call loads hundreds of classes and connects, which takes longer than the time limit. Not with a rider waiting. */
     @EventListener(ApplicationReadyEvent.class)
     void connectEarly() {
-        channels.get(properties.address(), GatewayClient::connect).getState(true);
+        channels.get(properties.address(), this::connect).getState(true);
     }
 
     public Delivery offer(PushRideOfferRequest offer) {
@@ -158,7 +166,7 @@ public class GatewayClient {
     private Delivery call(String method, String address, Function<LocationGatewayServiceBlockingStub, Delivery> work) {
         long started = System.nanoTime();
         Delivery result = Delivery.FAILED;
-        ManagedChannel channel = channels.get(address, GatewayClient::connect);
+        ManagedChannel channel = channels.get(address, this::connect);
         // The first call to a pod has to connect first. With the short limit, the first driver on every new pod got their offer late.
         Duration limit = channel.getState(true) == ConnectivityState.READY ? properties.timeout() : properties.connectTimeout();
         try {
@@ -174,13 +182,26 @@ public class GatewayClient {
         return result;
     }
 
-    /** Not encrypted: inside the cluster's network, like the database. Transport comes from grpc-netty-shaded. */
-    private static ManagedChannel connect(String address) {
-        return Grpc.newChannelBuilder(address, InsecureChannelCredentials.create())
+    /**
+     * Encrypted, and both sides show a certificate. The address in Redis is that of a pod; its
+     * certificate says "location-gateway". So whoever writes another address into Redis gets
+     * neither our token nor a single offer. Transport comes from grpc-netty-shaded.
+     */
+    private ManagedChannel connect(String address) {
+        SslManagerBundle own = InternalTls.of(certificates).getManagers();
+        return Grpc.newChannelBuilder(address, TlsChannelCredentials.newBuilder().keyManager(own.getKeyManagers()).trustManager(own.getTrustManagers()).build())
+                .overrideAuthority("location-gateway")
                 .keepAliveTime(30, TimeUnit.SECONDS)   // notices a pod that vanished without a goodbye
                 .keepAliveTimeout(5, TimeUnit.SECONDS)
                 .maxInboundMessageSize(16 * 1024)
                 .build();
+    }
+
+    private void closeChannel(String address) {
+        ManagedChannel channel = channels.asMap().remove(address);
+        if (channel != null) {
+            channel.shutdown();
+        }
     }
 
     private void count(String method, Delivery result, long nanos) {

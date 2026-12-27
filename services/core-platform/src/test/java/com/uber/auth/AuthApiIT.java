@@ -9,6 +9,7 @@ import com.nimbusds.jwt.SignedJWT;
 import com.uber.auth.crypto.PhoneNumbers;
 import com.uber.auth.crypto.PiiCipher;
 import com.uber.common.id.UuidV7;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestKeys;
@@ -66,9 +67,11 @@ class AuthApiIT extends IntegrationTest {
     private static final String PASSWORD = "correct horse battery staple";
 
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
 
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
 
     @Autowired

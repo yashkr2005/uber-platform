@@ -1,5 +1,6 @@
 package com.uber.common.db;
 
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import com.uber.support.TestApi;
@@ -30,6 +31,7 @@ class ReadReplicaIT extends IntegrationTest {
     @Autowired
     Road road;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     MeterRegistry meters;

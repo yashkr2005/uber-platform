@@ -75,13 +75,14 @@ public class ReadReplica {
     private boolean wasUsable = true;
 
     public ReadReplica(JdbcClient main, StringRedisTemplate redis, Settings settings, MeterRegistry meters,
-                       @Value("${spring.datasource.username}") String user, @Value("${spring.datasource.password}") String password) {
+                       @Value("${spring.datasource.username}") String user, @Value("${spring.datasource.password}") String password,
+                       @Value("${spring.datasource.hikari.data-source-properties.sslrootcert}") String authority) {
         this.main = main;
         this.redis = redis;
         this.settings = settings;
         this.meters = meters;
         this.onMain = new Semaphore(settings.mainParallel());
-        this.pool = settings.url().isBlank() ? null : pool(settings, user, password);
+        this.pool = settings.url().isBlank() ? null : pool(settings, user, password, authority);
         this.replica = pool == null ? null : JdbcClient.create(pool);
         if (pool != null) {   // without a copy nothing can be behind
             Gauge.builder("replica.lag.seconds", this, ReadReplica::lagSeconds).baseUnit("seconds")
@@ -94,7 +95,7 @@ public class ReadReplica {
         }
     }
 
-    private static HikariDataSource pool(Settings settings, String user, String password) {
+    private static HikariDataSource pool(Settings settings, String user, String password, String authority) {
         HikariConfig config = new HikariConfig();
         config.setPoolName("replica-hikari");
         config.setJdbcUrl(settings.url());
@@ -106,6 +107,8 @@ public class ReadReplica {
         // Together below Envoy's 2.5 s, with time left for the main database.
         config.setConnectionTimeout(500);
         config.setValidationTimeout(250);
+        config.addDataSourceProperty("sslmode", "verify-full");   // as for the main database
+        config.addDataSourceProperty("sslrootcert", authority);
         config.addDataSourceProperty("socketTimeout", "2");
         config.addDataSourceProperty("connectTimeout", "1");
         config.addDataSourceProperty("tcpKeepAlive", "true");

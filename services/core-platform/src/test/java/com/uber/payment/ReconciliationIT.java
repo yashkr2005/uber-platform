@@ -4,6 +4,7 @@ import com.uber.common.id.UuidV7;
 import com.uber.payment.Reconciliation.Difference;
 import com.uber.payment.Reconciliation.Report;
 import com.uber.pricing.VehicleTier;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.PaymentSimulator.Mode;
 import com.uber.support.PaymentSimulator.Order;
@@ -41,8 +42,10 @@ class ReconciliationIT extends IntegrationTest {
     @Autowired
     Road road;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Value("${local.server.port}")
     int port;

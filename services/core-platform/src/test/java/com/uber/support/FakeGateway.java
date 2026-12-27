@@ -11,17 +11,20 @@ import com.uber.grpc.dispatch.v1.PushTripEventResponse;
 import com.uber.grpc.dispatch.v1.SyncTripTrackingRequest;
 import com.uber.grpc.dispatch.v1.SyncTripTrackingResponse;
 import io.grpc.Grpc;
-import io.grpc.InsecureServerCredentials;
 import io.grpc.Metadata;
 import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
 import io.grpc.Status;
+import io.grpc.TlsServerCredentials;
 import io.grpc.stub.StreamObserver;
 
+import javax.net.ssl.SSLPeerUnverifiedException;
+import javax.net.ssl.SSLSession;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -31,8 +34,8 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Stands in for location-gateway, on a real port and with the same check of the
- * token. Notes every call. A test decides what the phones do: {@link #onOffer} runs
+ * Stands in for location-gateway, on a real port, with its certificate and the same
+ * check of the token. Notes every call. A test decides what the phones do: {@link #onOffer} runs
  * when an offer has reached a phone.
  */
 public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewayServiceImplBase {
@@ -55,6 +58,8 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
     public volatile boolean trackingBroken;
     /** So many of the next trip events get no answer in time. */
     public final AtomicInteger failEvents = new AtomicInteger();
+    /** The name in the certificate of whoever has called last. */
+    public volatile String lastCaller;
     private Server server;
 
     private FakeGateway() {
@@ -62,13 +67,22 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
     }
 
     public static FakeGateway start() {
+        return start("location-gateway");
+    }
+
+    /** @param certificate whose it shows: a test lets another service answer in its place */
+    public static FakeGateway start(String certificate) {
         FakeGateway gateway = new FakeGateway();
         try {
-            gateway.server = Grpc.newServerBuilderForPort(0, InsecureServerCredentials.create())
+            Path own = Certificates.dir(certificate);
+            gateway.server = Grpc.newServerBuilderForPort(0, TlsServerCredentials.newBuilder()
+                            .keyManager(own.resolve("tls.crt").toFile(), own.resolve("tls.key").toFile()).trustManager(Certificates.authority().toFile())
+                            .clientAuth(TlsServerCredentials.ClientAuth.REQUIRE).build())
                     .executor(Executors.newVirtualThreadPerTaskExecutor())
                     .addService(gateway).intercept(new ServerInterceptor() {
                         @Override
                         public <A, B> ServerCall.Listener<A> interceptCall(ServerCall<A, B> call, Metadata headers, ServerCallHandler<A, B> next) {
+                            gateway.lastCaller = nameOf(call.getAttributes().get(Grpc.TRANSPORT_ATTR_SSL_SESSION));
                             if (("Bearer " + TOKEN).equals(headers.get(AUTHORIZATION))) {
                                 if (headers.get(TRACEPARENT) != null) {
                                     gateway.traces.add(call.getMethodDescriptor().getBareMethodName() + " " + headers.get(TRACEPARENT));
@@ -84,6 +98,18 @@ public final class FakeGateway extends LocationGatewayServiceGrpc.LocationGatewa
             throw new UncheckedIOException(e);
         }
         return gateway;
+    }
+
+    private static String nameOf(SSLSession connection) {
+        try {
+            return connection.getPeerPrincipal().getName();
+        } catch (SSLPeerUnverifiedException e) {
+            return "nobody";
+        }
+    }
+
+    public void stop() {
+        server.shutdownNow();
     }
 
     /** Every phone is reached, and no driver answers. */

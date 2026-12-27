@@ -15,7 +15,7 @@ public final class StackImages {
     public static String of(String name) {
         try {
             return Files.readAllLines(Path.of("../../infra/docker-compose.yml")).stream().map(String::trim)
-                    .filter(line -> line.startsWith("image: " + name + ":")).map(line -> line.substring("image: ".length()))
+                    .filter(line -> line.startsWith("image: " + name + ":")).map(line -> line.substring("image: ".length()).split("\\s", 2)[0])
                     .findFirst().orElseThrow(() -> new IllegalArgumentException("no image " + name + " in docker-compose.yml"));
         } catch (IOException e) {
             throw new UncheckedIOException(e);

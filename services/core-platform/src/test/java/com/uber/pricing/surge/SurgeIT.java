@@ -7,6 +7,7 @@ import com.uber.pricing.VehicleTier;
 import com.uber.pricing.surge.Sightings.Who;
 import com.uber.routing.GeoPoint;
 import com.uber.routing.Hexagons;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.TestApi;
 import com.uber.support.TestApi.Answer;
@@ -80,10 +81,12 @@ class SurgeIT extends IntegrationTest {
     @Autowired
     JsonMapper json;
     @Autowired
+    @AsAdmin
     JdbcTemplate jdbc;
     @Autowired
     JdbcClient jdbcClient;
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     MeterRegistry meters;
@@ -101,7 +104,7 @@ class SurgeIT extends IntegrationTest {
         clean();
         redis.opsForValue().set("surge:{BLR}:round", "the test", Duration.ofMinutes(10));   // no rounds but ours
         jdbc.update("UPDATE drivers SET current_status = 'OFFLINE'");
-        kafka = new KafkaProducer<>(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()), new StringSerializer(), new StringSerializer());
+        kafka = new KafkaProducer<>(kafkaAs("location-gateway"), new StringSerializer(), new StringSerializer());
         record = Files.readString(Path.of("../../api/testdata/driver-location.json")).trim();
         stadium = hexagons.cellAt(STADIUM);
         assertThat(quote(UUID.randomUUID(), STADIUM).surgePercent()).as("before each test").isEqualTo(100);
@@ -236,7 +239,7 @@ class SurgeIT extends IntegrationTest {
         double old = positions("old");
         var listener = listeners.getListenerContainer("surge");
         listener.stop();
-        try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {   // the fresh records of the other tests
+        try (Admin admin = Admin.create(kafkaAs("kafka"))) {   // the fresh records of the other tests
             admin.deleteRecords(IntStream.range(0, 12).boxed().collect(Collectors.toMap(p -> new TopicPartition("driver.location", p),
                     p -> RecordsToDelete.beforeOffset(-1)))).all().get();
         }
