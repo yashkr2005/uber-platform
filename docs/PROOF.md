@@ -61,6 +61,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | 100 identical bookings at once are one trip | `BookingIT.aHundredIdenticalBookingsAtOnceAreOneTrip` |
 | Every illegal step is refused, tried as a complete table | `TripStatusTest.onlyTheStepsOfTheTableArePossible`, `RideIT.everyIllegalStepIsRefused` |
 | The relay is killed again and again: every event arrives, in order for each trip | `OutboxRelayIT.aRelayThatIsKilledAgainAndAgainLosesNothing`, `OutboxRelayIT.whatHappenedFirstComesFirstAndNotWhatStartedFirst` |
+| A Kafka that has lost its disk gets the events again, in order, and nobody pays twice | `OutboxRelayIT.whatKafkaHasLostIsSentAgain`, `PaymentsIT.everythingThreeTimesAndOutOfOrderIsOneCharge`, `make events-resend` |
 | Somebody else's trip does not exist | `RideIT.otherPeoplesTripsDoNotExist`, `EveryEndpointIT.aTripOfOtherPeopleDoesNotExist` |
 | A record nobody can read stops nothing, and can be sent again | `TripPushesIT.aRecordThatCannotBeReadIsPutAside`, `TripPushesIT.aReplayThatBreaksOffLosesNothing` |
 
@@ -128,6 +129,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
 | When Redis has forgotten everything, every driver is found again within seconds | `TestARestartDuringARenewalIsNoticedToo`, `TestDeadConnectionsAreNoOutage`, `RedisRoundsTest.aRedisThatRestartsDuringTheWorkIsNotToldThatAllIsWell`, `RedisConfigIT.afterALongOutageItIsBackWithinASecond` |
 | Kafka gets a new container while people ride, as in an update: every event is still there, every ride is paid | `make chaos` (drill), `make check` |
+| Kafka comes back with an empty disk while people ride: after `make events-resend` every event is there, every ride is paid once, and nothing has to be restarted | `make chaos` (drill), `ListenerStarterIT.aListenerThatMayNotReadYetTriesAgain`, `TestATopicThatIsMadeAgainGetsThePositionsToo` |
 | Only notes that can be made again skip the wait for the disk; bookings, rides and money never do | `WithoutWaitingForTheDiskIT.nothingElseGetsThroughWithoutTheDisk`, `WithoutWaitingForTheDiskIT.theGuardWatchesEveryTableButTheLeases` |
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |
 | A backup that has quietly stopped is noticed | `BackupAgeIT.withoutAnyBackupTheAgeGrowsFromTheFirstDay`, `BackupAgeIT.theNewestCountsAndOneThatWasNeverRestoredIsNotProven` |

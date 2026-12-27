@@ -14,7 +14,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check scripts-check audit dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore events-resend load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check scripts-check audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -153,6 +153,9 @@ backup-test: ## Prove that a restored backup has every row of the running databa
 
 restore: ## Give the database back as it was, e.g. AT="2026-12-27 18:30" (your time), or up to the newest change
 	@scripts/ops/restore.sh
+
+events-resend: ## Kafka has lost its disk: send the events of the rides again, e.g. SINCE="2026-12-28 10:00" (your time)
+	@SINCE="$(SINCE)" scripts/ops/events-resend.sh
 
 load-test: ## Measure rides with hundreds of phones, e.g. RATE=10 WARM=600, or SOCKETS=4000 (make prod-up STAND_INS=yes first)
 	@tests/load/run.py $(if $(SOCKETS),--sockets $(SOCKETS),$(if $(RATE),--rate $(RATE)) $(if $(DRIVERS),--drivers $(DRIVERS)) $(if $(RIDERS),--riders $(RIDERS)) $(if $(WARM),--warm $(WARM)) $(if $(TRACES),--traces))

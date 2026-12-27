@@ -91,6 +91,36 @@ func (e *env) realTopic() {
 	})
 }
 
+// madeAgain deletes the topic and makes a new one with the same name.
+func (e *env) madeAgain() {
+	e.t.Helper()
+	options := []kgo.Opt{kgo.SeedBrokers(e.brokers...)}
+	if config := identitytest.Kafka(e.t); config != nil {
+		options = append(options, kgo.DialTLSConfig(config))
+	}
+	cl, err := kgo.NewClient(options...)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer cl.Close()
+	del := kmsg.NewPtrDeleteTopicsRequest()
+	del.TopicNames = []string{e.topic}
+	old := kmsg.NewDeleteTopicsRequestTopic()
+	old.Topic = kmsg.StringPtr(e.topic)
+	del.Topics = append(del.Topics, old)
+	if resp, err := del.RequestWith(context.Background(), cl); err != nil || resp.Topics[0].ErrorCode != 0 {
+		e.t.Fatalf("not deleted: %+v %v", resp, err)
+	}
+	create := kmsg.NewPtrCreateTopicsRequest()
+	topic := kmsg.NewCreateTopicsRequestTopic()
+	topic.Topic, topic.NumPartitions, topic.ReplicationFactor = e.topic, 12, 1
+	create.Topics = append(create.Topics, topic)
+	waitFor(e.t, "the new topic", func() bool {
+		resp, err := create.RequestWith(context.Background(), cl)
+		return err == nil && resp.Topics[0].ErrorCode == 0
+	})
+}
+
 func (e *env) needsFake() {
 	e.t.Helper()
 	if e.fake == nil {
@@ -396,6 +426,41 @@ func TestAMissingTopicIsCountedAndLoggedOnce(t *testing.T) {
 	}
 	if strings.Contains(logs, "secret-driver") || strings.Contains(logs, "12.97") {
 		t.Fatalf("a driver or a position reached the logs: %s", logs)
+	}
+}
+
+// Kafka has lost its disk, and the topic has been made again: same name, another topic. That must not
+// need a restart of the gateway, and what was on its way must not be lost.
+func TestATopicThatIsMadeAgainGetsThePositionsToo(t *testing.T) {
+	e := setup(t)
+	p := e.producer(nil)
+	defer closeWithin(p, 5*time.Second)
+	for round := range 3 {
+		if round > 0 {
+			e.madeAgain()
+		}
+		for n := range int64(200) {
+			p.Add(at(fmt.Sprintf("d%d", n%7), n+1))
+		}
+		waitFor(t, "Kafka's answer", func() bool { return e.counts.get(sent)+e.counts.get(failed) == 200*(round+1) })
+		if n := e.counts.get(failed); n != 0 {
+			t.Fatalf("round %d: %d positions lost: %s", round, n, e.logs.String())
+		}
+		last := map[string]int64{}
+		records := e.read(200)
+		if len(records) != 200 {
+			t.Fatalf("round %d: %d positions in the topic", round, len(records))
+		}
+		for _, r := range records {
+			if now := r.Timestamp.UnixMilli(); now <= last[string(r.Key)] {
+				t.Fatalf("round %d: position %d of %s after %d", round, now, r.Key, last[string(r.Key)])
+			} else {
+				last[string(r.Key)] = now
+			}
+		}
+	}
+	if n := strings.Count(e.logs.String(), "kafka_topic_made_again"); n != 2 {
+		t.Errorf("%d lines about the new topic, want 2: %s", n, e.logs.String())
 	}
 }
 

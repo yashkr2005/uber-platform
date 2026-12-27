@@ -22,11 +22,14 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
@@ -213,6 +216,14 @@ func (p *Producer) send(batch []item) {
 	}
 	start := time.Now()
 	results := p.client.ProduceSync(context.Background(), records...)
+	// The topic has been made again: Kafka has lost its disk, or somebody has deleted it. The library never
+	// takes a new topic for the old one, not even under the same name, until it is told to forget the old one.
+	// (Without this, no position reached Kafka any more until the gateway was restarted.)
+	if again := ofAnotherTopic(results); len(again) > 0 {
+		p.log.Warn("kafka_topic_made_again", "topic", p.topic, "positions_sent_again", len(again))
+		p.client.PurgeTopicsFromClient(p.topic)
+		results = append(slices.DeleteFunc(results, isOfAnotherTopic), p.client.ProduceSync(context.Background(), again...)...)
+	}
 	took := time.Since(start)
 
 	var bad int
@@ -233,6 +244,18 @@ func (p *Producer) send(batch []item) {
 	} else if took > stallAfter {
 		p.log.Info("kafka_delivery_resumed", "stalled_ms", took.Milliseconds(), "waiting", p.ring.len())
 	}
+}
+
+func isOfAnotherTopic(r kgo.ProduceResult) bool { return errors.Is(r.Err, kerr.UnknownTopicID) }
+
+// ofAnotherTopic returns the records that were meant for a topic that is gone, in their order.
+func ofAnotherTopic(results kgo.ProduceResults) (again []*kgo.Record) {
+	for _, r := range results {
+		if isOfAnotherTopic(r) {
+			again = append(again, r.Record)
+		}
+	}
+	return again
 }
 
 // Close sends what still waits and stops. When ctx ends first (Kafka is

@@ -2,16 +2,27 @@ package com.uber.common.kafka;
 
 import com.uber.support.Certificates;
 import com.uber.support.IntegrationTest;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.acl.AccessControlEntry;
+import org.apache.kafka.common.acl.AclBinding;
+import org.apache.kafka.common.acl.AclOperation;
+import org.apache.kafka.common.acl.AclPermissionType;
+import org.apache.kafka.common.resource.PatternType;
+import org.apache.kafka.common.resource.ResourcePattern;
+import org.apache.kafka.common.resource.ResourceType;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.event.ContextClosedEvent;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
@@ -23,6 +34,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -68,6 +80,36 @@ class ListenerStarterIT extends IntegrationTest {
         listener.stop();
         starter.startMissing();
         assertThat(listener.isRunning()).as("stopped later on purpose: not our business").isFalse();
+    }
+
+    /** Kafka came back with an empty disk. For a moment nobody had any rights, and every listener ended for good. */
+    @Test
+    void aListenerThatMayNotReadYetTriesAgain(@Autowired @Qualifier(DeadLetters.FACTORY) ConcurrentKafkaListenerContainerFactory<Object, Object> factory) throws Exception {
+        String name = "it.rights." + UUID.randomUUID();
+        try (Admin admin = Admin.create(kafkaAs("kafka"));
+             KafkaProducer<String, String> producer = new KafkaProducer<>(kafkaAs("kafka"), new StringSerializer(), new StringSerializer())) {
+            admin.createTopics(List.of(new NewTopic(name, 1, (short) 1))).all().get();
+            ConcurrentMessageListenerContainer<Object, Object> listener = factory.createContainer(name);
+            listener.getContainerProperties().setGroupId(name);
+            listener.setBeanName(name);
+            listener.setupMessageListener((MessageListener<Object, Object>) record -> received.countDown());
+            listener.start();
+            try {
+                assertThat(received.await(4, TimeUnit.SECONDS)).as("it has no right to read this").isFalse();
+                admin.createAcls(Stream.of(ResourceType.TOPIC, ResourceType.GROUP).map(kind -> new AclBinding(
+                        new ResourcePattern(kind, name, PatternType.LITERAL),
+                        new AccessControlEntry("User:core-platform", "*", AclOperation.READ, AclPermissionType.ALLOW))).toList()).all().get();
+                for (int i = 0; i < 100 && !received.await(200, TimeUnit.MILLISECONDS); i++) {
+                    producer.send(new ProducerRecord<>(name, "k", "{}"));
+                }
+                assertThat(received.getCount()).as("now it has, and nobody has restarted anything").isZero();
+            } finally {
+                listener.stop();
+                admin.deleteTopics(List.of(name)).all().get();
+            }
+        }
+        assertThat(listenersOfTheApp.getListenerContainers()).isNotEmpty()
+                .allSatisfy(ours -> assertThat(ours.getContainerProperties().getAuthExceptionRetryInterval()).as(ours.getListenerId()).isNotNull());
     }
 
     /** While a pod shuts down it still finishes requests for up to 30 s. It must not join the group again meanwhile. */

@@ -51,6 +51,7 @@ class Testbed:
         self.folder = tempfile.TemporaryDirectory(prefix="uber-testbed-")
         self.env = {"STAND_INS": "yes", "TESTBED": self.folder.name, "TESTBED_JAVA": java, **{f"{name.upper()}_MEMORY": size for name, size in memory.items()}}
         self.phones, self.captcha, self.profile = None, captcha, os.environ.get("PROFILE") == "yes"
+        self.empty = False   # Kafka runs on an empty disk (lose_kafka)
         if sockets:
             self.env["GATEWAY_SOCKETS"] = str(max(sockets, 4000))
         if captcha:
@@ -115,6 +116,8 @@ class Testbed:
         run("docker", "stop", "uber-core-platform", "uber-pgbouncer", seconds=120)
         if self.profile and (pathlib.Path(self.folder.name) / "core.jfr").exists():
             cpu_profile.show(pathlib.Path(self.folder.name) / "core.jfr")
+        if self.empty:
+            self.compose("up", "-d", "--wait", "--no-deps", "kafka", ours=False)   # its real disk again
         self.services(ours=False)
         sql(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)", ENV["POSTGRES_DB"])
         for name in self.stopped:
@@ -200,6 +203,17 @@ class Testbed:
 
     def kafka(self, tool, *words, seconds=60):
         return docker("exec", "uber-kafka", f"/opt/kafka/bin/{tool}.sh", "--bootstrap-server", "kafka:29092", "--command-config", "/client.properties", *words, seconds=seconds)
+
+    def lose_kafka(self):
+        """A new Kafka with an empty disk. The real one with all it holds is only put aside until this test ends.
+        (Another folder, not another volume: Compose hands the volume of the old container on to the new one, even
+        when its file says something else. The first two runs of this drill passed with a disk that was as full as ever.)"""
+        place = pathlib.Path(self.folder.name) / "empty.yml"
+        place.write_text("services:\n  kafka:\n    environment: {KAFKA_LOG_DIRS: /tmp/empty}\n")
+        self.empty = True
+        self.compose("-f", str(place), "up", "-d", "--wait", "--no-deps", "--force-recreate", "kafka")
+        check("the new Kafka knows nothing", [t for t in self.kafka("kafka-topics", "--list").split("\n") if t and t[:2] != "__"])
+        self.started, self.dead = ({p: 0 for p in offsets} for offsets in (self.started, self.dead))
 
     def offsets(self, topic):
         lines = self.kafka("kafka-get-offsets", "--topic", topic).split("\n")

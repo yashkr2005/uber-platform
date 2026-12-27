@@ -27,19 +27,7 @@ healthy() {
 IMAGE=$(docker inspect -f '{{.Config.Image}}' uber-postgres)
 
 time=""
-if [[ -n "${AT:-}" ]]; then
-  time=$(python3 - "$AT" <<'PY'
-import datetime, sys
-try:
-    at = datetime.datetime.fromisoformat(sys.argv[1]).astimezone(datetime.timezone.utc)   # without a zone: the one of this computer
-except ValueError:
-    sys.exit(f"{sys.argv[1]!r} is not a time like 2026-12-27 18:30")
-if at > datetime.datetime.now(datetime.timezone.utc):
-    sys.exit("That is in the future.")
-print(at.strftime("%Y-%m-%d %H:%M:%S.%f+00"))
-PY
-)
-fi
+if [[ -n "${AT:-}" ]]; then time=$(python3 scripts/ops/when.py "$AT"); fi
 if [[ "$(docker inspect -f '{{.Config.Image}}' uber-core-platform 2>/dev/null)" == maven:* ]]; then
   echo "core-platform runs from its source (make core-run): stop it there first." >&2; exit 1
 fi

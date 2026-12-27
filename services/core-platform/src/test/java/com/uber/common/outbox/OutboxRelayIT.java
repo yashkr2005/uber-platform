@@ -13,6 +13,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.kafka.core.ConsumerFactory;
@@ -23,6 +24,10 @@ import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -313,6 +318,30 @@ class OutboxRelayIT extends IntegrationTest {
         relay(ours).deleteOld();
         assertThat(sql.queryForList("SELECT event_type || ' ' || status FROM outbox_events", String.class))
                 .containsExactlyInAnyOrder("Test PENDING", "Test6 PUBLISHED", "Test6 PENDING", "Test8 PENDING", "Test30 PENDING");
+    }
+
+    /** The same file as `make events-resend`: what a Kafka without its disk has forgotten comes again, in order, before anything newer. */
+    @Test
+    void whatKafkaHasLostIsSentAgain() throws Exception {
+        UUID trip = UuidV7.next();
+        for (int n = 0; n < 5; n++) {
+            add(trip, n);
+        }
+        relay(ours).run();
+        sql.update("UPDATE outbox_events SET created_at = now() - interval '1 hour' WHERE payload->>'version' IN ('0', '1')");
+        add(trip, 5);
+        String again = Files.readString(Path.of("../../infra/postgres/events-resend.sql"));
+        String since = Instant.now().minus(Duration.ofMinutes(5)).toString();
+        assertThat(sql.<Integer>execute((ConnectionCallback<Integer>) c -> {
+            try (PreparedStatement setting = c.prepareStatement("SELECT set_config('events.since', ?, false)"); Statement resend = c.createStatement()) {
+                setting.setString(1, since);
+                setting.execute();
+                return resend.executeUpdate(again);
+            }
+        })).as("not the two from an hour ago, and not the one that waits anyway").isEqualTo(3);
+        relay(ours).run();
+        assertThat(waiting()).isZero();
+        assertThat(versions(read(9), trip)).containsExactly(0, 1, 2, 3, 4, 2, 3, 4, 5);
     }
 
     /** Without this rule, "saved together or not at all" would be a wish. */

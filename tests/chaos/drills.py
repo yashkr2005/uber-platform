@@ -6,7 +6,7 @@ the worse of the two: a dead service says "no" at once, a frozen one lets everyb
 system must recover by itself; nobody here helps it. At the end the books are checked: no trip
 given to two drivers, no event lost, no payment missing or made twice.
 
-  make chaos                    all drills, about 13 minutes
+  make chaos                    all drills, about 15 minutes
   make chaos DRILL="redis"      only those with this word in their name
 
 It uses a database of its own (tests/testbed.py), and the production profile must be running.
@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from testbed import ALPINE, MONITORING, Pace, Testbed, sql  # noqa: E402
+from testbed import ALPINE, DB, MONITORING, ROOT, Pace, Testbed, sql  # noqa: E402
 from apps import check, failed, inspect, run  # noqa: E402
 
 STEPS = {   # what people do -> the moment it is done, in the database
@@ -74,6 +74,7 @@ DRILLS = [
     ("the road map (OSRM) is frozen", "osrm", 20, ["book", "find a driver", "finish the ride", "pay"], 10),
     ("the payment provider is frozen", "payment-simulator", 20, ["book", "find a driver", "finish the ride"], 15),
     ("location-gateway is frozen", "location-gateway", 15, ["book"], 15),
+    ("Kafka loses its disk (make events-resend)", "kafka", 0, ["book"], 120),   # the last one: from here on another Kafka holds the events
 ]
 
 
@@ -129,6 +130,13 @@ def main():
                 elif name.endswith("gets a new container"):
                     bed.compose("up", "-d", "--wait", "--no-deps", "--force-recreate", service)
                     repaired = broken
+                elif "loses its disk" in name:   # the only drill that needs somebody: a runbook says what to do
+                    bed.lose_kafka()
+                    since = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 7200))
+                    code, text = run(str(ROOT / "scripts/ops/events-resend.sh"), env={"SINCE": since, "EVENTS_DB": DB}, seconds=240)
+                    check(f"{name}: the database sends its events again", "" if code == 0 else text[-600:])
+                    print("  " + " ".join(line for line in text.split("\n") if "Sent again" in line or "All of them" in line))
+                    repaired = broken
                 else:
                     broken, again = kill(service)
                     repaired = broken
@@ -166,6 +174,9 @@ def main():
             for step in meanwhile if seconds else ():
                 check(f"{name}: meanwhile people can {step}", "" if counts[step] >= 0.4 * expected else f"{counts[step]} in {seconds} s instead of about {expected:.0f}")
         print()
+        if bed.empty:
+            many = sum(bed.offsets("driver.location").values())
+            check(f"the new Kafka gets positions of drivers, too ({many})", "" if many else "none: location-gateway has not noticed that it is another one")
         bed.books(results, waiting=180)
         print(f"\n{pace.computer()}. It kept {100 * pace.share():.0f} % of its speed" + ("; on a rested one the times above are shorter" if pace.share() < 0.7 else ""))
         for what, n in sorted(results["counts"].items(), key=lambda x: -x[1])[:25]:

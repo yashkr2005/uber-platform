@@ -7,7 +7,7 @@ to it. For somebody who did not build the platform and has just been woken up.
 - [What happens by itself](#what-happens-by-itself)
 - [Tools](#tools)
 - Alerts: [availability](#availability), [Postgres](#postgres-and-pgbouncer), [Redis and Kafka](#redis-and-kafka), [Envoy](#envoy), [core-platform](#core-platform), [trips](#trips), [accounts and codes](#accounts-and-codes), [payments](#payments), [backups](#backups), [location-gateway](#location-gateway), [safety](#safety), [security](#security), [service goals](#service-goals)
-- Procedures: [give the database back](#give-the-database-back), [after a restore](#after-a-restore), [go back to the version before](#go-back-to-the-version-before)
+- Procedures: [give the database back](#give-the-database-back), [after a restore](#after-a-restore), [Kafka has lost its data](#kafka-has-lost-its-data), [go back to the version before](#go-back-to-the-version-before)
 
 ## The first three minutes
 
@@ -234,7 +234,7 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 **Means:** events of trips wait in the database and do not reach Kafka: news on phones, payments and mails are late. Nothing is lost.
 **Look:** `SELECT status, count(*), min(created_at), max(last_error) FROM outbox_events GROUP BY 1;`
-**Do:** start Kafka. The rest goes on by itself, in the right order.
+**Do:** start Kafka. The rest goes on by itself, in the right order. It runs, and `last_error` says `TimeoutException`? Then the topics are missing: [Kafka has lost its data](#kafka-has-lost-its-data).
 
 ### DispatchOverdue
 
@@ -552,6 +552,16 @@ What was written after that second never happened for our database, but it did f
 - **Accounts** that were made afterwards do not exist: these people have to sign up again. Deleted ones are back, and must be deleted again: that is their right. The mail provider's list of sent mails ("Your account was deleted") says who.
 - **Phones** show old news until the app is opened again.
 - A new copy is made by itself; the old ones are kept until somebody deletes them.
+
+## Kafka has lost its data
+
+Its disk is broken, or somebody has deleted the volume `kafka_data`. Rides go on. What it had not handed on yet is missing: rides that are over and not paid, news on phones.
+
+1. **Since when?** The first errors in core-platform's log, or the start of the new container: `docker inspect -f '{{.Created}}' uber-kafka`. Take ten minutes before it. Earlier is always right, it only takes longer: whoever has seen an event ignores it, so nobody pays twice and no phone shows old news.
+2. Kafka runs again, with an empty disk? Then `make events-resend SINCE="2026-12-28 10:00"` (your time). It makes the topics, and sends every event of a ride since then once more. The database keeps them for 7 days.
+3. Are all rides paid? `SELECT count(*) FROM trips t WHERE status = 'COMPLETED' AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.trip_id = t.trip_id);` is 0 after a minute. If not, take an earlier moment.
+
+Gone for good, and nobody misses it: positions of the last two hours, and codes that somebody had just asked for (they ask again). Cases for the safety team are in the database, not only in `safety.alerts`.
 
 ## Go back to the version before
 

@@ -122,6 +122,10 @@ spring:
     client-id: core-platform
     listener:
       auto-startup: false       # ListenerStarter does it: a missing Kafka must not stop the app's start
+      # "You may not read this" is no reason to stop for good, which is what Spring does by default. A Kafka
+      # with a new disk says that until it has been told who may do what (infra/kafka/setup.sh). One such
+      # moment ended every listener, and until somebody restarted the app nobody paid and no code was sent.
+      auth-exception-retry-interval: 3s
     consumer:
       auto-offset-reset: latest
       max-poll-records: 2000
@@ -130,6 +134,9 @@ spring:
         # partitions, and so long their riders would not hear that the driver is there.
         session.timeout.ms: 10000
         heartbeat.interval.ms: 3000
+        # How soon a listener notices that a topic is there after all (see auth-exception-retry-interval).
+        # By default it looks every 5 minutes, and until then it is a member of its group and reads nothing.
+        metadata.max.age.ms: 10000
     producer:
       # An event counts as sent when every copy of the partition has it, and a
       # repeated attempt cannot store it twice or in another order.
