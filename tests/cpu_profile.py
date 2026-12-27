@@ -15,7 +15,7 @@ import sys
 
 from apps import PATH  # noqa: E402
 
-JDK = "eclipse-temurin:25.0.5.1_2-jdk-noble"   # the one the payment simulator runs in
+JDK = re.search(r"image: (eclipse-temurin:\S+)", (pathlib.Path(__file__).parents[1] / "infra/docker-compose.yml").read_text())[1]   # the payment simulator's
 # Who asked for the work: the first of these that is found, from the innermost call outwards.
 PARTS = (
     ("our own code", r"com\.uber\."), ("password hashing", r"org\.bouncycastle\."), ("TLS", r"sun\.security\.ssl\.|com\.sun\.crypto|sun\.nio\.ch\.SSL|org\.apache\.tomcat\.util\.net\.SecureNio"),

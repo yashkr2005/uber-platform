@@ -303,6 +303,7 @@ class CodesIT extends IntegrationTest {
         assertThat(request(Map.of("email", "asha@example.com, thief@example.com")).code()).isEqualTo("INVALID_EMAIL");
         String phone = newPhone();
         assertThat(request(Map.of("phone", phone, "email", "nonsense")).code()).isEqualTo("INVALID_EMAIL");
+        assertThat(request(Map.of("phone", phone, "email", "asha@x.mailinator.com")).code()).isEqualTo("THROWAWAY_EMAIL");
         assertThat(redis.keys("otp:{" + phones.hash(phone) + "}*")).as("then nothing is sent to the phone either").isEmpty();
         assertThat(api.post("/api/v1/auth/otp/verify", null, Map.of("code", "123456")).code()).isEqualTo("ADDRESS_REQUIRED");
         assertThat(api.post("/api/v1/auth/otp/verify", null, Map.of("code", "123456", "phone", phone, "email", newMailbox())).code())

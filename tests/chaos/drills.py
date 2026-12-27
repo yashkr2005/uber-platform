@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from testbed import MONITORING, Pace, Testbed, sql  # noqa: E402
+from testbed import ALPINE, MONITORING, Pace, Testbed, sql  # noqa: E402
 from apps import check, failed, inspect, run  # noqa: E402
 
 STEPS = {   # what people do -> the moment it is done, in the database
@@ -33,7 +33,7 @@ def kill(name):
     """As if the program had crashed, or Linux had ended it for want of memory. Docker starts it
     again, as Kubernetes would. (docker kill would count as "somebody wants it to be off".)"""
     pid = inspect(f"uber-{name}", "{{.State.Pid}}")
-    code, text = run("docker", "run", "--rm", "--privileged", "--pid=host", "alpine:3.22", "kill", "-9", pid)
+    code, text = run("docker", "run", "--rm", "--privileged", "--pid=host", ALPINE, "kill", "-9", pid)
     assert code == 0, text
 
 

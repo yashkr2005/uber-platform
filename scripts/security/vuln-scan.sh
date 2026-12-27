@@ -63,6 +63,9 @@ for image in uber/core-platform:local uber/location-gateway:local; do
 done
 [[ "${ONLY:-}" = ours ]] && exit $failed
 scan "file:$JAR" high || failed=1
+if moving=$(grep -E '^ *image:' infra/docker-compose.yml | grep -v '@sha256:'); then
+  printf 'bad  without a checksum, so somebody else decides what runs here:\n%s\n' "$moving"; failed=1
+fi
 sed -n 's/^ *image: *\([^ #]*\).*/\1/p' infra/docker-compose.yml | sort -u | xargs -P "${JOBS:-2}" -n 1 "$0" --one || failed=1
 [[ $failed = 0 ]] && echo "No known vulnerability with a fix that would have to be fixed first." ||
   { echo "Update what is listed as bad. If there is no newer version, .grype.yaml takes exceptions, with a reason."; exit 1; }

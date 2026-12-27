@@ -22,7 +22,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 # builds in a folder (volume) of its own, not in services/core-platform/target: an
 # editor with a Java extension compiles into that one at the same time, and two
 # builds in one folder leave half-written classes behind.
-MAVEN_IMAGE := maven:3.9.16-eclipse-temurin-25
+MAVEN_IMAGE := $(shell sed -n 's/^FROM \(maven:[^ ]*\).*/\1/p' services/core-platform/Dockerfile)
 CORE_DIR  := services/core-platform
 STACK_NET := uber-platform_uber-net
 MVN_RUN    = docker run --rm -v "$(CURDIR)":/repo -w /repo/$(CORE_DIR) -v uber-m2:/root/.m2 -v uber-target-$@:/repo/$(CORE_DIR)/target
@@ -30,7 +30,7 @@ MVN_RUN    = docker run --rm -v "$(CURDIR)":/repo -w /repo/$(CORE_DIR) -v uber-m
 # Protobuf contracts and location-gateway (Go) run inside the official Go image.
 # Buf and the Go code generators are installed at pinned versions; downloads
 # and build results are cached in the uber-go volume between runs.
-GO_IMAGE   := golang:1.27.5-trixie
+GO_IMAGE   := $(shell sed -n 's/^FROM \(golang:[^ ]*\).*/\1/p' services/location-gateway/Dockerfile)
 BUF        := github.com/bufbuild/buf/cmd/buf@v1.76.0
 GEN_GO     := google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 GEN_GO_GRPC:= google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
@@ -112,7 +112,7 @@ db-verify: ## Run all migrations + guardrail tests in a rolled-back transaction
 	@scripts/db/verify-migrations.sh
 
 edge-verify: ## Test envoy.yaml in a real Envoy against stub backends
-	@GO_IMAGE=$(GO_IMAGE) scripts/edge/verify-envoy.sh
+	@scripts/edge/verify-envoy.sh
 
 monitoring-verify: ## Test the alert rules and check the monitoring configuration
 	@scripts/monitoring/verify.sh

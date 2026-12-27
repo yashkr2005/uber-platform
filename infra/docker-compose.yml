@@ -9,6 +9,10 @@ name: uber-platform
 #
 # Secrets come from infra/.env (git-ignored; copy infra/.env.example).
 # Every port is bound to 127.0.0.1, so nothing is reachable from your Wi-Fi.
+#
+# Every image has the checksum of its content: a tag can be moved to other content, by its
+# owner or by a thief. For a new version, change the tag and ask for the new checksum:
+#   docker buildx imagetools inspect redis:8.8.6-alpine --format '{{.Manifest.Digest}}'
 # =============================================================================
 
 # For every container: no rights of the system it does not need, and no way to get any.
@@ -24,7 +28,7 @@ services:
   # each into a volume only that service gets (tls/issue.sh).
   # ---------------------------------------------------------------------------
   certs:
-    image: apache/kafka:4.4.0           # only because it brings openssl and is here anyway
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f   # only because it brings openssl and is here anyway
     container_name: uber-certs
     user: "0:0"                         # gives each key to the user its service runs as
     entrypoint: ["sh", "/issue.sh"]
@@ -53,7 +57,7 @@ services:
   # 1. PostgreSQL 16 (Primary Transactional Store)
   # ---------------------------------------------------------------------------
   postgres:
-    image: postgres:16.16-alpine
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: uber-postgres
     <<: *hardened
     stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
@@ -115,7 +119,7 @@ services:
   # works on (core-platform: ReadReplica). `make replica-rebuild` copies anew.
   # ---------------------------------------------------------------------------
   postgres-replica:
-    image: postgres:16.16-alpine
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: uber-postgres-replica
     depends_on:
       db-roles:                         # creates its login on the main database
@@ -152,7 +156,7 @@ services:
   # it works (postgres/backup.sh). `make restore AT=...` brings one back.
   # ---------------------------------------------------------------------------
   postgres-backup:
-    image: postgres:16.16-alpine
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: uber-postgres-backup
     depends_on:
       db-roles:                         # creates its login on the main database
@@ -189,7 +193,7 @@ services:
   # at start-up from DB_USER / DB_PASSWORD, so no password is stored in a file.
   # ---------------------------------------------------------------------------
   pgbouncer:
-    image: edoburu/pgbouncer:v1.26.2-p0
+    image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
     container_name: uber-pgbouncer
     <<: *hardened
     depends_on:
@@ -222,7 +226,7 @@ services:
   # (BF.*) is part of it; before, that needed the separate Redis Stack image.
   # ---------------------------------------------------------------------------
   redis:
-    image: redis:8.8.6-alpine
+    image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
     container_name: uber-redis
     <<: *hardened
     stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
@@ -265,7 +269,7 @@ services:
   # 4. Apache Kafka in KRaft Mode (No ZooKeeper)
   # ---------------------------------------------------------------------------
   kafka:
-    image: apache/kafka:4.4.0
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
     container_name: uber-kafka
     <<: *hardened
     stop_grace_period: 60s              # writes everything to disk first; killed earlier, it has to repair itself at the next start
@@ -322,7 +326,7 @@ services:
   #     (kafka/setup.sh, safe to repeat), prints them, and exits 0.
   # ---------------------------------------------------------------------------
   kafka-init:
-    image: apache/kafka:4.4.0
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
     container_name: uber-kafka-init
     <<: *hardened
     depends_on:
@@ -342,7 +346,7 @@ services:
   # 5. Jaeger (OpenTelemetry Distributed Tracing)
   # ---------------------------------------------------------------------------
   jaeger:
-    image: jaegertracing/jaeger:2.23.0
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
     container_name: uber-jaeger
     <<: *hardened
     read_only: true
@@ -361,7 +365,7 @@ services:
   # login and answers anybody who reaches it.
   # ---------------------------------------------------------------------------
   osrm:
-    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian
+    image: ghcr.io/project-osrm/osrm-backend:v26.11.0-debian@sha256:e1929ae2818226284d7ef007329098a30851c11528ab3712bc9c8d68da78278b
     container_name: uber-osrm
     profiles: ["osrm"]
     volumes:
@@ -401,7 +405,7 @@ services:
   # Counters are short-lived and can be rebuilt: no persistence, and when full
   # the soonest-expiring are dropped (at worst a limit undercounts briefly).
   redis-ratelimit:
-    image: redis:8.8.6-alpine
+    image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
     container_name: uber-redis-ratelimit
     <<: *hardened
     user: redis
@@ -432,7 +436,7 @@ services:
       - uber-net
 
   ratelimit:
-    image: envoyproxy/ratelimit:f69b44cd
+    image: envoyproxy/ratelimit:f69b44cd@sha256:abb8b015d1ea955bda3023073a68894f74ced89316f0a1d54144af3ec764ebdd
     container_name: uber-ratelimit
     <<: *hardened
     depends_on:
@@ -463,7 +467,7 @@ services:
   # tested by `make edge-verify`.
   # ---------------------------------------------------------------------------
   envoy:
-    image: envoyproxy/envoy:v1.40.2
+    image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
     container_name: uber-envoy
     <<: *hardened
     user: envoy
@@ -497,7 +501,7 @@ services:
   #   POST /behaviour {"mode": "DECLINES", "delay_ms": 300, "copies": 3}
   # ---------------------------------------------------------------------------
   payment-simulator:
-    image: eclipse-temurin:25.0.5.1_2-jdk-noble
+    image: eclipse-temurin:25.0.5.1_2-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1
     container_name: uber-payment-simulator
     restart: on-failure
     # Compiled first, by a program that ends: `java PaymentSimulator.java` keeps the compiler in memory (180 MB).
@@ -534,7 +538,7 @@ services:
   # One-shot: creates the logins of core-platform, the exporters (read-only), the read
   # replica and the backups, or gives them the passwords of infra/.env, then exits.
   db-roles:
-    image: postgres:16.16-alpine
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: uber-db-roles
     <<: *hardened
     user: postgres
@@ -565,7 +569,7 @@ services:
       - uber-net
 
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.21.1
+    image: prometheuscommunity/postgres-exporter:v0.21.1@sha256:3b8e05a84282cd1199ad2fb6c66f362738bf4c68c1547d8f4226a34a7dd6d8d7
     container_name: uber-postgres-exporter
     <<: *hardened
     depends_on:
@@ -583,7 +587,7 @@ services:
       - uber-net
 
   pgbouncer-exporter:
-    image: prometheuscommunity/pgbouncer-exporter:v0.12.1
+    image: prometheuscommunity/pgbouncer-exporter:v0.12.1@sha256:30f31b6c2efdad3647f8182cc7c1a3a19e42bae5d17387694989f969371c230d
     container_name: uber-pgbouncer-exporter
     <<: *hardened
     depends_on:
@@ -600,7 +604,7 @@ services:
 
   # One for each Redis: they have different logins.
   redis-exporter:
-    image: oliver006/redis_exporter:v1.100.0
+    image: oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     container_name: uber-redis-exporter
     <<: *hardened
     environment:
@@ -616,7 +620,7 @@ services:
       - uber-net
 
   redis-ratelimit-exporter:
-    image: oliver006/redis_exporter:v1.100.0
+    image: oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
     container_name: uber-redis-ratelimit-exporter
     <<: *hardened
     environment:
@@ -628,7 +632,7 @@ services:
       - uber-net
 
   kafka-exporter:
-    image: danielqsj/kafka-exporter:v1.12.0
+    image: danielqsj/kafka-exporter:v1.12.0@sha256:c3e9a1ee6bdaea3f912e59d6faf2acde71264fa6182823bdd4626dd67fbc3451
     container_name: uber-kafka-exporter
     <<: *hardened
     depends_on:
@@ -645,7 +649,7 @@ services:
 
   # A mail inbox on this machine: catches every mail, delivers none.
   mailpit:
-    image: axllent/mailpit:v1.35.1
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     container_name: uber-mailpit
     <<: *hardened
     user: "65534:65534"
@@ -660,7 +664,7 @@ services:
       - uber-net
 
   alertmanager:
-    image: prom/alertmanager:v0.35.1
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
     container_name: uber-alertmanager
     <<: *hardened
     read_only: true
@@ -687,7 +691,7 @@ services:
       - uber-net
 
   prometheus:
-    image: prom/prometheus:v3.17.0
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     container_name: uber-prometheus
     <<: *hardened
     read_only: true
@@ -713,7 +717,7 @@ services:
   # No volume: data source and dashboards come from files, so nothing is lost
   # when the container is recreated, and the password always matches infra/.env.
   grafana:
-    image: grafana/grafana:13.4.1
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
     container_name: uber-grafana
     <<: *hardened
     read_only: true

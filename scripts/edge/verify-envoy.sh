@@ -26,7 +26,7 @@ ENVOY_IMAGE=$(image 'envoyproxy\/envoy')
 RATELIMIT_IMAGE=$(image 'envoyproxy\/ratelimit')
 JAEGER_IMAGE=$(image 'jaegertracing\/jaeger')
 REDIS_IMAGE=$(image 'redis')   # the rate limit service's own Redis (redis-ratelimit)
-GO_IMAGE="${GO_IMAGE:-golang:1.27.5-trixie}"
+GO_IMAGE=$(sed -n 's/^FROM \(golang:[^ ]*\).*/\1/p' "$ROOT/services/location-gateway/Dockerfile")
 for i in "$ENVOY_IMAGE" "$RATELIMIT_IMAGE" "$REDIS_IMAGE" "$JAEGER_IMAGE"; do
   [[ -n "$i" ]] || { echo "An image is missing from infra/docker-compose.yml" >&2; exit 1; }
 done

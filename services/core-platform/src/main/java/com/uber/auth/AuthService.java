@@ -10,6 +10,7 @@ import com.uber.auth.api.AuthDtos.RegisterRequest;
 import com.uber.auth.crypto.EmailAddresses;
 import com.uber.auth.crypto.PasswordHasher;
 import com.uber.auth.crypto.PhoneNumbers;
+import com.uber.auth.crypto.ThrowawayMail;
 import com.uber.auth.message.Message;
 import com.uber.auth.message.Message.Kind;
 import com.uber.auth.message.MessageQueue;
@@ -58,6 +59,7 @@ public class AuthService {
     private final Accounts accounts;
     private final PhoneNumbers phones;
     private final EmailAddresses emails;
+    private final ThrowawayMail throwawayMail;
     private final PasswordHasher passwords;
     private final PasswordCheck passwordCheck;
     private final AccessTokens accessTokens;
@@ -70,13 +72,14 @@ public class AuthService {
     private final MessageQueue messages;
     private final AuthProperties.Otp config;
 
-    public AuthService(UserRepository users, Accounts accounts, PhoneNumbers phones, EmailAddresses emails, PasswordHasher passwords,
-                       PasswordCheck passwordCheck, AccessTokens accessTokens, RefreshTokens refreshTokens, Sessions sessions, LoginRisk risk,
+    public AuthService(UserRepository users, Accounts accounts, PhoneNumbers phones, EmailAddresses emails, ThrowawayMail throwawayMail,
+                       PasswordHasher passwords, PasswordCheck passwordCheck, AccessTokens accessTokens, RefreshTokens refreshTokens, Sessions sessions, LoginRisk risk,
                        CaptchaVerifier captcha, Codes codes, LoginChallenges challenges, MessageQueue messages, AuthProperties properties) {
         this.users = users;
         this.accounts = accounts;
         this.phones = phones;
         this.emails = emails;
+        this.throwawayMail = throwawayMail;
         this.passwords = passwords;
         this.passwordCheck = passwordCheck;
         this.accessTokens = accessTokens;
@@ -103,6 +106,9 @@ public class AuthService {
         }
         String number = phone == null ? null : mobileNumber(phone);
         String address = email == null ? null : EmailAddresses.normalized(email);
+        if (address != null && throwawayMail.isFrom(address)) {   // every address of an account was proven with a code from here
+            throw new ApiException(HttpStatus.BAD_REQUEST, "THROWAWAY_EMAIL", "This address only lives for a few minutes. Give one where you can be reached later, or none");
+        }
         captcha.require(captchaToken, clientAddress);
         return new CodesSent(
                 number == null ? null : codes.send(Purpose.PHONE, ofPhone(number), code -> Message.code(Kind.SIGN_UP, code, number, null)),

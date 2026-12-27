@@ -19,7 +19,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from testbed import MONITORING, ROOT, Pace, Testbed, Usage, docker, run, sql  # noqa: E402
+from testbed import ALPINE, MONITORING, ROOT, Pace, Testbed, Usage, docker, run, sql  # noqa: E402
 from apps import check, failed  # noqa: E402
 
 K6 = "grafana/k6:2.4.0@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e"
@@ -63,7 +63,7 @@ def main():
     o = options.parse_args()
     drivers, riders = int(o.rate * 40), int(o.rate * 60)
     with Testbed(drivers, riders + BOTS, stop=MONITORING, captcha=True) as bed, Pace() as pace:
-        tokens = docker("run", "--rm", "--network", "none", "-e", "AUTH_JWT_PRIVATE_KEY", "-v", "uber-go:/go:ro", "alpine:3.22", "/go/load", "tokens",
+        tokens = docker("run", "--rm", "--network", "none", "-e", "AUTH_JWT_PRIVATE_KEY", "-v", "uber-go:/go:ro", ALPINE, "/go/load", "tokens",
                         "-drivers", str(riders), "-riders", str(BOTS), env=bed.keys())
         (pathlib.Path(bed.folder.name) / "tokens").write_text(tokens)
         started, summary = [], pathlib.Path(bed.folder.name) / "attacks.json"

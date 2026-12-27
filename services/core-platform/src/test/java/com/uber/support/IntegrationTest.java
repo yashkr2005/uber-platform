@@ -285,16 +285,23 @@ public abstract class IntegrationTest {
         PROVIDER.webhookUrl = "http://127.0.0.1:" + portOfTheApp + "/api/v1/webhooks/payments";
     }
 
-    /** A test that froze Redis leaves an open circuit breaker behind. It closes by itself, after a pause and a few good calls. */
+    /**
+     * A test that froze Redis leaves an open circuit breaker behind, or one that is closed but remembers the failed calls
+     * of the last five seconds: one more, and it opens in the middle of the next test. So it has to forget them.
+     */
     @BeforeEach
     protected void awaitRedis() {
-        Road.await("Redis, and a closed circuit breaker", () -> {
+        Road.await("Redis, and a circuit breaker that has forgotten the last test", () -> {
             try {
                 redisOfTheApp.hasKey("auth:any");
             } catch (DataAccessException e) {
                 return false;
             }
-            return breakerOfRedis.getState() == CircuitBreaker.State.CLOSED;
+            if (breakerOfRedis.getState() == CircuitBreaker.State.CLOSED && breakerOfRedis.getMetrics().getNumberOfFailedCalls() == 0) {
+                return true;
+            }
+            breakerOfRedis.reset();   // and look again: a call of the test before may still be on its way
+            return false;
         });
     }
 

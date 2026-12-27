@@ -22,7 +22,8 @@ import cpu_profile  # noqa: E402
 from apps import ENV, PATH, ROOT, check, inspect, run  # noqa: E402
 
 DB = "uber_load"
-GO = re.search(r"^GO_IMAGE\s*:=\s*(\S+)", (ROOT / "Makefile").read_text(), re.M)[1]
+GO = re.search(r"^FROM (golang:\S+)", (ROOT / "services/location-gateway/Dockerfile").read_text(), re.M)[1]
+ALPINE = "alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 MONITORING = ["grafana", "prometheus", "alertmanager", "jaeger", "postgres-exporter", "pgbouncer-exporter", "redis-exporter",
               "redis-ratelimit-exporter", "kafka-exporter"]
 
@@ -95,7 +96,7 @@ class Testbed:
             self.services()
             self.build()
             if self.captcha:
-                docker("run", "-d", "--rm", "--name", "uber-load-captcha", "--network", "uber-platform_edge", "-v", "uber-go:/go:ro", "alpine:3.22", "/go/load", "captcha")
+                docker("run", "-d", "--rm", "--name", "uber-load-captcha", "--network", "uber-platform_edge", "-v", "uber-go:/go:ro", ALPINE, "/go/load", "captcha")
             self.started = self.offsets("trip.events")
             self.dead = self.offsets("trip.events.DLT")
         except BaseException:
@@ -154,7 +155,7 @@ class Testbed:
         of them as a neighbour, Linux would need an entry for each in a table of 1,024 for all containers
         together. Once that is full, no container finds any other: the whole platform stood still, and it
         looked as if the platform was to blame."""
-        return run("docker", "run", "--rm", "--network", "container:uber-envoy", "--user", "0", "--cap-add", "NET_ADMIN", "alpine:3.22", "ip", "route", *words)
+        return run("docker", "run", "--rm", "--network", "container:uber-envoy", "--user", "0", "--cap-add", "NET_ADMIN", ALPINE, "ip", "route", *words)
 
     def start(self, test, *options, log=lambda line: print(line, flush=True)):
         """Starts the phones. Returns when they do; log gets every line they say."""
@@ -163,7 +164,7 @@ class Testbed:
         command = ["docker", "run", "--rm", "--name", "uber-load-phones", "--network", "uber-platform_public", "--cap-add", "NET_ADMIN", "--sysctl", "net.ipv4.ip_nonlocal_bind=1",
                    "--sysctl", "net.ipv4.conf.all.arp_announce=2",   # asks for Envoy with its own address, not with that of a phone
                    "--ulimit", "nofile=100000:100000", "-e", "AUTH_JWT_PRIVATE_KEY", "-v", "uber-go:/go:ro", "-v", "uber-platform_tls_public:/tls:ro", "-v", f"{self.folder.name}:/out",
-                   "alpine:3.22", "sh", "-c", f'ip route add local {where} dev lo && until [ -f /out/go ]; do sleep 0.1; done; exec /go/load {test} -addresses {where} -out /out/results.json "$@"', "load", *options]
+                   ALPINE, "sh", "-c", f'ip route add local {where} dev lo && until [ -f /out/go ]; do sleep 0.1; done; exec /go/load {test} -addresses {where} -out /out/results.json "$@"', "load", *options]
         self.phones = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                        env={**os.environ, "PATH": PATH, **self.keys()})
 

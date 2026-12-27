@@ -24,4 +24,4 @@ exec docker run --rm -v "$PWD":/repo -w /repo/services/core-platform -v uber-m2:
   --network uber-platform_uber-net -v uber-platform_tls_core_platform:/tls:ro \
   -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 -e DB_REPLICA_URL= \
   -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-  "${pass[@]}" maven:3.9.16-eclipse-temurin-25 mvn -B -ntp -q spring-boot:run
+  "${pass[@]}" "$(sed -n 's/^FROM \(maven:[^ ]*\).*/\1/p' services/core-platform/Dockerfile)" mvn -B -ntp -q spring-boot:run
