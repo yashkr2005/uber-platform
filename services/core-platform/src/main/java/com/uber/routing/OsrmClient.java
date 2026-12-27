@@ -1,5 +1,6 @@
 package com.uber.routing;
 
+import com.uber.common.web.OutgoingHttp;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -15,7 +16,6 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
@@ -47,12 +47,7 @@ class OsrmClient {
         this.timeout = properties.timeout();
         this.snapMeters = properties.snapMeters();
         this.json = json;
-        this.http = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .followRedirects(HttpClient.Redirect.NEVER)
-                .connectTimeout(timeout)
-                .executor(Executors.newVirtualThreadPerTaskExecutor())
-                .build();
+        this.http = OutgoingHttp.client(timeout);
     }
 
     /** OSRM did not give a usable answer. No stack trace: in an outage this happens thousands of times. */

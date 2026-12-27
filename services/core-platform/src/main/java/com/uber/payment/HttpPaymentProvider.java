@@ -1,5 +1,6 @@
 package com.uber.payment;
 
+import com.uber.common.web.OutgoingHttp;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
@@ -18,7 +19,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
@@ -47,12 +47,7 @@ class HttpPaymentProvider implements PaymentProvider {
         this.apiKey = config.apiKey();
         this.timeout = config.timeout();
         this.json = json;
-        this.http = HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_1_1)
-                .followRedirects(HttpClient.Redirect.NEVER)   // the key must not follow one to another server
-                .connectTimeout(timeout)
-                .executor(Executors.newVirtualThreadPerTaskExecutor())
-                .build();
+        this.http = OutgoingHttp.client(timeout);
     }
 
     /** As the provider writes it. */
@@ -154,7 +149,7 @@ class HttpPaymentProvider implements PaymentProvider {
             Thread.currentThread().interrupt();
             throw new Unavailable("interrupted");
         } catch (ExecutionException e) {
-            throw new Unavailable(e.getCause().getClass().getSimpleName());
+            throw new Unavailable(OutgoingHttp.causeOf(e));
         }
     }
 }

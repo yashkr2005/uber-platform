@@ -1,6 +1,7 @@
 package com.uber.auth.message;
 
 import com.uber.auth.crypto.PhoneNumbers;
+import com.uber.common.web.OutgoingHttp;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
@@ -8,7 +9,6 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.Map;
 
@@ -33,7 +33,7 @@ class TelegramSms implements Provider {
         this.chatId = config.chatId();
         // Not as a URI template: that writes the colon as %3A.
         this.sendMessage = URI.create(config.apiUrl() + "/bot" + config.botToken() + "/sendMessage");
-        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(timeout).build());
+        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(OutgoingHttp.client(timeout));
         requests.setReadTimeout(timeout);
         this.client = RestClient.builder().requestFactory(requests).build();
     }
@@ -53,7 +53,7 @@ class TelegramSms implements Provider {
         } catch (RestClientResponseException e) {
             throw new Failed("HTTP " + e.getStatusCode().value());   // 401: wrong token, 400: wrong chat, 429: too many
         } catch (RestClientException e) {
-            throw new Failed(e.getClass().getSimpleName());
+            throw new Failed(OutgoingHttp.causeOf(e));
         }
     }
 }

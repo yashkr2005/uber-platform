@@ -2,6 +2,7 @@ package com.uber.auth.risk;
 
 import com.uber.auth.AuthProperties;
 import com.uber.common.web.ApiException;
+import com.uber.common.web.OutgoingHttp;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -17,7 +18,6 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.net.http.HttpClient;
 import java.util.Optional;
 import java.util.Set;
 
@@ -65,8 +65,7 @@ public class CaptchaVerifier {
                     + "every CAPTCHA pass or fail by itself. Set the real secret, or set "
                     + "uber.auth.dev-integrations-allowed=true (local development only).");
         }
-        HttpClient http = HttpClient.newBuilder().connectTimeout(config.timeout()).build();
-        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(http);
+        JdkClientHttpRequestFactory requests = new JdkClientHttpRequestFactory(OutgoingHttp.client(config.timeout()));
         requests.setReadTimeout(config.timeout());
         this.client = builder.requestFactory(requests).build();
         this.passed = meters.counter("auth.captcha.checks", "result", "passed");
@@ -124,8 +123,7 @@ public class CaptchaVerifier {
                     .body(SiteVerifyResponse.class);
             return Optional.of(response != null && response.success());
         } catch (RestClientException e) {
-            // Only the error type: a message could echo the request.
-            log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("captcha_verify_unavailable");
+            log.atWarn().addKeyValue("error", OutgoingHttp.causeOf(e)).log("captcha_verify_unavailable");
             return Optional.empty();
         }
     }
