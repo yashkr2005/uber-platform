@@ -6,6 +6,8 @@
 //	check -phase ratelimit-down
 //	                       with the global rate limit service and Jaeger stopped:
 //	                       fail-open and priority load shedding
+//	check -admin-door      runs inside Envoy's network: lets the checks above reach the
+//	                       admin page, which Envoy keeps to its own container
 //	check -access-log      checks Envoy's access log, read from stdin
 package main
 
@@ -13,13 +15,18 @@ import (
 	"bufio"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -30,7 +37,9 @@ import (
 
 const (
 	edge  = "http://envoy:8000"
-	admin = "http://envoy:9901"
+	admin = "http://envoy:9903"
+	// What the apps use: the same rules behind HTTPS.
+	edgeTLS = "https://envoy:8443"
 	// Jaeger's search API: the spans Envoy has sent.
 	jaeger = "http://jaeger:16686"
 	// The same Envoy reached over a second Docker network, so these requests
@@ -52,6 +61,7 @@ func expect(ok bool, name, detail string, args ...any) {
 }
 
 func main() {
+	adminDoor := flag.Bool("admin-door", false, "pass :9903 on to Envoy's admin page")
 	accessLog := flag.Bool("access-log", false, "check the access log on stdin")
 	makeKeysIn := flag.String("make-keys", "", "write a test signing key and its JWKS into this directory")
 	phase := flag.String("phase", "", "ratelimit-down: checks to run with the rate limit service stopped")
@@ -63,6 +73,9 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case *adminDoor:
+		fmt.Println(http.ListenAndServe(":9903", httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:9901"})))
+		os.Exit(1)
 	case *accessLog:
 		checkAccessLog(os.Stdin)
 	case *phase == "ratelimit-down":
@@ -82,6 +95,13 @@ func checkTraffic() {
 	fmt.Println("Startup")
 	expect(waitForBackends(30*time.Second), "Envoy is LIVE and sees 3 core-platform pods and 3 gateway pods",
 		"admin /clusters never showed them: %.300s", get(admin+"/clusters", nil).body)
+	if failed > 0 {
+		return // everything else would only wait for its time limits
+	}
+
+	fmt.Println("HTTPS, and what is open")
+	checkHTTPS()
+	checkPorts()
 
 	fmt.Println("Routing and load balancing")
 	served := map[string]int{}
@@ -160,7 +180,7 @@ func checkTraffic() {
 	post(edge+"/api/v1/trips", nil)
 	get(edge+"/api/v1/trips", nil)
 	post(edge+"/api/v1/trips/"+uuid7+"/cancel", nil)
-	get(edge+"/api/v1/auth/slow?ms=4000", nil)
+	get(edgeB+"/api/v1/auth/slow?ms=4000", nil) // from B: it counts as a login, and A's are counted further down
 	expect(answers("booking", "2xx") == booked+1, "a booking is counted, other calls about trips are not", "%d -> %d", booked, answers("booking", "2xx"))
 	expect(answers("login", "5xx") == slow+1, "a login that got no answer in time counts as an error", "%d -> %d", slow, answers("login", "5xx"))
 
@@ -261,6 +281,9 @@ func checkTraffic() {
 
 	fmt.Println("A gateway deploy")
 	checkGatewayDeploy()
+
+	fmt.Println("Security headers, on every answer to all of these checks")
+	checkSecurityHeaders(101, 200, 400, 401, 403, 404, 429, 500, 503, 504)
 }
 
 // checkRateLimit drains client A's bucket (200 tokens, refilled with 100 every
@@ -547,6 +570,156 @@ func checkWithoutRateLimitService() {
 
 	fmt.Println("Priority load shedding")
 	checkPriorities()
+
+	fmt.Println("Certificates")
+	served, file := servedCertificate(), ownCertificate()
+	expect(served != nil && file != nil && served.Equal(file), "Envoy has taken its renewed certificate without a restart",
+		"it still shows %v", served)
+	checkImpostors()
+	checkSecurityHeaders(http.StatusServiceUnavailable)
+}
+
+// ours trusts our authority, as the apps trust the public one of the real certificate.
+func ours() *x509.CertPool {
+	pool := x509.NewCertPool()
+	pem, _ := os.ReadFile("/tls/ours/envoy/ca.crt")
+	pool.AppendCertsFromPEM(pem)
+	return pool
+}
+
+func ownCertificate() *x509.Certificate {
+	text, _ := os.ReadFile("/tls/ours/envoy/tls.crt")
+	block, _ := pem.Decode(text)
+	if block == nil {
+		return nil
+	}
+	cert, _ := x509.ParseCertificate(block.Bytes)
+	return cert
+}
+
+func servedCertificate() *x509.Certificate {
+	conn, err := tls.Dial("tcp", "envoy:8443", &tls.Config{RootCAs: ours()})
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	return conn.ConnectionState().PeerCertificates[0]
+}
+
+// checkHTTPS: the listener for the apps. Its rules are the same YAML node as those of
+// :8000, which all other checks use; here is only what is different.
+func checkHTTPS() {
+	dial := func(c *tls.Config) (tls.ConnectionState, error) {
+		c.RootCAs = ours()
+		conn, err := tls.Dial("tcp", "envoy:8443", c)
+		if err != nil {
+			return tls.ConnectionState{}, err
+		}
+		defer conn.Close()
+		return conn.ConnectionState(), nil
+	}
+	state, err := dial(&tls.Config{NextProtos: []string{"h2", "http/1.1"}})
+	expect(err == nil && state.Version == tls.VersionTLS13 && state.NegotiatedProtocol == "h2",
+		":8443 speaks TLS 1.3 and HTTP/2 with a certificate for its name", "%v, version %x, protocol %q", err, state.Version, state.NegotiatedProtocol)
+	_, twelve := dial(&tls.Config{MaxVersion: tls.VersionTLS12})
+	_, eleven := dial(&tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS11})
+	expect(twelve == nil && eleven != nil, "TLS 1.2 still works (older phones), 1.1 does not", "1.2: %v, 1.1: %v", twelve, eleven)
+
+	r := get(edgeTLS+"/api/v1/echo", nil)
+	expect(r.status == 200 && r.fromStub() && r.upstream("X-Forwarded-Proto") == "https", "a request over HTTPS reaches the backend",
+		"status %d, X-Forwarded-Proto %q", r.status, r.upstream("X-Forwarded-Proto"))
+	r = get(edgeTLS+"/api/v1/echo", http.Header{"Authorization": {""}})
+	expect(r.status == 401 && !r.fromStub(), "the token is checked there too", "status %d", r.status)
+	r = get(edgeTLS+"/ws/driver", http.Header{"Authorization": {"Bearer " + tokenFor(newUser())}, "Connection": {"Upgrade"},
+		"Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}})
+	expect(r.status == 101 && r.header.Get("X-Stub-Port") == "8090", "a WebSocket opens over HTTPS (wss)", "status %d", r.status)
+	r = get("http://envoy:8443/api/v1/echo", nil)
+	expect(r.status == 0, "without encryption :8443 gives no answer", "status %d", r.status)
+}
+
+// checkPorts: whoever is in the network reads numbers, and nothing that controls Envoy.
+func checkPorts() {
+	conn, err := net.DialTimeout("tcp", "envoy:9901", 2*time.Second)
+	if err == nil {
+		conn.Close()
+	}
+	expect(err != nil, "the admin page cannot be reached from the network", "a connection to :9901 was accepted")
+	r := get("http://envoy:9902/stats/prometheus", nil)
+	expect(r.status == 200 && strings.Contains(string(r.body), "envoy_cluster_upstream_cx_total"), "Prometheus gets its numbers on :9902",
+		"status %d", r.status)
+	for _, call := range []string{"POST /quitquitquit", "POST /drain_listeners", "POST /logging?level=trace", "GET /config_dump", "GET /certs", "GET /",
+		"GET /stats/prometheus/../../config_dump"} {
+		method, path, _ := strings.Cut(call, " ")
+		if r := send(method, "http://envoy:9902"+path, nil); r.status != 404 {
+			expect(false, call+" on :9902", "status %d", r.status)
+			return
+		}
+	}
+	expect(true, "nothing else of the admin page is there (stop, drain, configuration, certificates: 404)", "")
+}
+
+// checkImpostors: something else answers under the name of a backend. Envoy must not
+// send it a single request: they carry passwords and tokens.
+func checkImpostors() {
+	become := func(port, who string) {
+		for _, pod := range []string{"a", "b", "c"} {
+			if r := get("http://stub-"+pod+":9999/become?port="+port+"&who="+who, nil); r.status != 200 {
+				expect(false, "stub-"+pod+" becomes "+who, "status %d", r.status)
+			}
+		}
+	}
+	received := func() (n int) {
+		for _, pod := range []string{"a", "b", "c"} {
+			c, _ := strconv.Atoi(string(get("http://stub-"+pod+":9999/count", nil).body))
+			n += c
+		}
+		return n
+	}
+	for _, c := range []struct{ port, who, path, cluster, stat, name string }{
+		{"8080", "strangers/core-platform", "/api/v1/echo", "core_platform", "fail_verify_error", "a core-platform with a certificate of another authority gets nothing"},
+		{"8080", "ours/location-gateway", "/api/v1/echo", "core_platform", "fail_verify_san", "nor does another service of ours that poses as core-platform"},
+		{"8090", "strangers/location-gateway", "/ws/driver", "location_gateway", "fail_verify_error", "a gateway with a certificate of another authority gets nothing"},
+		{"8090", "ours/core-platform", "/ws/driver", "location_gateway", "fail_verify_san", "nor does another service of ours that poses as the gateway"},
+	} {
+		become(c.port, c.who)
+		time.Sleep(200 * time.Millisecond)
+		before, refused := received(), stat("cluster."+c.cluster+".ssl."+c.stat)
+		codes := map[int]int{}
+		for range 10 {
+			codes[get(edge+c.path, bearer(newUser())).status]++
+		}
+		refused = stat("cluster."+c.cluster+".ssl."+c.stat) - refused
+		expect(codes[503] == 10 && received() == before && refused > 0, c.name, "status codes %v, %d requests arrived, %d certificates refused",
+			codes, received()-before, refused)
+	}
+}
+
+// bareAnswers are those of Envoy without one of the security headers, or with one that
+// says too much. Every answer that send gets from the edge is looked at.
+var (
+	bareAnswers = map[string]int{}
+	seenStatus  = map[int]int{}
+	bareLock    sync.Mutex
+)
+
+func lookAtHeaders(r response) {
+	bareLock.Lock()
+	defer bareLock.Unlock()
+	seenStatus[r.status]++
+	for name, want := range map[string]string{"Strict-Transport-Security": "max-age=31536000; includeSubDomains", "X-Content-Type-Options": "nosniff",
+		"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'", "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin",
+		"Server": "", "X-Powered-By": "", "X-Envoy-Upstream-Service-Time": ""} {
+		if got := r.header.Values(name); strings.Join(got, "|") != want {
+			bareAnswers[fmt.Sprintf("%d %s=%q", r.status, name, got)]++
+		}
+	}
+}
+
+func checkSecurityHeaders(statuses ...int) {
+	for _, status := range statuses {
+		expect(seenStatus[status] > 0, fmt.Sprintf("the answers looked at include %ds", status), "seen: %v", seenStatus)
+	}
+	expect(len(bareAnswers) == 0, "every answer carries the security headers, and none says which software it is from", "%v", bareAnswers)
 }
 
 // checkPriorities floods logins (DEFAULT pool, 64 in flight) while logged-in
@@ -808,6 +981,7 @@ type response struct {
 
 var plain = &http.Client{
 	Timeout:       10 * time.Second,
+	Transport:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: ours()}, MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -824,8 +998,9 @@ func post(url string, h http.Header) response {
 // for a new random user, unless the test sets Authorization itself; an empty
 // Authorization value means "send no token".
 func send(method, url string, h http.Header) response {
-	base, path, _ := strings.Cut(strings.TrimPrefix(url, "http://"), "/")
-	req, err := http.NewRequest(method, "http://"+base+"/", nil)
+	scheme, rest, _ := strings.Cut(url, "://")
+	base, path, _ := strings.Cut(rest, "/")
+	req, err := http.NewRequest(method, scheme+"://"+base+"/", nil)
 	if err != nil {
 		return response{}
 	}
@@ -846,11 +1021,15 @@ func send(method, url string, h http.Header) response {
 		return response{elapsed: time.Since(start)}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusSwitchingProtocols { // the body would be the open socket
-		return response{status: resp.StatusCode, header: resp.Header, elapsed: time.Since(start)}
+	r := response{status: resp.StatusCode, header: resp.Header}
+	if resp.StatusCode != http.StatusSwitchingProtocols { // there the body would be the open socket
+		r.body, _ = io.ReadAll(resp.Body)
 	}
-	body, _ := io.ReadAll(resp.Body)
-	return response{resp.StatusCode, resp.Header, body, time.Since(start)}
+	r.elapsed = time.Since(start)
+	if strings.HasPrefix(url, edge) || strings.HasPrefix(url, edgeB) || strings.HasPrefix(url, edgeTLS) {
+		lookAtHeaders(r)
+	}
+	return r
 }
 
 func (r response) fromStub() bool { return r.header.Get("X-Stub-Instance") != "" }

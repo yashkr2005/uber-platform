@@ -1,0 +1,10 @@
+# Envoy's own certificate (infra/tls). Envoy watches the folder and takes a renewed one
+# without a restart; open sockets stay open. One secret per file: Envoy refuses a file
+# with two, and `envoy --mode validate` does not notice.
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: own_certificate
+    tls_certificate:
+      certificate_chain: { filename: /tls/tls.crt }
+      private_key: { filename: /tls/tls.key }
+      watched_directory: { path: /tls }

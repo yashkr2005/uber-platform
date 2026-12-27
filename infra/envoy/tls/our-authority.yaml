@@ -1,0 +1,8 @@
+# The authority that has signed the certificates of our services: Envoy sends requests to
+# nobody without one from it.
+resources:
+  - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
+    name: our_authority
+    validation_context:
+      trusted_ca: { filename: /tls/ca.crt }
+      watched_directory: { path: /tls }

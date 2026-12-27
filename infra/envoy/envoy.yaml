@@ -1,7 +1,7 @@
 # =============================================================================
 # Envoy: the single front door (edge proxy) for the rider, driver and ops apps.
 #
-#   :8000  public traffic. Every request passes, in this order:
+#   :8443  public traffic, HTTPS. Every request passes, in this order:
 #            1. per-client local rate limit (this pod)         -> 429
 #            2. access token check (JWT, RS256) for /api/* and /ws/*,
 #               except /api/v1/auth/* and /api/v1/webhooks/*    -> 401
@@ -14,8 +14,15 @@
 #               /api/v1/webhooks/*                -> core-platform, DEFAULT priority (signed by the sender)
 #               /api/*                            -> core-platform, HIGH priority
 #               anything else -> 404 from Envoy itself (e.g. /actuator is never routed)
-#   :9901  admin: stats, clusters, readiness. Published on 127.0.0.1 only and
-#          never exposed publicly (it can change log levels or stop Envoy).
+#   :8000  the same without encryption. For the inside only (health checks, a load
+#          balancer that ends TLS itself, this laptop): production does not publish it.
+#   :9902  statistics for Prometheus, nothing else.
+#   :9901  admin: stats, clusters, readiness. It can change log levels or stop
+#          Envoy, so only Envoy's own container reaches it. (On a laptop
+#          docker-compose.yml opens it for 127.0.0.1.)
+#
+# Both backends are reached over mTLS: Envoy checks that it speaks to the right
+# service, and they accept nobody without a certificate of ours (infra/tls).
 #
 # Backends are found by name on the Docker network (in Kubernetes: the Service
 # name). `make edge-verify` runs this exact file in a real Envoy against stub
@@ -24,7 +31,11 @@
 
 admin:
   address:
-    socket_address: { address: 0.0.0.0, port_value: 9901 }
+    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
+# Name for this Envoy; it asks nobody for its configuration but watches two files
+# (tls/*.yaml), and for that it needs one.
+node: { id: edge, cluster: edge }
 
 # Envoy refuses regexes that compile to more than 100 RE2 instructions, to stop
 # a huge pattern from costing memory and CPU. Our patterns are fixed and small
@@ -55,7 +66,7 @@ static_resources:
       # clients cannot make Envoy hold gigabytes of half-sent data.
       per_connection_buffer_limit_bytes: 32768
       filter_chains:
-        - filters:
+        - filters: &every_rule
             - name: envoy.filters.network.http_connection_manager
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -101,6 +112,11 @@ static_resources:
                   max_concurrent_streams: 100
                   initial_stream_window_size: 65536
                   initial_connection_window_size: 1048576
+
+                # --- What our answers do not say --------------------------------
+                # Which software answers, and in which version, helps only those
+                # who look for a hole in it.
+                server_header_transformation: PASS_THROUGH
 
                 # --- Request IDs ----------------------------------------------
                 # Keep the app's X-Request-Id, or create a UUID when it sent none,
@@ -460,6 +476,26 @@ static_resources:
                 # work; the token check comes before the global limit, which needs
                 # the verified user; the router (last) applies the routes above.
                 http_filters:
+                  # --- 0. Security headers, on every answer --------------------------
+                  # First in this list, so that it also sees the answers Envoy
+                  # writes itself. We serve JSON to apps, never pages: whatever a
+                  # browser is tricked into opening here must not run a script, be
+                  # shown in a frame, be taken for another type or be fetched
+                  # without encryption.
+                  - name: envoy.filters.http.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+                      mutations:
+                        response_mutations:
+                          - append: { append_action: OVERWRITE_IF_EXISTS_OR_ADD, header: { key: strict-transport-security, value: max-age=31536000; includeSubDomains } }
+                          - append: { append_action: OVERWRITE_IF_EXISTS_OR_ADD, header: { key: x-content-type-options, value: nosniff } }
+                          - append: { append_action: OVERWRITE_IF_EXISTS_OR_ADD, header: { key: content-security-policy, value: "default-src 'none'; frame-ancestors 'none'" } }
+                          - append: { append_action: OVERWRITE_IF_EXISTS_OR_ADD, header: { key: referrer-policy, value: no-referrer } }
+                          - append: { append_action: OVERWRITE_IF_EXISTS_OR_ADD, header: { key: cross-origin-resource-policy, value: same-origin } }
+                          - remove: x-powered-by
+                          - remove: server
+                          - remove: x-envoy-upstream-service-time   # how long we needed is our business
+
                   # --- 1. Local rate limit: one token bucket per client address --
                   # Each client address gets its own bucket of 200 requests,
                   # refilled with 100 every second: bursts up to 200, then 100/s.
@@ -532,7 +568,7 @@ static_resources:
                           payload_in_metadata: jwt_payload
                           remote_jwks:
                             http_uri:
-                              uri: http://core-platform:8080/.well-known/jwks.json
+                              uri: https://core-platform:8080/.well-known/jwks.json
                               cluster: core_platform
                               timeout: 1s
                             # Keys are fetched at startup and every 5 minutes, so a
@@ -577,7 +613,64 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
 
+    # ---------------------------------------------------------------------------
+    # The same rules behind HTTPS: what the apps use.
+    # ---------------------------------------------------------------------------
+    - name: public_edge_tls
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 8443 }
+      per_connection_buffer_limit_bytes: 32768
+      filter_chains:
+        - filters: *every_rule
+          # A client that connects and then says nothing is thrown out.
+          transport_socket_connect_timeout: 10s
+          transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: [h2, http/1.1]
+                tls_params: { tls_minimum_protocol_version: TLSv1_2 }   # older phones; 1.3 wherever both can
+                tls_certificate_sds_secret_configs: &own_certificate
+                  - name: own_certificate
+                    sds_config: { path_config_source: { path: /etc/envoy/tls/own-certificate.yaml }, resource_api_version: V3 }
+
+    # ---------------------------------------------------------------------------
+    # Numbers for Prometheus. The admin page has them too, but whoever reaches that
+    # one can also stop Envoy.
+    # ---------------------------------------------------------------------------
+    - name: statistics
+      address:
+        socket_address: { address: 0.0.0.0, port_value: 9902 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: statistics
+                route_config:
+                  virtual_hosts:
+                    - name: statistics
+                      domains: ["*"]
+                      routes:
+                        - match: { path: /stats/prometheus }
+                          route: { cluster: own_admin_page }
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
   clusters:
+    - name: own_admin_page
+      connect_timeout: 1s
+      load_assignment:
+        cluster_name: own_admin_page
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: 127.0.0.1, port_value: 9901 }
+
     # -------------------------------------------------------------------------
     # core-platform: stateless REST. Every pod behind the DNS name is used.
     # -------------------------------------------------------------------------
@@ -593,6 +686,24 @@ static_resources:
       # pause) without every Envoy rushing to the same "least busy" pod.
       lb_policy: LEAST_REQUEST
       per_connection_buffer_limit_bytes: 32768
+      # Encrypted, and both sides show a certificate: passwords, codes and tokens go
+      # this way. The other end must be called core-platform; being one of our
+      # services is not enough.
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: core-platform
+          common_tls_context:
+            tls_params: { tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3 }
+            tls_certificate_sds_secret_configs: *own_certificate
+            combined_validation_context:
+              default_validation_context:
+                match_typed_subject_alt_names:
+                  - { san_type: DNS, matcher: { exact: core-platform } }
+              validation_context_sds_secret_config: &our_authority
+                name: our_authority
+                sds_config: { path_config_source: { path: /etc/envoy/tls/our-authority.yaml }, resource_api_version: V3 }
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -693,6 +804,19 @@ static_resources:
       # so a request never goes down a connection that is just closing.
       # Open WebSockets are never "idle" here: the route's idle_timeout
       # (65 s of silence) covers them.
+      transport_socket:                 # as above
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: location-gateway
+          common_tls_context:
+            tls_params: { tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3 }
+            tls_certificate_sds_secret_configs: *own_certificate
+            combined_validation_context:
+              default_validation_context:
+                match_typed_subject_alt_names:
+                  - { san_type: DNS, matcher: { exact: location-gateway } }
+              validation_context_sds_secret_config: *our_authority
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

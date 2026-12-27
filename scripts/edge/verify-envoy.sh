@@ -4,7 +4,8 @@
 # Envoy image as docker-compose.yml with that exact file, puts two stub backends
 # behind it (scripts/edge/stub), the global rate limit service with its own
 # Redis and Jaeger, and runs scripts/edge/check against it: routing, request
-# IDs, traces, ID validation, path cleaning, untrusted headers, access tokens,
+# IDs, HTTPS, mTLS to the backends, security headers, traces, ID validation, path
+# cleaning, untrusted headers, access tokens,
 # timeouts, circuit breaker, local and global rate limits, priority load
 # shedding, outlier detection, retries, WebSockets and the access log.
 #
@@ -35,19 +36,33 @@ RUN_ID="edge-test-$$"
 # (like core-platform), the checker signs tokens with it.
 KEYS_DIR="$(mktemp -d)"
 GO_BASE=(-v "$ROOT/scripts/edge:/src:ro" -w /src -v uber-go:/go -e GOCACHE=/go/.cache/go-build)
-GO=("${GO_BASE[@]}" -v "$KEYS_DIR:/keys:ro" "$GO_IMAGE")
+GO=("${GO_BASE[@]}" -v "$KEYS_DIR:/keys:ro" -v "$RUN_ID-tls:/tls:ro" "$GO_IMAGE")
 ENVOY_CONFIG="${ENVOY_CONFIG:-$ROOT/infra/envoy/envoy.yaml}"
-ENVOY_CONF=(-v "$ENVOY_CONFIG:/etc/envoy/envoy.yaml:ro")
+ENVOY_CONF=(-v "$ENVOY_CONFIG:/etc/envoy/envoy.yaml:ro" -v "$ROOT/infra/envoy/tls:/etc/envoy/tls:ro"
+  --mount "type=volume,src=$RUN_ID-tls,dst=/tls,volume-subpath=ours/envoy,readonly")
 RATELIMIT_DIR="${RATELIMIT_DIR:-$ROOT/infra/ratelimit}"
 
+# Certificates from the same script as the stack's (infra/tls/issue.sh), in a volume of
+# their own: ours/NAME, and strangers/NAME with the same names from another authority.
+issue() {   # FOLDER "NAME ..." [VARIABLE=VALUE ...]
+  local folder=$1 services=() name
+  for name in $2; do services+=("$name=$([[ $name == envoy ]] && echo 101 || echo 0)"); done
+  docker run --rm --network none -v "$RUN_ID-tls:/all" -v "$ROOT/infra/tls/issue.sh:/issue.sh:ro" -e SERVICES="${services[*]}" "${@:3}" \
+    "$GO_IMAGE" sh -c "mkdir -p /all/$folder /all/$folder-authority && ln -s /all/$folder /certs && ln -s /all/$folder-authority /authority && sh /issue.sh"
+}
+
 cleanup() {
-  docker rm -f "$RUN_ID-check" "$RUN_ID-check-2" "$RUN_ID-envoy" "$RUN_ID-stub-a" "$RUN_ID-stub-b" "$RUN_ID-stub-c" \
+  docker rm -f "$RUN_ID-door" "$RUN_ID-check" "$RUN_ID-check-2" "$RUN_ID-envoy" "$RUN_ID-stub-a" "$RUN_ID-stub-b" "$RUN_ID-stub-c" \
     "$RUN_ID-ratelimit" "$RUN_ID-redis" "$RUN_ID-jaeger" >/dev/null 2>&1 || true
   docker network rm "$RUN_ID" "$RUN_ID-b" >/dev/null 2>&1 || true
+  docker volume rm "$RUN_ID-tls" >/dev/null 2>&1 || true
   rm -f "$KEYS_DIR/signing.pem" "$KEYS_DIR/jwks.json"
   rmdir "$KEYS_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+issue ours "envoy core-platform location-gateway" >/dev/null
+issue strangers "core-platform location-gateway" >/dev/null
 
 echo "Envoy config ($ENVOY_IMAGE)"
 docker run --rm "${ENVOY_CONF[@]}" "$ENVOY_IMAGE" envoy --mode validate -c /etc/envoy/envoy.yaml --log-level error >/dev/null
@@ -90,6 +105,9 @@ for _ in $(seq 1 30); do docker logs "$RUN_ID-ratelimit" 2>&1 | grep -q "Listeni
 # requests through envoy-b come from a second client address.
 docker run -d --name "$RUN_ID-envoy" --network "$RUN_ID" --network-alias envoy "${ENVOY_CONF[@]}" "$ENVOY_IMAGE" >/dev/null
 docker network connect --alias envoy-b "$RUN_ID-b" "$RUN_ID-envoy"
+# Envoy's admin page is only for Envoy's own container, and this is the real file. The
+# checker needs its counters: a door inside that container's network, on :9903.
+docker run -d --name "$RUN_ID-door" --network "container:$RUN_ID-envoy" "${GO[@]}" go run ./check -admin-door >/dev/null
 
 status=0
 docker create --name "$RUN_ID-check" --network "$RUN_ID" "${GO[@]}" go run ./check >/dev/null
@@ -108,6 +126,8 @@ fi
 # fail open, and priority load shedding (normally hidden behind the login limit)
 # can be seen.
 docker stop -t 2 "$RUN_ID-ratelimit" "$RUN_ID-jaeger" >/dev/null
+# Envoy's certificate is renewed meanwhile (91 days left is always "soon" for one of 90).
+issue ours envoy -e CERT_RENEW_DAYS=91 | grep -q "^envoy: new" || { echo "the certificate was not renewed" >&2; status=1; }
 docker create --name "$RUN_ID-check-2" --network "$RUN_ID" "${GO[@]}" go run ./check -phase ratelimit-down >/dev/null
 docker network connect "$RUN_ID-b" "$RUN_ID-check-2"
 docker start -a "$RUN_ID-check-2" || status=$?

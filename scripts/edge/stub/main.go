@@ -1,6 +1,7 @@
 // Command stub stands in for core-platform (:8080) and location-gateway (:8090)
 // in the edge tests. It reports what Envoy forwarded to it, can be slow or fail
-// on purpose, and accepts WebSocket upgrades.
+// on purpose, and accepts WebSocket upgrades. Like the real ones it speaks only TLS and
+// lets only Envoy in.
 //
 //	STUB_INSTANCE  name returned in every answer (which backend served it)
 //	STUB_FLAKY     "true": /api/flaky answers 500 (a broken pod)
@@ -11,11 +12,15 @@
 // GET /refuse?port=8080 closes that port, so from then on connections to it are
 // refused (a pod that is gone but still in DNS), and GET /accept?port=8080 opens
 // it again. After GET /leave the stub answers WebSocket handshakes with 503,
-// like a gateway pod that is stopping or full, until GET /stay.
+// like a gateway pod that is stopping or full, until GET /stay. GET /become?port=8080&who=
+// strangers/core-platform opens the port with another certificate (a folder of /tls), and
+// GET /count says how many requests have come in.
 package main
 
 import (
 	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -39,8 +44,9 @@ func main() {
 	jwksFile := os.Getenv("STUB_JWKS")
 
 	var leaving atomic.Bool
+	var count atomic.Int64
 	servers := map[string]*http.Server{}
-	for _, port := range []string{"8080", "8090"} {
+	for port, name := range map[string]string{"8080": "ours/core-platform", "8090": "ours/location-gateway"} {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/api/flaky", func(w http.ResponseWriter, r *http.Request) {
 			if flaky {
@@ -62,7 +68,8 @@ func main() {
 		})
 		mux.HandleFunc("/", echo)
 
-		servers[port] = listen(port, stamp(instance, port, delay(mux)))
+		counted := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { count.Add(1); mux.ServeHTTP(w, r) })
+		servers[port] = listen(port, name, stamp(instance, port, delay(counted)))
 	}
 
 	control := http.NewServeMux()
@@ -81,7 +88,16 @@ func main() {
 	}
 	// Close ends the listener and every open connection.
 	control.HandleFunc("/refuse", onPort(func(port string) { _ = servers[port].Close() }))
-	control.HandleFunc("/accept", onPort(func(port string) { servers[port] = listen(port, servers[port].Handler) }))
+	control.HandleFunc("/accept", onPort(func(port string) {
+		servers[port] = open(port, servers[port].TLSConfig, servers[port].Handler)
+	}))
+	control.HandleFunc("/become", func(w http.ResponseWriter, r *http.Request) {
+		onPort(func(port string) {
+			_ = servers[port].Close()
+			servers[port] = listen(port, r.URL.Query().Get("who"), servers[port].Handler)
+		})(w, r)
+	})
+	control.HandleFunc("/count", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, count.Load()) })
 	control.HandleFunc("/leave", func(http.ResponseWriter, *http.Request) { leaving.Store(true) })
 	control.HandleFunc("/stay", func(http.ResponseWriter, *http.Request) { leaving.Store(false) })
 	go func() { log.Fatal(http.ListenAndServe(":9999", control)) }()
@@ -90,21 +106,42 @@ func main() {
 	select {}
 }
 
-func listen(port string, handler http.Handler) *http.Server {
-	server := &http.Server{Addr: ":" + port, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+// listen opens a port with the certificate in /tls/who. Only Envoy may connect.
+func listen(port, who string, handler http.Handler) *http.Server {
+	cert, err := tls.LoadX509KeyPair("/tls/"+who+"/tls.crt", "/tls/"+who+"/tls.key")
+	if err != nil {
+		log.Fatal(err)
+	}
+	ours, err := os.ReadFile("/tls/ours/core-platform/ca.crt")
+	if err != nil {
+		log.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(ours)
+	return open(port, &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, ClientCAs: roots,
+		ClientAuth: tls.RequireAndVerifyClientCert, VerifyConnection: func(c tls.ConnectionState) error {
+			return c.PeerCertificates[0].VerifyHostname("envoy")
+		}}, handler)
+}
+
+func open(port string, config *tls.Config, handler http.Handler) *http.Server {
+	server := &http.Server{Addr: ":" + port, Handler: handler, TLSConfig: config, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
-		if err := server.ListenAndServe(); err != http.ErrServerClosed {
+		if err := server.ListenAndServeTLS("", ""); err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
 	}()
 	return server
 }
 
-// stamp marks every answer with the instance and port that produced it.
+// stamp marks every answer with the instance and port that produced it, and boasts of
+// its software, which Envoy must not pass on.
 func stamp(instance, port string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Stub-Instance", instance)
 		w.Header().Set("X-Stub-Port", port)
+		w.Header().Set("Server", "stub/1.0")
+		w.Header().Set("X-Powered-By", "stub/1.0")
 		next.ServeHTTP(w, r)
 	})
 }
