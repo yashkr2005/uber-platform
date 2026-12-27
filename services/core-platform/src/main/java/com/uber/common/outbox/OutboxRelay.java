@@ -147,10 +147,11 @@ class OutboxRelay {
                 lost.add(batch.get(i).eventId());
             }
         }
+        // Neither note waits for the disk: an event whose note is lost is sent again, and whoever reads it knows that.
         if (!arrived.isEmpty()) {
             jdbc.sql("""
                             UPDATE outbox_events SET status = 'PUBLISHED', published_at = now(), last_error = NULL
-                            WHERE event_id = ANY(CAST(:ids AS uuid[])) AND status = 'PENDING'""")
+                            WHERE event_id = ANY(CAST(:ids AS uuid[])) AND status = 'PENDING' AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                     .param("ids", Sql.array(arrived)).update();
             published.increment(arrived.size());
         }
@@ -158,7 +159,7 @@ class OutboxRelay {
             jdbc.sql("""
                             UPDATE outbox_events SET retry_count = retry_count + 1, last_error = :error,
                                 next_attempt_at = now() + least(30, power(2, least(retry_count, 5))) * interval '1 second'
-                            WHERE event_id = ANY(CAST(:ids AS uuid[])) AND status = 'PENDING'""")
+                            WHERE event_id = ANY(CAST(:ids AS uuid[])) AND status = 'PENDING' AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                     .param("ids", Sql.array(lost)).param("error", error).update();
             failed.increment(lost.size());
         }

@@ -96,6 +96,8 @@ services:
       - "wal_keep_size=512MB"           # So far the read replica may fall behind (or be stopped) and still catch up
       - "-c"
       - "max_slot_wal_keep_size=2GB"    # So far the backups may: a full disk here would be worse than a new copy there
+      - "-c"
+      - "track_wal_io_timing=on"        # How long a commit waits for the disk (pg_stat_wal); costs nothing worth measuring
       # password_encryption defaults to scram-sha-256 in PostgreSQL 14+ (MD5 is deprecated).
     shm_size: 256mb                     # Docker's default 64 MB /dev/shm breaks parallel queries
     volumes:

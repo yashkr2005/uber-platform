@@ -1,5 +1,6 @@
 package com.uber.payment;
 
+import com.uber.common.db.Sql;
 import com.uber.common.resilience.CircuitBreakers;
 import com.uber.common.tracing.Tracing;
 import com.uber.payment.PaymentProvider.OrderState;
@@ -82,7 +83,12 @@ class PaymentOrders {
         }
     }
 
-    /** @return how many orders were taken */
+    /**
+     * No note of this class waits for the disk. If a crash loses one, the provider is asked once more about an order with
+     * the same ID, which is the same order. What comes out of it, paid or not, is written by {@link Payments}, and waits.
+     *
+     * @return how many orders were taken
+     */
     private int work() {
         // Asking for permission, not for the state: the breaker only goes from "open" to "trying again" when
         // somebody asks after its pause. Looking at the state would leave it open for ever.
@@ -95,7 +101,8 @@ class PaymentOrders {
                 : Math.min(config.parallel(), config.circuitBreaker().permittedCallsInHalfOpenState());
         List<PaymentOrder> orders = jdbc.sql("UPDATE payment_orders SET next_step_at = now() + :ours * interval '1 millisecond', tries = tries + 1"
                         + " WHERE order_id IN (SELECT order_id FROM payment_orders WHERE status = 'OPEN' AND next_step_at <= now()"
-                        + " ORDER BY next_step_at LIMIT :limit FOR UPDATE SKIP LOCKED) RETURNING " + PaymentOrder.COLUMNS)
+                        + " ORDER BY next_step_at LIMIT :limit FOR UPDATE SKIP LOCKED) AND " + Sql.WITHOUT_WAITING_FOR_THE_DISK
+                        + " RETURNING " + PaymentOrder.COLUMNS)
                 .param("ours", OURS.toMillis()).param("limit", limit).query(PaymentOrder.class).list();
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             orders.forEach(order -> pool.submit(() -> tracing.step("payment order", order.traceParent(), null, () -> step(order))));
@@ -118,7 +125,8 @@ class PaymentOrders {
             return;
         }
         try {
-            jdbc.sql("UPDATE payment_orders SET next_step_at = now() + :next * interval '1 millisecond' WHERE order_id = :id AND status = 'OPEN'")
+            jdbc.sql("UPDATE payment_orders SET next_step_at = now() + :next * interval '1 millisecond' WHERE order_id = :id AND status = 'OPEN' AND "
+                            + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                     .param("next", next.toMillis()).param("id", order.orderId()).update();
         } catch (DataAccessException e) {
             // the same
@@ -134,7 +142,7 @@ class PaymentOrders {
         if (payments.settle(state) == Payments.Result.PROCESSING && order.providerRef() == null) {
             jdbc.sql("""
                             UPDATE payment_orders SET provider_ref = :ref, provider_created_at = to_timestamp(:created / 1000.0)
-                            WHERE order_id = :id AND status = 'OPEN'""")
+                            WHERE order_id = :id AND status = 'OPEN' AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                     .param("ref", state.reference()).param("created", state.createdAt().toEpochMilli()).param("id", order.orderId()).update();
         }
         return pause(order.tries(), config.answerWithin());

@@ -92,6 +92,7 @@ import java.util.stream.Stream;
                 // The tests call the app like a browser would, not through Envoy. The real thing: EncryptedConnectionsIT.
                 "server.ssl.enabled=false",
                 "uber.migrations=run",
+                "spring.flyway.locations=classpath:db/migration,classpath:db/guard",   // and a trigger: afterMigrate.sql
                 "uber.log-queue=0",   // tests read what was logged; LogQueueTest has the queue
                 // Spring Boot turns metric exports off in tests; MetricsIT reads this one.
                 "management.prometheus.metrics.export.enabled=true",
@@ -267,7 +268,6 @@ public abstract class IntegrationTest {
         registry.add("uber.payments.provider.api-key", () -> PAYMENT_API_KEY);
         registry.add("uber.payments.provider.webhook-secret", () -> PAYMENT_WEBHOOK_SECRET);
         registry.add("uber.replica.url", () -> pgBouncerUrl("uber_core_replica"));
-        registry.add("uber.redis.circuit-breaker.wait-in-open-state", () -> "2s");   // shorter, for the outage test
     }
 
     @Autowired

@@ -1,5 +1,6 @@
 package com.uber.common.background;
 
+import com.uber.common.db.Sql;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
@@ -25,7 +26,10 @@ public class Leases {
         this.jdbc = jdbc;
     }
 
-    /** Takes or extends the lease. The clock is the database's, the same for all pods. */
+    /**
+     * Takes or extends the lease. The clock is the database's, the same for all pods. A lease that is lost with a crash
+     * of the database is taken again, perhaps by another pod: that is the "once" above.
+     */
     public boolean hold(String name, Duration duration) {
         return hold(name, owner, duration);
     }
@@ -33,7 +37,7 @@ public class Leases {
     boolean hold(String name, String owner, Duration duration) {
         return jdbc.sql("""
                         INSERT INTO leases AS l (name, owner, expires_at)
-                        VALUES (:name, :owner, now() + :ms * interval '1 millisecond')
+                        SELECT :name, :owner, now() + :ms * interval '1 millisecond' WHERE\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK + """
                         ON CONFLICT (name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
                         WHERE l.owner = excluded.owner OR l.expires_at < now()""")
                 .param("name", name).param("owner", owner).param("ms", duration.toMillis())
@@ -42,7 +46,7 @@ public class Leases {
 
     /** Lets another pod take over at once, not only when the lease has run out. */
     public void release(String name) {
-        jdbc.sql("DELETE FROM leases WHERE name = :name AND owner = :owner")
+        jdbc.sql("DELETE FROM leases WHERE name = :name AND owner = :owner AND " + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                 .param("name", name).param("owner", owner).update();
     }
 }

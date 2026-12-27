@@ -100,6 +100,10 @@ class Offers {
         }
     }
 
+    /**
+     * The driver sees the offer without a wait for the disk. If Postgres crashes in that moment, there is no such offer,
+     * and the trip looks for a driver again. A driver who accepts has it for certain: that waits, and for all before it.
+     */
     private boolean save(Search trip, Candidate driver, UUID offerId) {
         try {
             return jdbc.sql("""
@@ -108,7 +112,8 @@ class Offers {
                                 offer_expires_at = now() + :valid * interval '1 millisecond', next_step_at = now() + :valid * interval '1 millisecond'
                             WHERE trip_id = :trip AND next_step_at = :ours AND driver_id IS NULL AND offer_driver_id IS NULL
                               AND EXISTS (SELECT 1 FROM drivers
-                                          WHERE driver_id = :driver AND current_status = 'AVAILABLE' AND kyc_status = 'APPROVED')""")
+                                          WHERE driver_id = :driver AND current_status = 'AVAILABLE' AND kyc_status = 'APPROVED')
+                              AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                     .param("offer", offerId).param("driver", driver.driverId()).param("eta", driver.etaSeconds())
                     .param("valid", properties.offerValid().toMillis())
                     .param("trip", trip.tripId()).param("ours", Sql.time(trip.nextStepAt()))
@@ -127,7 +132,7 @@ class Offers {
     private boolean takeBack(Search trip, UUID offerId) {
         return jdbc.sql("""
                         UPDATE active_trips SET offer_id = NULL, offer_driver_id = NULL, offer_expires_at = NULL, next_step_at = :ours
-                        WHERE offer_id = :offer AND offer_driver_id IS NOT NULL""")
+                        WHERE offer_id = :offer AND offer_driver_id IS NOT NULL AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                 .param("ours", Sql.time(trip.nextStepAt())).param("offer", offerId).update() == 1;
     }
 
@@ -136,7 +141,8 @@ class Offers {
         int expired = jdbc.sql("""
                         UPDATE active_trips SET asked_driver_ids = array_append(asked_driver_ids, offer_driver_id),
                                offer_id = NULL, offer_driver_id = NULL, offer_expires_at = NULL
-                        WHERE trip_id = :trip AND offer_id = :offer AND offer_driver_id IS NOT NULL AND next_step_at = :ours""")
+                        WHERE trip_id = :trip AND offer_id = :offer AND offer_driver_id IS NOT NULL AND next_step_at = :ours
+                          AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                 .param("trip", trip.tripId()).param("offer", trip.offerId()).param("ours", Sql.time(trip.nextStepAt())).update();
         if (expired == 0) {
             return false;

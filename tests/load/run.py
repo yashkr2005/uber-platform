@@ -30,18 +30,26 @@ OFFER = 500    # ms from the tap on "Book" to the driver's phone, for 99 of 100
 STEPS = ("price", "book", "accept", "arrive", "start", "complete")
 
 
+def disk():
+    """How often Postgres has waited until something was on the disk, and for how many milliseconds in all."""
+    syncs, ms = sql("SELECT wal_sync, wal_sync_time FROM pg_stat_wal").split("|")
+    return int(syncs), float(ms)
+
+
 def measured(bed, names, test, *options):
-    """Runs the phones, and looks at the containers while they measure (not while they warm up)."""
-    usage, used = Usage(*names), {}
+    """Runs the phones, and looks at the containers and the disk while they measure (not while they warm up)."""
+    usage, used, waits = Usage(*names), {}, []
 
     def hear(line):
         print("  " + line, flush=True)
         if line.startswith("measuring"):
             usage.start()
+            waits.append(disk())
         elif line == "enough" and hasattr(usage, "at"):
             used.update(usage.stop())
+            waits.append(disk())
     bed.start(test, *options, log=hear)
-    return bed.results(), used
+    return bed.results(), used, waits
 
 
 def table(used):
@@ -54,7 +62,7 @@ def rides(o):
     drivers, riders = o.drivers or round(o.rate * 40), o.riders or round(o.rate * 80)
     services = [s for s in SERVICES if s == "load-phones" or inspect(f"uber-{s}", "{{.State.Running}}") == "true"]   # GitHub has no road map
     with Testbed(drivers, riders, stop=[m for m in MONITORING if not (o.traces and m == "jaeger")]) as bed, Pace() as pace:
-        results, used = measured(bed, services, "rides", "-drivers", str(drivers), "-riders", str(riders), "-open", str(min(200, drivers)),
+        results, used, waits = measured(bed, services, "rides", "-drivers", str(drivers), "-riders", str(riders), "-open", str(min(200, drivers)),
                                  "-rate", str(o.rate), "-warm", f"{o.warm}s", "-for", f"{o.seconds}s")
         table(used)
         times, counts = results["times"], results["counts"]
@@ -62,10 +70,11 @@ def rides(o):
         bad = {k: n for k, n in counts.items() if k.split(": ")[0] in STEPS and ": " in k}
         booked, done = (sum(s[what] for s in results["seconds"][:o.seconds]) / o.seconds for what in ("booked", "done"))
         offer = times["tap to offer on driver's phone"]
+        syncs, waited = (after - before for before, after in zip(*waits))
         ours = sum(c for n, (c, _) in used.items() if n != "load-phones")
         print(f"\n  {booked:.1f} bookings and {done:.1f} finished rides a second; {sum(bad.values())} of {asked + sum(bad.values())} requests of riders and drivers refused or without an answer"
               f"\n  tap to the driver's phone: half within {offer['p50_ms']:.0f} ms, 99 of 100 within {offer['p99_ms']:.0f} ms"
-              f"\n  one ride costs {1000 * ours / booked:.0f} ms of CPU in all services together")
+              f"\n  one ride costs {1000 * ours / booked:.0f} ms of CPU in all services together, and Postgres waits {syncs / booked / o.seconds:.0f} times for the disk, {waited / max(1, syncs):.1f} ms each time")
         share, goals = pace.share(), {
             f"99 of 100 offers arrive within {OFFER} ms": offer["p99_ms"] <= OFFER,
             "at most one in 1,000 requests had to be repeated": sum(bad.values()) <= asked / 1000,
@@ -77,7 +86,7 @@ def rides(o):
             print(f"  {'reached' if met else 'MISSED ':8} {goal}")
         print()
         bed.books(results)
-        return {"kind": "rides", "rate": o.rate, "drivers": drivers, "riders": riders, "speed_kept": share, "booked": booked, "done": done, "times": times, "problems": bad, "goals": goals,
+        return {"kind": "rides", "rate": o.rate, "drivers": drivers, "riders": riders, "speed_kept": share, "booked": booked, "done": done, "times": times, "problems": bad, "goals": goals, "disk_waits": syncs, "disk_wait_ms": waited / max(1, syncs),
                 "cpus": {n: c for n, (c, _) in used.items()}, "memory_mb": {n: m / 2**20 for n, (_, m) in used.items()}}
 
 
@@ -89,7 +98,7 @@ def sockets(o):
         room = {"gateway": f"{(48 + many * 52 // 1024) * 5 // 4}m", "envoy": f"{(200 + many * 100 // 1024) * 5 // 4}m"}
     with Testbed(many // 2, many - many // 2, stop=MONITORING, sockets=many, **room) as bed, Pace() as pace:
         empty = Usage(*names).start().stop()
-        results, used = measured(bed, [*names, "load-phones"], "sockets", "-drivers", str(many // 2), "-riders", str(many - many // 2),
+        results, used, _ = measured(bed, [*names, "load-phones"], "sockets", "-drivers", str(many // 2), "-riders", str(many - many // 2),
                                  "-open", str(o.open), "-warm", "10s", "-for", f"{o.seconds}s")
         table(used)
         each = {n: (used[n][1] - empty[n][1]) / many / 1024 for n in names}

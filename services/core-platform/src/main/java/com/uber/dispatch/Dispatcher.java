@@ -183,7 +183,10 @@ public class Dispatcher {
         });
     }
 
-    /** Several pods ask at once: SKIP LOCKED gives each of them other trips, without waiting. */
+    /**
+     * Several pods ask at once: SKIP LOCKED gives each of them other trips, without waiting. Nor for the disk: a trip whose
+     * note is lost is simply due.
+     */
     private List<Search> claim(String condition, UUID tripId, int most) {
         return jdbc.sql("""
                         WITH due AS (
@@ -193,7 +196,8 @@ public class Dispatcher {
                             ORDER BY next_step_at LIMIT :most FOR UPDATE SKIP LOCKED
                         ), ours AS (
                             UPDATE active_trips a SET next_step_at = now() + :lease * interval '1 millisecond'
-                            FROM due WHERE a.trip_id = due.trip_id RETURNING a.*, due.due_at
+                            FROM due WHERE a.trip_id = due.trip_id AND\s""" + Sql.WITHOUT_WAITING_FOR_THE_DISK + """
+                             RETURNING a.*, due.due_at
                         )
                         SELECT t.trip_id, t.city_id, t.vehicle_tier, t.pickup_lat, t.pickup_lng, t.drop_lat, t.drop_lng,
                                t.estimated_fare, t.currency, o.next_step_at, array_to_string(o.asked_driver_ids, ',') AS asked,
@@ -256,7 +260,8 @@ public class Dispatcher {
     }
 
     private void again(Search trip) {
-        jdbc.sql("UPDATE active_trips SET next_step_at = now() + :wait * interval '1 millisecond' WHERE trip_id = :trip AND next_step_at = :ours")
+        jdbc.sql("UPDATE active_trips SET next_step_at = now() + :wait * interval '1 millisecond'"
+                        + " WHERE trip_id = :trip AND next_step_at = :ours AND " + Sql.WITHOUT_WAITING_FOR_THE_DISK)
                 .param("wait", properties.retry().toMillis()).param("trip", trip.tripId()).param("ours", Sql.time(trip.nextStepAt())).update();
     }
 

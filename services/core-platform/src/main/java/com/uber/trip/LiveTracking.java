@@ -1,6 +1,7 @@
 package com.uber.trip;
 
 import com.uber.common.background.RedisRounds;
+import com.uber.common.db.Sql;
 import com.uber.gateway.GatewayClient;
 import io.opentelemetry.context.Context;
 import jakarta.annotation.PreDestroy;
@@ -76,7 +77,7 @@ class LiveTracking {
             return false;
         }
         try {
-            jdbc.sql("DELETE FROM tracking_stops WHERE trip_id = :trip").param("trip", stop.tripId()).update();
+            jdbc.sql("DELETE FROM tracking_stops WHERE trip_id = :trip AND " + Sql.WITHOUT_WAITING_FOR_THE_DISK).param("trip", stop.tripId()).update();
             return true;
         } catch (DataAccessException | TransactionException e) {
             return false;   // sent once more, which does no harm

@@ -125,6 +125,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | A botnet with a new phone and address for each try is turned away before it costs anything | `AuthApiIT.manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing`, `AuthApiIT.triesThatFindNoTimeAreAFloodToo` |
 | Each part is killed or frozen while people ride: it recovers by itself, nobody rides twice, no event and no rupee is missing | `make chaos` (drill) |
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
+| Only notes that can be made again skip the wait for the disk; bookings, rides and money never do | `WithoutWaitingForTheDiskIT.nothingElseGetsThroughWithoutTheDisk`, `WithoutWaitingForTheDiskIT.theGuardWatchesEveryTableButTheLeases` |
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |
 | A backup that has quietly stopped is noticed | `BackupAgeIT.withoutAnyBackupTheAgeGrowsFromTheFirstDay`, `BackupAgeIT.theNewestCountsAndOneThatWasNeverRestoredIsNotProven` |
 
