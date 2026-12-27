@@ -21,6 +21,17 @@ descriptors:
           unit: minute
           requests_per_unit: 30
 
+  # Messages of the payment provider: per address it sends from. A provider sends
+  # those about all trips from a handful of addresses, so this has to be high: with
+  # 600, a load test had most of them refused. The signature is what protects them.
+  - key: route_group
+    value: webhooks
+    descriptors:
+      - key: remote_address
+        rate_limit:
+          unit: minute
+          requests_per_unit: 6000
+
   # Everything that needs a login: per user, keyed by the subject of the token
   # Envoy has just verified. Rotating addresses does not help a scripted
   # account; it is the same user.

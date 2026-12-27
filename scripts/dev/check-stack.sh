@@ -32,7 +32,7 @@ psql_in_pg() { docker exec -e PGPASSWORD="$1" uber-postgres psql "$2" -v ON_ERRO
 kafka() { docker exec uber-kafka "$@"; }
 
 echo "Containers"
-for c in uber-postgres uber-pgbouncer uber-redis uber-redis-ratelimit uber-kafka uber-envoy uber-prometheus uber-alertmanager uber-grafana uber-mailpit; do
+for c in uber-postgres uber-postgres-replica uber-payment-simulator uber-pgbouncer uber-redis uber-redis-ratelimit uber-kafka uber-envoy uber-prometheus uber-alertmanager uber-grafana uber-mailpit; do
   check "$c is healthy" healthy "$c"
 done
 check "uber-jaeger is running" test "$(docker inspect -f '{{.State.Running}}' uber-jaeger 2>/dev/null)" = true
@@ -51,6 +51,28 @@ check "refused rows do not end up in the log" \
   bash -c "docker exec uber-postgres psql -U '$U' -d '$DB' -tAc 'show log_error_verbosity' | grep -qx terse"
 refuse "network login with a wrong password is rejected" \
   psql_in_pg "wrong-password" "host=127.0.0.1 dbname=$DB user=$U" "select 1"
+
+echo "Read replica (the copy for long lists of the past)"
+R="$REPLICATION_PASSWORD"
+replica_has() {   # what the main database writes now is in the copy within 5 s
+  local at; at=$(docker exec uber-postgres psql -U "$U" -d "$DB" -tAc 'select pg_current_wal_flush_lsn()')
+  for _ in $(seq 25); do
+    [[ "$(docker exec uber-postgres-replica psql -U "$U" -d "$DB" -tAc "select pg_last_wal_replay_lsn() >= '$at'")" = t ]] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+check "follows the main database" replica_has
+check "PgBouncer reaches it as uber_core_replica" bash -c \
+  "docker exec -e PGPASSWORD='$PW' uber-postgres psql 'host=pgbouncer port=5432 dbname=uber_core_replica user=$U' -tAc 'select pg_is_in_recovery()' | grep -qx t"
+refuse "nobody can write to it" \
+  psql_in_pg "$PW" "host=postgres-replica dbname=$DB user=$U" "create table x()"
+refuse "its login cannot open a normal session on the main database" \
+  psql_in_pg "$R" "host=postgres dbname=$DB user=uber_replica" "select 1"
+check "its port is not published" test -z "$(docker port uber-postgres-replica)"
+
+echo "Payment simulator"
+check "refuses calls without the API key" test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8095/v1/orders/x)" = 401
 
 echo "PgBouncer (the path the app uses)"
 check "login through PgBouncer with the right password works" \
@@ -98,6 +120,9 @@ check "the gateway's internal gRPC calls are not reachable through the edge" tes
   "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/dispatch.v1.LocationGatewayService/SyncTripTracking)" = 404
 check "an /api/ call without an access token gets 401 UNAUTHENTICATED from Envoy" bash -c \
   "curl -s http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218 | grep -q '\"code\":\"UNAUTHENTICATED\"'"
+check "the payment provider needs no token (it signs), but /api/v1/webhooks/../me does" bash -c \
+  "! curl -s -o /dev/null -D- -X POST http://localhost:8000/api/v1/webhooks/payments | grep -qi '^x-edge-rejected' &&
+   curl -s -o /dev/null -D- -X POST --path-as-is http://localhost:8000/api/v1/webhooks/../me | grep -qi '^x-edge-rejected: unauthenticated'"
 check "a forged access token gets 401 from Envoy" test \
   "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer forged.jwt.token' http://localhost:8000/api/v1/trips/01a26b92-b0d0-7c3e-8b5d-41f0a9e6c218)" = 401
 check "an unsafe X-Request-Id gets 400 from Envoy" bash -c \
@@ -163,7 +188,7 @@ while read -r result what; do
 done < <(python3 "$ROOT/scripts/monitoring/check-live.py" 2>&1 || echo "bad check-live.py failed")
 
 echo "Ports on your Mac"
-for p in 5432 6432 6379 9092 4317 4318 16686 8000 9901 3000 9090 9093 8025; do
+for p in 5432 6432 6379 8095 9092 4317 4318 16686 8000 9901 3000 9090 9093 8025; do
   check "localhost:$p is reachable" nc -z -G 2 127.0.0.1 "$p"
 done
 check "no port is published beyond 127.0.0.1" bash -c \

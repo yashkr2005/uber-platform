@@ -28,6 +28,10 @@ PY
 done <<'EOF_LIST'
 uber-envoy infra/envoy/envoy.yaml
 uber-ratelimit infra/ratelimit/config/uber-edge.yaml
+uber-postgres infra/pg_hba.conf
+uber-postgres-replica infra/pg_hba.conf
+uber-postgres-replica infra/postgres/start-replica.sh
 uber-pgbouncer infra/pgbouncer.ini
+uber-payment-simulator services/core-platform/src/test/java/com/uber/support/PaymentSimulator.java
 uber-osrm infra/osrm/data/map.osrm.properties
 EOF_LIST

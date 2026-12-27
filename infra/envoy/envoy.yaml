@@ -4,13 +4,14 @@
 #   :8000  public traffic. Every request passes, in this order:
 #            1. per-client local rate limit (this pod)         -> 429
 #            2. access token check (JWT, RS256) for /api/* and /ws/*,
-#               except /api/v1/auth/*                           -> 401
+#               except /api/v1/auth/* and /api/v1/webhooks/*    -> 401
 #            3. global rate limit (all pods, counters in Redis) -> 429
 #            4. routes:
 #               bad X-Request-Id                  -> 400 from Envoy
 #               /ws/*                             -> location-gateway (WebSockets, Go, :8090)
 #               /api/v1/trips|drivers|users/<id>  -> core-platform if <id> is a UUID, else 400
 #               /api/v1/auth/*                    -> core-platform, DEFAULT priority
+#               /api/v1/webhooks/*                -> core-platform, DEFAULT priority (signed by the sender)
 #               /api/*                            -> core-platform, HIGH priority
 #               anything else -> 404 from Envoy itself (e.g. /actuator is never routed)
 #   :9901  admin: stats, clusters, readiness. Published on 127.0.0.1 only and
@@ -350,6 +351,22 @@ static_resources:
                                   - generic_key: { descriptor_key: route_group, descriptor_value: auth }
                                   - remote_address: {}
 
+                        # Messages of the payment provider. It has no token: it
+                        # signs each message, and core-platform checks that before
+                        # it reads one. The limit (6,000 a minute per address) is for
+                        # everybody else who finds this path; the provider repeats a
+                        # refused message later.
+                        - match: { prefix: "/api/v1/webhooks/" }
+                          route:
+                            cluster: core_platform
+                            priority: DEFAULT
+                            timeout: 2.5s
+                            retry_policy: *safe_retries
+                            rate_limits:
+                              - actions:
+                                  - generic_key: { descriptor_key: route_group, descriptor_value: webhooks }
+                                  - remote_address: {}
+
                         # All other REST calls to Spring Boot (same route action).
                         - match: { prefix: "/api/" }
                           route: *core_api
@@ -447,6 +464,7 @@ static_resources:
                               retry_back_off: { base_interval: 0.2s, max_interval: 2s }
                       rules:
                         - match: { prefix: "/api/v1/auth/" }   # public: no token yet
+                        - match: { prefix: "/api/v1/webhooks/" }   # signed by the sender instead
                         - match: { prefix: "/api/" }
                           requires: { provider_name: core_platform }
                         - match: { prefix: "/ws/" }            # sockets hold memory: only for logged-in apps

@@ -344,6 +344,11 @@ func checkAccessTokens() {
 	// From address B: address A's 30 logins a minute are counted exactly below.
 	r = post(edgeB+"/api/v1/auth/login", nil)
 	expect(r.status == 200 && r.fromStub(), "login needs no token (/api/v1/auth/* is public)", "status %d", r.status)
+	r = post(edgeB+"/api/v1/webhooks/payments", http.Header{"Payment-Signature": {"t=1,v1=ab"}})
+	expect(r.status == 200 && r.fromStub() && r.upstream("Payment-Signature") == "t=1,v1=ab",
+		"the payment provider needs no token, and its signature arrives unchanged", "status %d, backend saw %q", r.status, r.upstream("Payment-Signature"))
+	r = post(edgeB+"/api/v1/webhooks/../me", http.Header{"Authorization": {""}})
+	expect(r.status == 401 && !r.fromStub(), "that path is no way around the token check (/api/v1/webhooks/../me)", "status %d", r.status)
 }
 
 // checkGlobalRateLimits: 60 requests a minute per user and 30 logins a minute
@@ -386,6 +391,9 @@ func checkGlobalRateLimits() {
 		"30 logins a minute per address pass, the 31st gets 429", "%d of 30 passed, then %d", ok, r.status)
 	r = post(edgeB+"/api/v1/auth/login", nil)
 	expect(r.status == 200, "logins from another address are not affected", "status %d", r.status)
+	r = post(edge+"/api/v1/webhooks/payments", nil)
+	expect(r.status == 200 && strings.HasPrefix(r.header.Get("X-Ratelimit-Limit"), "6000"),
+		"the payment provider has a limit of its own, 6,000 a minute per address", "status %d, limit %q", r.status, r.header.Get("X-Ratelimit-Limit"))
 }
 
 // checkWithoutRateLimitService runs after verify-envoy.sh stopped the global
@@ -676,7 +684,7 @@ func post(url string, h http.Header) response {
 }
 
 // send sends the path exactly as written (no cleaning by Go), e.g. /api/../x.
-// Calls to /api/ (except the public /api/v1/auth/) carry a valid access token
+// Calls to /api/ (except the public /api/v1/auth/ and /api/v1/webhooks/) carry a valid access token
 // for a new random user, unless the test sets Authorization itself; an empty
 // Authorization value means "send no token".
 func send(method, url string, h http.Header) response {
@@ -686,7 +694,7 @@ func send(method, url string, h http.Header) response {
 		return response{}
 	}
 	req.URL.Opaque = "/" + path
-	protected := strings.HasPrefix("/"+path, "/api/") && !strings.HasPrefix("/"+path, "/api/v1/auth/")
+	protected := strings.HasPrefix("/"+path, "/api/") && !strings.HasPrefix("/"+path, "/api/v1/auth/") && !strings.HasPrefix("/"+path, "/api/v1/webhooks/")
 	if _, set := h["Authorization"]; !set && protected {
 		req.Header.Set("Authorization", "Bearer "+tokenFor(newUser()))
 	}

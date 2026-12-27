@@ -8,7 +8,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up osrm-map admin-create admin-password down ps logs check db-verify psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up osrm-map admin-create admin-password down ps logs check db-verify replica-rebuild psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -87,6 +87,11 @@ dashboards: ## Regenerate the Grafana dashboards from scripts/monitoring/dashboa
 grafana-password: ## Show the password of user "admin" on http://localhost:3000
 	@sed -n 's/^GRAFANA_ADMIN_PASSWORD=//p' infra/.env
 
+replica-rebuild: ## Copy the read replica anew, e.g. after it was away for too long to catch up
+	docker stop uber-postgres-replica
+	docker run --rm --user postgres -v uber-platform_pg_replica_data:/copy postgres:16.16-alpine find /copy -mindepth 1 -delete
+	$(COMPOSE) up -d --wait postgres-replica
+
 psql: ## Open psql inside the Postgres container
 	docker exec -it uber-postgres psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
 
@@ -118,12 +123,14 @@ core-run: ## Run core-platform on the local stack (API :8080, health :8081)
 	  -e MAILPIT_HOST=mailpit \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core \
 	  -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
+	  -e DB_REPLICA_URL=jdbc:postgresql://pgbouncer:5432/uber_core_replica \
+	  -e PAYMENT_PROVIDER_URL=http://payment-simulator:8095 \
 	  $(MAVEN_IMAGE) mvn -B -ntp spring-boot:run
 
 # Runs core-platform once, on a free port and without its background work, and ends.
 CORE_ONCE = $(MVN_RUN) --network $(STACK_NET) -e SPRING_PROFILES_ACTIVE=local -e REDIS_HOST=redis -e KAFKA_BROKERS=kafka:29092 \
 	  -e DB_URL=jdbc:postgresql://pgbouncer:5432/uber_core -e FLYWAY_URL=jdbc:postgresql://postgres:5432/uber_core \
-	  -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false
+	  -e DB_REPLICA_URL= -e SERVER_PORT=0 -e MANAGEMENT_SERVER_PORT=0 -e LOGGING_LEVEL_ROOT=WARN -e UBER_BACKGROUNDWORK=false
 
 # Asks for a password without showing it, into UBER_CREATEADMIN_PASSWORD.
 ASK_PASSWORD = if [ -t 0 ]; then printf 'Password (12 characters or more, not shown): '; stty -echo; fi; \

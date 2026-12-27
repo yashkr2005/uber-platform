@@ -49,4 +49,9 @@ add QUOTE_SIGNING_KEY "$(openssl rand -base64 32)"
 # Day 20: the ride PINs are calculated with it.
 add RIDE_PIN_KEY "$(openssl rand -base64 32)"
 
+# Day 22: payments, and the login of the read replica.
+add PAYMENT_API_KEY "$(openssl rand -hex 24)"
+add PAYMENT_WEBHOOK_SECRET "$(openssl rand -hex 32)"
+add REPLICATION_PASSWORD "$(openssl rand -hex 24)"
+
 chmod 600 "$ENV_FILE"

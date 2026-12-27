@@ -36,6 +36,8 @@ services:
       - "hba_file=/etc/postgresql/pg_hba.conf"   # Our auth rules, mounted below
       - "-c"
       - "log_error_verbosity=terse"     # Else each refused row is in the log, with names and addresses
+      - "-c"
+      - "wal_keep_size=512MB"           # So far the read replica may fall behind (or be stopped) and still catch up
       # password_encryption defaults to scram-sha-256 in PostgreSQL 14+ (MD5 is deprecated).
     shm_size: 256mb                     # Docker's default 64 MB /dev/shm breaks parallel queries
     volumes:
@@ -48,6 +50,41 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - uber-net
+
+  # ---------------------------------------------------------------------------
+  # 1b. Read replica (Day 22): a copy that follows the main database within
+  # milliseconds. Long lists of the past are read here, through PgBouncer as
+  # "uber_core_replica", and never slow down a booking. Without it everything
+  # works on (core-platform: ReadReplica). `make replica-rebuild` copies anew.
+  # ---------------------------------------------------------------------------
+  postgres-replica:
+    image: postgres:16.16-alpine
+    container_name: uber-postgres-replica
+    depends_on:
+      monitor-role:                     # creates its login on the main database
+        condition: service_completed_successfully
+    user: postgres
+    entrypoint: ["bash", "/start-replica.sh"]
+    restart: on-failure
+    environment:
+      PRIMARY_HOST: postgres
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?run make env}
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+      - ./postgres/start-replica.sh:/start-replica.sh:ro
+      - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 128mb
+    mem_limit: 320m
+    healthcheck:
+      # Answers, and is a copy: a second main database would be worse than none.
+      test: ["CMD-SHELL", "psql -U ${POSTGRES_USER} -d ${POSTGRES_DB} -tAc 'select pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
     networks:
       - uber-net
 
@@ -309,6 +346,42 @@ services:
     networks:
       - uber-net
 
+  # ---------------------------------------------------------------------------
+  # 8b. A payment provider that moves no money (Day 22), for development only:
+  # core-platform refuses to use it in production. It is the same file the
+  # integration tests use. It takes orders and sends signed webhooks through
+  # Envoy, as a real provider would, and can be told to behave badly:
+  #   POST /behaviour {"mode": "DECLINES", "delay_ms": 300, "copies": 3}
+  # ---------------------------------------------------------------------------
+  payment-simulator:
+    image: eclipse-temurin:25.0.5.1_2-jdk-noble
+    container_name: uber-payment-simulator
+    restart: on-failure
+    # Compiled first, by a program that ends: `java PaymentSimulator.java` keeps the compiler in memory (180 MB).
+    command: ["bash", "-c", "javac -J-Xmx64m -d /var/tmp/classes /PaymentSimulator.java && exec java -Xmx64m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError -cp /var/tmp/classes com.uber.support.PaymentSimulator"]
+    environment:
+      PAYMENT_API_KEY: ${PAYMENT_API_KEY:?run make env}
+      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:?run make env}
+      WEBHOOK_URL: http://envoy:8000/api/v1/webhooks/payments
+      ORDERS_FILE: /var/tmp/orders.jsonl
+    ports:
+      - "127.0.0.1:8095:8095"           # for core-platform started in an IDE; every call needs the API key
+    volumes:
+      - ../services/core-platform/src/test/java/com/uber/support/PaymentSimulator.java:/PaymentSimulator.java:ro
+      - payment_orders:/var/tmp         # a folder of the image that everybody may write to, so no root is needed
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/8095"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - uber-net
+
   # ===========================================================================
   # 9. Monitoring (Day 13). Prometheus collects numbers from everything every
   # 15 s, Grafana draws them, Alertmanager mails when a rule in
@@ -316,7 +389,8 @@ services:
   # so it can never push the database or Kafka out of a small Docker VM.
   # ===========================================================================
 
-  # One-shot: creates the read-only login the exporters use, then exits.
+  # One-shot: creates the read-only login the exporters use and that of the read
+  # replica, then exits.
   monitor-role:
     image: postgres:16.16-alpine
     container_name: uber-monitor-role
@@ -330,9 +404,11 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       PGDATABASE: ${POSTGRES_DB}
       MONITOR_DB_PASSWORD: ${MONITOR_DB_PASSWORD}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?run make env}
     volumes:
       - ./postgres/monitor-role.sql:/monitor-role.sql:ro
-    entrypoint: ["psql", "-q", "-f", "/monitor-role.sql"]
+      - ./postgres/replica-role.sql:/replica-role.sql:ro
+    entrypoint: ["psql", "-q", "-f", "/monitor-role.sql", "-f", "/replica-role.sql"]
     networks:
       - uber-net
 
@@ -473,6 +549,8 @@ services:
 
 volumes:
   pg_data:
+  pg_replica_data:
+  payment_orders:
   kafka_data:
   prometheus_data:
 
