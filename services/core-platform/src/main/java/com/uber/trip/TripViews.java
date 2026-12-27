@@ -25,16 +25,18 @@ public class TripViews {
     private final RidePins pins;
     private final CancellationFees fees;
     private final Ratings ratings;
+    private final RideQuestions questions;
     private final Duration offerGrace;
 
     /** @param offerGrace an answer is taken so much longer than the driver is told */
-    public TripViews(JdbcClient jdbc, Trips trips, RidePins pins, CancellationFees fees, Ratings ratings,
+    public TripViews(JdbcClient jdbc, Trips trips, RidePins pins, CancellationFees fees, Ratings ratings, RideQuestions questions,
                      @Value("${uber.dispatch.offer-grace}") Duration offerGrace) {
         this.jdbc = jdbc;
         this.trips = trips;
         this.pins = pins;
         this.fees = fees;
         this.ratings = ratings;
+        this.questions = questions;
         this.offerGrace = offerGrace;
     }
 
@@ -49,6 +51,7 @@ public class TripViews {
      * @param ridePin          for the rider only, until the ride starts
      * @param cancellationFee  for the rider, until the ride starts: what it costs to cancel now
      * @param freeCancellationUntil for the rider: until then it costs nothing
+     * @param rideCheck        for the rider: "Is everything all right?", and why we ask; answer with POST /api/v1/trips/{id}/ride-check
      * @param riderName        for the driver
      * @param riderRating      for the driver
      */
@@ -57,7 +60,7 @@ public class TripViews {
                            long fare, String currency, BigDecimal surge,
                            Instant createdAt, Instant assignedAt, Instant arrivedAt, Instant startedAt, Instant completedAt, Instant cancelledAt,
                            Party cancelledBy, CancelReason cancellationReason,
-                           DriverCard driver, Integer pickupEtaSeconds, String ridePin, Long cancellationFee, Instant freeCancellationUntil,
+                           DriverCard driver, Integer pickupEtaSeconds, String ridePin, Long cancellationFee, Instant freeCancellationUntil, String rideCheck,
                            String riderName, BigDecimal riderRating) {
         /** Without the PIN. */
         @Override
@@ -90,6 +93,7 @@ public class TripViews {
                 pickup == null ? null : pins.pin(t.tripId(), pickup.pinVersion()),
                 pickup == null ? null : fees.fee(t, Party.RIDER, CancelReason.CHANGED_MIND, pickup.pickupEtaSeconds(), Instant.now()),
                 pickup == null ? null : fees.freeUntil(t),
+                rider && mayBeAsked(t) ? questions.openFor(t.tripId()).orElse(null) : null,
                 rider ? null : firstName(t.riderId()), rider ? null : ratings.ofRider(t.riderId()));
     }
 
@@ -111,6 +115,11 @@ public class TripViews {
                 .filter(r -> r.expiresInMs() > 0)
                 .map(r -> new OfferView(r.offerId(), r.tripId(), new GeoPoint(r.pickupLat(), r.pickupLng()), new GeoPoint(r.dropLat(), r.dropLng()),
                         r.estimatedFare(), r.currency(), r.pickupEtaSeconds(), r.expiresInMs()));
+    }
+
+    /** During the ride, and a while after it: a driver who ends the trip does not end the question. */
+    private static boolean mayBeAsked(Trip t) {
+        return t.startedAt() != null && (t.completedAt() == null || t.completedAt().isAfter(Instant.now().minus(Duration.ofHours(1))));
     }
 
     static boolean waitingForStart(Trip t) {

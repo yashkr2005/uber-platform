@@ -43,11 +43,15 @@ class MetricsIT extends IntegrationTest {
                 "trips_pin_entries_total{result=\"locked\"}", "trips_time_to_driver_seconds_bucket{le=\"60.0\"}",
                 "trips_searching", "trips_riding", "trips_old", "dispatch_overdue_seconds", "dispatch_offers_total{result=\"expired\"}",
                 "dispatch_steps_seconds_count{result=\"nobody\"}", "outbox_oldest_waiting_seconds", "outbox_events_total{result=\"failed\"}",
+                "dispatch_delay_seconds_bucket{le=\"1.0\"}", "payments_decision_seconds_bucket{le=\"60.0\"}", "trips_partitions_left_seconds",
+                "safety_rides_going", "safety_rides_watched", "safety_cases_oldest_urgent_seconds", "safety_cases_waiting{urgent=\"yes\"}",
+                "safety_cases_opened_total{", "safety_cases_closed_total{", "safety_positions_total{result=\"used\"}", "calls_lines_total{",
                 "trip_pushes_total{result=\"delivered\"}", "driver_silent_offline_total",
                 "gateway_calls_seconds_count{method=\"offer\",result=\"failed\"}", "kafka_consumer_fetch_manager_records_lag_max");
         assertThat(requestLines(metrics)).as("time buckets for p95/p99, up to the 3 s limit")
                 .anyMatch(line -> line.startsWith("http_server_requests_seconds_bucket{")
-                        && line.contains("uri=\"/__it/thread\"") && line.contains("le=\"3.0\""));
+                        && line.contains("uri=\"/__it/thread\"") && line.contains("le=\"3.0\""))
+                .as("the goal for a booking").anyMatch(line -> line.contains("uri=\"/__it/thread\"") && line.contains("le=\"1.0\""));
     }
 
     /** One time series per user ID would fill Prometheus' memory, and is personal data. */

@@ -153,6 +153,16 @@ public class Routes {
         return answer != null ? answer : from.stream().map(p -> StraightLine.estimate(p, to).durationSeconds()).toList();
     }
 
+    /**
+     * The fastest way as a line on the map, for a car that is on the road now. Empty when there is none or
+     * when the map does not answer: a straight line instead would lead through houses, and who drives along
+     * a street would seem to be somewhere else.
+     */
+    public Optional<List<GeoPoint>> line(GeoPoint from, GeoPoint to) {
+        Optional<List<GeoPoint>> answer = ask(() -> osrm.line(from, to), line -> line.isPresent() ? Result.ROAD : Result.NO_ROUTE).answer();
+        return answer == null ? Optional.empty() : answer;
+    }
+
     /** The distance as the crow flies: to choose who is worth asking the map about. */
     public static double meters(GeoPoint a, GeoPoint b) {
         return StraightLine.meters(a, b);

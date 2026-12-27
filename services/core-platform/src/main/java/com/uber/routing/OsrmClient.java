@@ -33,6 +33,8 @@ class OsrmClient {
 
     /** A route has about 400 bytes, a table for ten drivers 2,000; whatever is much longer is not OSRM. */
     private static final int MAX_ANSWER_BYTES = 16 * 1024;
+    /** With every bend of the way: some 6 bytes for each, and a way through the whole city has a few thousand. */
+    private static final int MAX_LINE_BYTES = 256 * 1024;
 
     private final URI base;
     private final Duration timeout;
@@ -67,6 +69,12 @@ class OsrmClient {
     }
 
     private record Leg(Double distance, Double duration) {
+    }
+
+    private record Lines(String code, List<Line> routes) {
+    }
+
+    private record Line(String geometry) {
     }
 
     private record Table(String code, List<List<Double>> durations) {
@@ -120,9 +128,72 @@ class OsrmClient {
         return seconds;
     }
 
+    /**
+     * The fastest way as a line on the map: every bend, from the road nearest to {@code from}.
+     * Like {@link #durations}, from a car that may be any distance from a road.
+     */
+    Optional<List<GeoPoint>> line(GeoPoint from, GeoPoint to) {
+        URI uri = base.resolve(String.format(Locale.ROOT, "/route/v1/driving/%.6f,%.6f;%.6f,%.6f"
+                        + "?overview=full&geometries=polyline6&steps=false&generate_hints=false&radiuses=unlimited;%d",
+                from.lng(), from.lat(), to.lng(), to.lat(), snapMeters));
+        HttpResponse<byte[]> response = get(uri, MAX_LINE_BYTES);
+        Lines answer = parse(response, Lines.class);
+        String code = answer == null || answer.code() == null ? "" : answer.code();
+        if (code.equals("NoRoute") || code.equals("NoSegment")) {
+            return Optional.empty();
+        }
+        List<GeoPoint> points = response.statusCode() != 200 || !code.equals("Ok") || answer.routes() == null || answer.routes().isEmpty()
+                || answer.routes().getFirst() == null || answer.routes().getFirst().geometry() == null
+                ? List.of() : points(answer.routes().getFirst().geometry());
+        if (points.isEmpty()) {
+            throw new Unavailable("HTTP " + response.statusCode() + ", code " + code, false);
+        }
+        return Optional.of(points);
+    }
+
+    /**
+     * Google's polyline format with 6 decimals: each number is the difference to the one before,
+     * in pieces of 5 bits, the lowest first, each written as one character.
+     *
+     * @return empty for nonsense
+     */
+    static List<GeoPoint> points(String polyline) {
+        List<GeoPoint> points = new ArrayList<>();
+        long[] sum = new long[2];   // latitude, longitude
+        int i = 0;
+        while (i < polyline.length()) {
+            for (int axis = 0; axis < 2; axis++) {
+                long bits = 0;
+                int shift = 0;
+                int piece;
+                do {
+                    if (i == polyline.length() || shift > 30) {
+                        return List.of();
+                    }
+                    piece = polyline.charAt(i++) - 63;
+                    if (piece < 0 || piece > 63) {
+                        return List.of();
+                    }
+                    bits |= (long) (piece & 31) << shift;
+                    shift += 5;
+                } while (piece >= 32);
+                sum[axis] += (bits & 1) == 0 ? bits >> 1 : ~(bits >> 1);
+            }
+            if (Math.abs(sum[0]) > 90_000_000 || Math.abs(sum[1]) > 180_000_000) {
+                return List.of();
+            }
+            points.add(new GeoPoint(sum[0] / 1e6, sum[1] / 1e6));
+        }
+        return points;
+    }
+
     private HttpResponse<byte[]> get(URI uri) {
+        return get(uri, MAX_ANSWER_BYTES);
+    }
+
+    private HttpResponse<byte[]> get(URI uri, int maxBytes) {
         CompletableFuture<HttpResponse<byte[]>> call = http.sendAsync(HttpRequest.newBuilder(uri).build(),
-                BodyHandlers.limiting(BodyHandlers.ofByteArray(), MAX_ANSWER_BYTES));
+                BodyHandlers.limiting(BodyHandlers.ofByteArray(), maxBytes));
         try {
             return call.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
         } catch (TimeoutException e) {

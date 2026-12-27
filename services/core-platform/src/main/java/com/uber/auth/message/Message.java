@@ -22,7 +22,9 @@ public record Message(Kind kind, String code, String phone, String email, String
                 + "If that was not you, set a new one now with \"Forgot password\"."),
         EMAIL_CHANGED("Your e-mail address was changed", "The e-mail address of your account was changed. "
                 + "If that was not you, change your password now."),
-        ACCOUNT_DELETED("Your account was deleted", "Your account was deleted. Thank you for riding with us.");
+        ACCOUNT_DELETED("Your account was deleted", "Your account was deleted. Thank you for riding with us."),
+        /** To our own people. No details: a mailbox is no place for them. */
+        RIDE_NEEDS_HELP("A ride needs somebody to look at it", "Somebody may be in danger. Open the list of safety cases now: the urgent ones come first.");
 
         /** Of the e-mail. Never with the code: a locked phone shows it to everybody nearby. */
         final String subject;

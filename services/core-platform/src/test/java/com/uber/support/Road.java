@@ -2,9 +2,11 @@ package com.uber.support;
 
 import com.uber.auth.token.AccessTokens;
 import com.uber.auth.user.UserRepository;
+import com.uber.common.id.UuidV7;
 import com.uber.common.resilience.Outages;
 import com.uber.driver.DriverPresence;
 import com.uber.gateway.GatewayClient;
+import com.uber.grpc.dispatch.v1.PushRideOfferRequest;
 import com.uber.pricing.Quotes;
 import com.uber.pricing.VehicleTier;
 import com.uber.routing.GeoPoint;
@@ -13,11 +15,15 @@ import com.uber.support.TestApi.Account;
 import com.uber.support.TestApi.Answer;
 import com.uber.trip.Bookings;
 import com.uber.trip.Trip;
+import com.uber.trip.TripViews;
+import com.uber.trip.Trips;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -42,6 +48,8 @@ public class Road {
     private final Hexagons hexagons;
     private final Quotes quotes;
     private final Bookings bookings;
+    private final Trips trips;
+    private final TripViews views;
     private final AccessTokens tokens;
     private final UserRepository users;
     private final GatewayClient client;
@@ -49,13 +57,15 @@ public class Road {
     private boolean connected;
 
     public Road(JdbcTemplate jdbc, StringRedisTemplate redis, DriverPresence presence, Hexagons hexagons, Quotes quotes, Bookings bookings,
-                AccessTokens tokens, UserRepository users, GatewayClient client) {
+                Trips trips, TripViews views, AccessTokens tokens, UserRepository users, GatewayClient client) {
         this.jdbc = jdbc;
         this.redis = redis;
         this.presence = presence;
         this.hexagons = hexagons;
         this.quotes = quotes;
         this.bookings = bookings;
+        this.trips = trips;
+        this.views = views;
         this.tokens = tokens;
         this.users = users;
         this.client = client;
@@ -65,6 +75,7 @@ public class Road {
     public void clear(FakeGateway gateway) {
         this.gateway = gateway;
         jdbc.update("DELETE FROM active_trips");
+        jdbc.update("DELETE FROM safety_cases");
         jdbc.update("DELETE FROM tracking_stops");
         jdbc.update("DELETE FROM outbox_events");
         jdbc.update("UPDATE drivers SET current_status = 'OFFLINE', version = version + 1 WHERE current_status <> 'OFFLINE'");
@@ -123,12 +134,54 @@ public class Road {
         redis.opsForHash().putAll("driver:loc:{BLR}:" + driver, Map.of("lat", "" + point.lat(), "lng", "" + point.lng(), "h3", cell,
                 "seen_ms", "" + System.currentTimeMillis()));
         redis.opsForZSet().add("h3:drivers:{BLR}:" + cell, driver.toString(), System.currentTimeMillis() + 600_000);
-        redis.opsForValue().set("driver:last:{BLR}:" + driver, "x", Duration.ofMinutes(15));
+        redis.opsForValue().set("driver:last:{BLR}:" + driver,
+                point.lat() + " " + point.lng() + " " + cell + " 0 " + System.currentTimeMillis(), Duration.ofMinutes(15));
     }
 
     /** So many metres to the north. */
     public static GeoPoint north(GeoPoint from, double meters) {
         return new GeoPoint(from.lat() + meters / 111_195, from.lng());
+    }
+
+    /** A driver who has signed up over HTTP, with a real phone number: approved and on the road. */
+    public void ready(UUID driver, GeoPoint at) {
+        jdbc.update("UPDATE drivers SET kyc_status = 'APPROVED', kyc_reason = NULL, current_status = 'AVAILABLE', version = version + 1 WHERE driver_id = ?", driver);
+        presence.sync(driver);
+        connect(driver);
+        at(driver, at);
+    }
+
+    /** Booked, and taken by this driver: the only free one near the pickup. */
+    public UUID accepted(UUID rider, UUID driver) {
+        UUID trip = book(rider).tripId();
+        await("an offer", () -> offer(trip) != null);
+        trips.accept(UUID.fromString(offer(trip).getOfferId()), driver);
+        return trip;
+    }
+
+    private PushRideOfferRequest offer(UUID trip) {
+        return gateway.offers.stream().filter(offer -> offer.getTripId().equals(trip.toString())).findFirst().orElse(null);
+    }
+
+    /** With the passenger in the car. */
+    public UUID started(UUID rider, UUID driver) {
+        UUID trip = accepted(rider, driver);
+        trips.start(trip, driver, views.of(trips.arrive(trip, driver), rider).ridePin());
+        return trip;
+    }
+
+    /** A trip of the past, as it is found in the history. */
+    public UUID ended(UUID rider, UUID driver, Instant at, String status) {
+        UUID id = new UUID(UuidV7.lowerBound(at).getMostSignificantBits(), UuidV7.next().getLeastSignificantBits());
+        Timestamp time = Timestamp.from(UuidV7.timestamp(id));
+        boolean completed = status.equals("COMPLETED");
+        jdbc.update("""
+                INSERT INTO trips (trip_id, created_at, rider_id, driver_id, city_id, vehicle_tier, status, pickup_lat, pickup_lng, drop_lat, drop_lng,
+                                   pickup_h3_index, currency, estimated_fare, final_fare, quote_token_hash, assigned_at, started_at, completed_at, cancelled_at, cancelled_by)
+                VALUES (?, ?, ?, ?, 'BLR', 'MINI', ?, ?, ?, 12.9, 77.6, '8861892585fffff', 'INR', 10500, ?, repeat('a', 64), ?, ?, ?, ?, ?)""",
+                id, time, rider, driver, status, PICKUP.lat(), PICKUP.lng(), completed ? 10_500 : 0, time, completed ? time : null,
+                completed ? time : null, completed ? null : time, completed ? null : "RIDER");
+        return id;
     }
 
     public Trip book(UUID rider) {

@@ -76,7 +76,8 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/admin/**").hasRole("ADMIN")
                         .requestMatchers("/api/v1/driver/**").hasRole("DRIVER")
                         .requestMatchers("/api/v1/quotes", "/api/v1/trips", "/api/v1/trips/*/pin", "/api/v1/trips/*/pay").hasRole("RIDER")
-                        .requestMatchers("/api/v1/me/trips", "/api/v1/trips/*/rating", "/api/v1/trips/*/receipt").hasAnyRole("RIDER", "DRIVER")
+                        .requestMatchers("/api/v1/me/trips", "/api/v1/trips/*/rating", "/api/v1/trips/*/receipt",
+                                "/api/v1/trips/*/ride-check", "/api/v1/trips/*/call").hasAnyRole("RIDER", "DRIVER")
                         .requestMatchers("/api/v1/trips/*/arrive", "/api/v1/trips/*/start", "/api/v1/trips/*/complete").hasRole("DRIVER")
                         // Every other trip call: the rider or the driver of that very trip (Trips checks it).
                         .anyRequest().authenticated())

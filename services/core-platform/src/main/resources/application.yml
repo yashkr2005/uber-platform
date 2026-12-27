@@ -293,6 +293,40 @@ uber:
         wait-in-open-state: 5s
         permitted-calls-in-half-open-state: 3
 
+  # --- Is everything all right? (com.uber.safety, Day 23) ------------------------------
+  # Each of these has to last a moment before anybody is asked: see RideMonitor.
+  safety:
+    checks:
+      stop-meters: 60           # within so many metres the car stands ...
+      long-stop: 5m             # ... and for so long only when something is wrong
+      arrived-meters: 300       # so near the destination it may stand
+      off-route-meters: 300     # so far from the line on the map ...
+      off-route-for: 60s        # ... for so long: the map is asked for the way from here
+      detour-meters: 1500       # that way may be longer by this much ...
+      detour-percent: 15        # ... or by this share of what was left, whichever is more
+      impact-g: 4               # so hard an impact, felt by the driver's phone ...
+      driving-mps: 5            # ... while driving, ...
+      still-after-impact: 45s   # ... and then the car stands,
+      silent-after-impact: 60s  # or the phone says nothing any more
+    answer-within: 2m           # so long the rider has to answer; then somebody of ours looks
+    answer-within-crash: 30s
+    pause: 15m                  # after "all is well" the same question is not asked again so soon
+    silent-after: 5m            # the driver's phone says nothing during a ride
+    ops-mail: ${SAFETY_OPS_MAIL:}   # gets a mail when somebody has to look; empty: only the alert does
+    signals:                    # reasons to look at a finished trip (TripSignals); they block nobody
+      pair-trips: 4             # the same two people so often within a day
+      standing-meters: 100      # start and end so near to each other ...
+      min-meters: 1000          # ... although the trip was at least so long
+      elsewhere-meters: 2000    # ended so far from its destination
+      max-mps: 40               # faster in a straight line: no car
+
+  # --- "Call my driver" without showing a number (com.uber.call, Day 23) -----------------
+  calls:
+    # Services that connect calls through a number of their own cost money. This one connects
+    # nobody, so the app refuses to start with it unless development integrations are allowed.
+    provider: stand-in
+    valid-for: 15m              # the line ends by itself
+
   # --- The copy of the database for long lists of the past (com.uber.common.db.ReadReplica) ---
   replica:
     url: ${DB_REPLICA_URL:jdbc:postgresql://localhost:6432/uber_core_replica}   # empty: there is none

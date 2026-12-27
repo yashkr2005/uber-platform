@@ -15,9 +15,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 
-import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.YearMonth;
@@ -40,6 +40,8 @@ class HistoryIT extends IntegrationTest {
     Road road;
     @Autowired
     JdbcTemplate jdbc;
+    @Autowired
+    TransactionTemplate transactions;
     @Autowired
     StringRedisTemplate redis;
     @Value("${local.server.port}")
@@ -66,7 +68,7 @@ class HistoryIT extends IntegrationTest {
         for (int i = 0; i < 45; i++) {
             expected.add(ended(now.minus(Duration.ofHours(32L * (i == 7 ? 6 : i) + 1)), "COMPLETED"));
         }
-        ended(road.rider(), driver.id(), now, "COMPLETED");
+        road.ended(road.rider(), driver.id(), now, "COMPLETED");
         List<UUID> seen = new ArrayList<>();
         String after = "";
         int pages = 0;
@@ -117,9 +119,13 @@ class HistoryIT extends IntegrationTest {
     @Test
     void aPageReadsAnIndexAndNoWholeTable() {
         for (Party as : new Party[]{Party.RIDER, Party.DRIVER}) {
-            String plan = String.join("\n", JdbcClient.create(jdbc).sql("EXPLAIN " + TripHistory.sql(as))
-                    .param("user", rider.id()).param("until", Sql.time(Instant.now())).param("after", UuidV7.next()).param("limit", 21)
-                    .query(String.class).list());
+            // A table with a few rows is read as a whole, index or not. Asked to avoid that, Postgres does it only if there is no index.
+            String plan = transactions.execute(status -> {
+                jdbc.execute("SET LOCAL enable_seqscan = off");
+                return String.join("\n", JdbcClient.create(jdbc).sql("EXPLAIN " + TripHistory.sql(as))
+                        .param("user", rider.id()).param("until", Sql.time(Instant.now())).param("after", UuidV7.next()).param("limit", 21)
+                        .query(String.class).list());
+            });
             YearMonth now = YearMonth.now(ZoneOffset.UTC);
             assertThat(plan).contains(as == Party.RIDER ? "rider_id" : "driver_id").contains("Index").doesNotContain("Seq Scan on trips")
                     .contains(table(now)).doesNotContain(table(now.plusMonths(1)));
@@ -163,7 +169,7 @@ class HistoryIT extends IntegrationTest {
         List<Runnable> all = new ArrayList<>();
         for (int i = 0; i < 20; i++) {
             Account one = road.login(road.rider());
-            UUID trip = ended(one.id(), driver.id(), Instant.now().minusSeconds(60 + i), "COMPLETED");
+            UUID trip = road.ended(one.id(), driver.id(), Instant.now().minusSeconds(60 + i), "COMPLETED");
             all.add(() -> assertThat(api.post("/api/v1/trips/" + trip + "/rating", one.token(), Map.of("stars", 3)).status()).isEqualTo(204));
         }
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -173,19 +179,6 @@ class HistoryIT extends IntegrationTest {
     }
 
     private UUID ended(Instant at, String status) {
-        return ended(rider.id(), driver.id(), at, status);
-    }
-
-    private UUID ended(UUID rider, UUID driver, Instant at, String status) {
-        UUID id = new UUID(UuidV7.lowerBound(at).getMostSignificantBits(), UuidV7.next().getLeastSignificantBits());
-        Timestamp time = Timestamp.from(UuidV7.timestamp(id));
-        boolean completed = status.equals("COMPLETED");
-        jdbc.update("""
-                INSERT INTO trips (trip_id, created_at, rider_id, driver_id, city_id, vehicle_tier, status, pickup_lat, pickup_lng, drop_lat, drop_lng,
-                                   pickup_h3_index, currency, estimated_fare, final_fare, quote_token_hash, assigned_at, started_at, completed_at, cancelled_at, cancelled_by)
-                VALUES (?, ?, ?, ?, 'BLR', 'MINI', ?, ?, ?, 12.9, 77.6, '8861892585fffff', 'INR', 10500, ?, repeat('a', 64), ?, ?, ?, ?, ?)""",
-                id, time, rider, driver, status, Road.PICKUP.lat(), Road.PICKUP.lng(), completed ? 10_500 : 0, time, completed ? time : null,
-                completed ? time : null, completed ? null : time, completed ? null : "RIDER");
-        return id;
+        return road.ended(rider.id(), driver.id(), at, status);
     }
 }

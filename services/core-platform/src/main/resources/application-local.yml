@@ -31,6 +31,8 @@ management:
 uber:
   auth:
     dev-integrations-allowed: true
+  safety:
+    ops-mail: ${SAFETY_OPS_MAIL:ops@uber-platform.test}   # lands in Mailpit
   messages:
     email:   # a list replaces the one in application.yml as a whole
       - { name: brevo, host: smtp-relay.brevo.com, port: 465, tls: true, login: true, username: "${BREVO_SMTP_LOGIN:}", password: "${BREVO_SMTP_KEY:}" }

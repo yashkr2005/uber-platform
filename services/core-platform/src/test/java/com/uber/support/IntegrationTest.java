@@ -64,14 +64,16 @@ import java.util.stream.Stream;
                 "management.server.port=0",
                 // Spring Boot turns metric exports off in tests; MetricsIT reads this one.
                 "management.prometheus.metrics.export.enabled=true",
+                "management.tracing.export.enabled=true",   // the same for traces; they go to Spans
                 "spring.jpa.properties.hibernate.generate_statistics=true",
                 "uber.dispatch.offer-time=2s", "uber.dispatch.offer-grace=500ms", "uber.dispatch.retry=300ms",   // nobody waits 15 s here
                 "uber.trips.cancellation.free-for=2s", "uber.trips.cancellation.driver-waits=2s",
                 "uber.payments.provider.poll=100ms", "uber.payments.provider.timeout=500ms", "uber.payments.provider.answer-within=500ms",
                 "uber.payments.provider.circuit-breaker.wait-in-open-state=1s",
+                "uber.safety.ops-mail=it-safety@uber-platform.test",
                 "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })
-@Import({IntegrationTest.TestEndpoints.class, Road.class})
+@Import({IntegrationTest.TestEndpoints.class, Road.class, Spans.class})
 public abstract class IntegrationTest {
 
     protected static final String DB = "uber_core";
@@ -140,7 +142,7 @@ public abstract class IntegrationTest {
         Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA, MAILPIT).join();
         startReplica();
         try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT", MessageQueue.TOPIC)
+            admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT", "safety.alerts", MessageQueue.TOPIC)
                     .map(topic -> new NewTopic(topic, 12, (short) 1)).toList()).all().toCompletionStage().toCompletableFuture().join();
         }
     }

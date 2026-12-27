@@ -35,7 +35,7 @@ public record Trip(UUID tripId, Instant createdAt, UUID riderId, UUID driverId, 
     }
 
     /** RIDER or DRIVER, or null for somebody who has nothing to do with this trip. */
-    Party partyOf(UUID userId) {
+    public Party partyOf(UUID userId) {
         return userId.equals(riderId) ? Party.RIDER : userId.equals(driverId) ? Party.DRIVER : null;
     }
 

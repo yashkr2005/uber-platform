@@ -155,6 +155,19 @@ public class Accounts {
         });
     }
 
+    /** For somebody who has to be called. */
+    public record Reachable(String name, String phone) {
+        @Override
+        public String toString() {
+            return "Reachable{}";
+        }
+    }
+
+    /** Empty when the account was deleted. */
+    public Optional<Reachable> reachable(UUID id) {
+        return users.findByIdAndDeletedAtIsNull(id).map(user -> new Reachable(user.getFullName(), pii.decrypt(user.getPhoneEncrypted(), user.getId())));
+    }
+
     public Contact contact(UserEntity user) {
         return new Contact(pii.decrypt(user.getPhoneEncrypted(), user.getId()),
                 user.getEmailEncrypted() == null ? null : pii.decrypt(user.getEmailEncrypted(), user.getId()));

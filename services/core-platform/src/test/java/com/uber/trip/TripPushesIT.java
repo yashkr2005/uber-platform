@@ -135,18 +135,20 @@ class TripPushesIT extends IntegrationTest {
         assertThat((System.nanoTime() - started) / 1_000_000).as("no retries").isLessThan(1500);
 
         List<ConsumerRecord<String, String>> dead = dead(700);
-        assertThat(dead).extracting(r -> reader(r) + " " + r.value()).as("two readers, and neither can read them").containsExactlyInAnyOrder(
-                "trip-push " + broken, "trip-push {\"event_id\":null}", "payments " + broken, "payments {\"event_id\":null}");
+        assertThat(dead).extracting(r -> reader(r) + " " + r.value()).as("three readers, and none can read them").containsExactlyInAnyOrder(
+                "trip-push " + broken, "trip-push {\"event_id\":null}", "payments " + broken, "payments {\"event_id\":null}",
+                "trip-signals " + broken, "trip-signals {\"event_id\":null}");
         ConsumerRecord<String, String> first = dead.getFirst();
         assertThat(first.key()).isEqualTo(trip.toString());
         assertThat(first.headers().lastHeader("kafka_dlt-original-offset")).as("where it came from").isNotNull();
         first.headers().forEach(h -> assertThat(h.key()).doesNotContain("exception"));
         assertThat(log).contains("record_moved_to_dead_letter_topic").doesNotContain("Secret Person");
 
-        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isEqualTo(4);
-        assertThat(dead(1500)).as("still broken: back again, not twice as many, and the command did not run in circles").hasSize(4);
-        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).as("goes on where it stopped").isEqualTo(4);
-        assertThat(dead(1500)).extracting(TripPushesIT::reader).containsExactlyInAnyOrder("trip-push", "trip-push", "payments", "payments");
+        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isEqualTo(6);
+        assertThat(dead(1500)).as("still broken: back again, not twice as many, and the command did not run in circles").hasSize(6);
+        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).as("goes on where it stopped").isEqualTo(6);
+        assertThat(dead(1500)).extracting(TripPushesIT::reader).containsExactlyInAnyOrder("trip-push", "trip-push", "payments", "payments",
+                "trip-signals", "trip-signals");
     }
 
     private static String reader(ConsumerRecord<String, String> dead) {
