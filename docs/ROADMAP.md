@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–23 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–24 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## The order, and why
 
@@ -12,8 +12,8 @@ Days 1–23 are done (see [Progress](../README.md#progress)). The rest was plann
 | [20](#day-20-dispatch-ride-pin-reconnect-state) | Dispatch, ride PIN, reconnect state (done) | trips (19), drivers and routes (17) |
 | [21](#day-21-codes-by-sms-and-email-account-security) | Codes by SMS and email, account security (done) | – |
 | [22](#day-22-payments-ledger-history) | Payments, ledger, history (done) | trip events (19) |
-| [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals | the whole trip (19–22) |
-| [24](#day-24-hardening-and-security-tests) | Hardening and security tests | every endpoint (17–23) |
+| [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals (done) | the whole trip (19–22) |
+| [24](#day-24-hardening-and-security-tests) | Hardening and security tests (done) | every endpoint (17–23) |
 | [25](#day-25-load-attacks-chaos-release) | Load, attacks, chaos, release | the hardened system (24) |
 
 Hardening comes before the load tests on purpose: encryption between services costs time, so numbers measured without it would describe a system that is never deployed.
@@ -191,6 +191,8 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 24: Hardening and security tests
 
+**Done** on 27 December 2026. How it works is in the README: [security](../README.md#security), [secrets](../README.md#secrets), [checks on every push](../README.md#checks-on-every-push-githubworkflows); and in [KEYS.md](KEYS.md).
+
 **Built**
 - **Images** for both services: small, not running as root, read-only file system, no shell where possible, scanned.
 - **Encryption and identity inside the network:** mTLS between core-platform and gateway, TLS for Postgres and PgBouncer, users with passwords and only the rights they need for Redis and Kafka, a database user for the app that can neither change the schema nor edit the ledger.
@@ -203,6 +205,26 @@ A day is finished only when all of this is true. If something does not fit, it i
 **Done when**
 - The whole stack starts with the production profile, and every test of Days 1–23 passes against it.
 - A new endpoint without an access test fails the build.
+
+**Shown by**
+- 508 Java tests, in the usual order and in reverse, against Postgres, PgBouncer, Redis and Kafka with certificates and the rights of production; all Go tests with the race detector, and again against the real Redis and Kafka.
+- The production profile started with its stand-ins: 97 checks of the services, and `make audit`: 82 attacks and searches, none got through. A whole ride with two phones is part of it. On the laptop's setup 108 and 79.
+- `EveryEndpointIT`: an endpoint taken out of its table fails the build, and so does one that lets in too many.
+- The keys for tokens, personal data and prices of the running system were changed: whoever was logged in stayed logged in, and every phone number was written again with the new key.
+- About fifty protections were taken out one at a time (Java, Go, Envoy, alert rules, rights in the running stack): a test or the audit noticed each. Four needed a better test first.
+- Fourteen drills, stopping or freezing one part after the other: with Redis away people stay logged in, without Postgres the answer is an error after about 2 s, and everything came back by itself.
+
+**Found on the way**
+- All CAPTCHA checks shared one connection (HTTP/2). When it hung, every later check waited for an answer that could not come, for minutes, and nobody could sign up. Now a hanging connection costs one call. The same went for messages, payments and routes.
+- A deleted account could not be written again with a new key, because nothing is left in it to read. The old key could never have been removed, and an alert would have asked for a lost one. No test had a deleted account in it; changing the keys of the running system showed it.
+- The first request for a code after a start had to open an encrypted connection to Kafka first and could end in an error. Now each pod sends one ticket for nobody when it starts.
+- A client that Spring makes for itself, for questions about Kafka, still spoke without encryption. It took the first bytes of the answer for a length and asked for more memory than there was.
+- The gateway's new login for Redis may only read whether a driver is on duty. Redis takes it that a script writes every key it is given, and refused: no position was stored and no socket registered. The tests in memory know no rights, and every service said it was well. The gateway's tests against the real Redis showed it. Now `make ride` takes a whole ride with two phones, also as a part of `make audit` and in CI, and says when Redis refuses something.
+- PgBouncer took the usual stop signal for "wait until the last client has gone", the rate limiter's Redis never heard it, and Kafka had 10 s to write 60 partitions to disk. All of them could be killed in the middle.
+
+**Not encrypted, on purpose:** OSRM (public road data, asked without a name), traces, metrics and the counters of the rate limiter. None of them holds personal data, and in the production profile only the services that need them share a network with them.
+
+**Left out, because it needs a domain:** a public certificate for the edge. Envoy shows a self-made one until then. There is also no list of revoked certificates: they live 90 days, and [KEYS.md](KEYS.md#certificates) says what to do about a stolen one.
 
 ## Day 25: Load, attacks, chaos, release
 

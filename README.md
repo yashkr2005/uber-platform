@@ -34,7 +34,7 @@ A ride-hailing backend built step by step as a learning project: riders request 
  Alertmanager mails when something is wrong.
 ```
 
-- **Envoy** is the only way in for the apps (:8000): `/api/*` goes to core-platform, `/ws/*` to location-gateway, everything else gets 404. It sheds overload, ejects failing pods and cuts off hung requests before they reach the database (see [Envoy](#envoy-edge-proxy)).
+- **Envoy** is the only way in for the apps (HTTPS on :8443; on a laptop also :8000 without encryption): `/api/*` goes to core-platform, `/ws/*` to location-gateway, everything else gets 404. It sheds overload, ejects failing pods and cuts off hung requests before they reach the database (see [Envoy](#envoy-edge-proxy)).
 - **PostgreSQL** is the source of truth. Schema changes are Flyway migrations (`V1__…`, `V2__…`), never hand-edited tables.
 - **PgBouncer** (transaction pooling, SCRAM-SHA-256) sits in front of Postgres so thousands of app connections share a small pool. Flyway and admin tools connect to Postgres directly.
 - **The read replica** is a second Postgres that follows the first within milliseconds. Long lists of the past are read there, so they never slow down a booking; without it the main database answers (see [History](#history-receipts-earnings-comubercommondbreadreplica)).
@@ -74,6 +74,12 @@ Requirements: Docker Desktop and `make`. Java, Maven and Go are not needed on yo
 make osrm-map    # once, optional: builds the road map (546 MB download, about 7 minutes); without it routes are estimates
 make up          # creates infra/.env with a random password, starts the stack, waits until healthy
 make check       # verifies every service: logins, auth, topics, ports
+make images      # builds the images of both services (small, no shell, no rights)
+make prod-up     # the production profile: images, one open port, nothing that only pretends to work (STAND_INS=yes: with stand-ins)
+make ride        # one whole ride with two phones through the running stack: sign-up, offer, live position, PIN, payment
+make audit       # attacks the running stack, then looks for personal data and keys in what that left behind
+make certs-renew # new certificates for those with less than 30 days left, without cutting anybody off
+make key-change KEY=jwt  # a new secret key in three steps, without logging anybody out (docs/KEYS.md)
 make db-verify   # runs all migrations + guardrail tests in a transaction that is rolled back
 make edge-verify # tests infra/envoy/envoy.yaml in a real Envoy against stub backends
 make core-test   # builds core-platform, runs unit + integration tests (real Postgres, PgBouncer, Redis, Kafka, OSRM)
@@ -138,7 +144,7 @@ All ports are bound to `127.0.0.1` only:
 | Kafka | 9092 |
 | Jaeger UI | 16686 |
 | OTLP gRPC / HTTP | 4317 / 4318 |
-| Envoy: entry point for the apps | 8000 |
+| Envoy: entry point for the apps | 8443 (HTTPS), 8000 |
 | Envoy admin (stats, clusters) | 9901 |
 | core-platform API (direct, bypassing Envoy) | 8080 |
 | core-platform health / probes | 8081 |
@@ -152,6 +158,22 @@ All ports are bound to `127.0.0.1` only:
 | Prometheus | 9090 |
 | Alertmanager | 9093 |
 | Mailpit (local mail inbox: alerts, codes) | 8025 |
+
+## Security
+
+One rule for all of it: what production needs is switched on here too, so that it is tested every day.
+
+- **Encrypted, and everybody shows who they are.** Our own certificate authority (`infra/tls/issue.sh`, one container that runs at each start) gives every service a certificate with its name. All connections that carry personal data, passwords or decisions use TLS 1.3 and check that name: Envoy to both services, core-platform to the gateway and back, Postgres, its copy, PgBouncer, Redis and Kafka. core-platform's port answers Envoy only (and the gateway, for the public keys), so nobody goes past the token check and the limits; the gateway's calls answer core-platform only. A certificate of ours with another name is refused, counted, and an alert.
+- **Certificates live 90 days** and are replaced in their last 30 while everything runs (`make certs-renew`). Both services and Envoy take the new files by themselves.
+- **Every login may do only its own work.** core-platform logs in to Postgres as `uber_app`: it reads and writes rows, but cannot change a table, delete a user, or edit the ledger and the audit log, not even through a bug. Migrations run as the owner, in a step of their own. In Redis each service has its own commands and keys (`infra/redis/users.acl`), in Kafka its own topics (`infra/kafka/rights.txt`), known by its certificate. The integration tests run with exactly these rights.
+- **What it costs,** measured on one hop (Redis, on the same machine): about 0.05 ms more per call on an open connection, and 2.4 instead of 0.1 ms to open one. So connections are opened once and kept.
+- **Keys can be changed while people use the app:** tokens, prices, PINs, webhooks and the encryption of phone numbers each accept a second key for as long as a change takes. How, and the one key that cannot be changed: [docs/KEYS.md](docs/KEYS.md). The first start writes down a fingerprint of the keys that belong to the data; a start with a wrong one is refused before it does harm.
+- **Containers without rights:** no root, no capabilities, no way to get any, and read-only disks except for Kafka, PgBouncer and two short jobs that write certificates and topics at the start. The images of our two services hold the program and nothing else: no shell, no package manager.
+- **The production profile** (`infra/docker-compose.prod.yml`) opens one port to the outside, Envoy's HTTPS. Databases, Redis, Kafka and metrics have none, each service sees only the networks it needs, and Grafana listens on the server itself (`ssh -L 3000:localhost:3000 SERVER`). It refuses to start with a CAPTCHA key for tests, a stand-in for SMS or payments, alerts that reach nobody, a database login with too many rights, or encryption switched off. Without a company and money for the real services, `STAND_INS=yes` starts it with free ones.
+- **A new endpoint needs an answer to "who may do this?".** `EveryEndpointIT` holds a table of all of them: who may call it, whose the ID is, which fields it takes. One that is missing there fails the build. Each is called without a token, with bad ones, with the wrong role and with somebody else's IDs, which must look exactly like IDs that do not exist.
+- **`make audit`** does it to the running stack: forged tokens (also without a signature, or signed with our public key), prices changed to one rupee, a sign-up as "ADMIN", calls from a container that somebody has broken into. In between, a rider and a driver take a whole ride (`make ride`): a door that is also closed to those who belong inside is a fault too. Then it searches all logs, Kafka, Redis, a copy of the database and our images for the numbers, passwords, codes and tokens it has just used, and for our keys; no log may say where somebody was.
+
+Plain on purpose, inside the network: OSRM (public road data, asked with coordinates and no name), traces to Jaeger (they hold no personal data, see [Tracing](#tracing-comubercommontracing-internaltracing)), the metrics ports, and the counters of the rate limiter.
 
 ## Secrets
 
@@ -169,7 +191,7 @@ All ports are bound to `127.0.0.1` only:
 - **Health** is on a separate port (8081) that is never routed publicly. `/actuator/health/liveness` does not check the database, so a DB outage does not restart every pod; `/actuator/health/readiness` does, so traffic stops going to a pod that has lost its DB.
 - **Metrics** for Prometheus are at `/actuator/prometheus` on the same port: request times per URL pattern (never the ID in it) as histogram buckets, so p95/p99 can be computed over all pods, the database pool, heap and garbage collection, stuck virtual threads, password hashing and the Redis circuit breaker.
 - **Shutdown** is graceful: on SIGTERM it waits up to 30 s for in-flight requests.
-- **A new pod warms up first:** before it reports ready it opens its connections to Redis, OSRM and Cloudflare, each with up to three tries, and rehearses one sign-up that is rolled back. The first call of a new JVM is slow (over 1.5 s to Cloudflare in one of two starts measured here), and the first sign-up took 3.4 s, which is longer than Envoy waits; now 0.7 s.
+- **A new pod warms up first:** before it reports ready it opens its connections to Redis, OSRM and Cloudflare, each with up to three tries, and rehearses one sign-up that is rolled back. The first call of a new JVM is slow (over 1.5 s to Cloudflare in one of two starts measured here), and the first sign-up took 3.4 s, which is longer than Envoy waits; now 0.7 s. To Kafka it sends one ticket for nobody, because the first encrypted connection can take longer than a request for a code may wait.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
 - **It starts without Redis, Kafka and OSRM.** Each feature that needs one says so when it is asked. Kafka needed help: Spring starts the listeners with the app, and a Kafka whose name cannot be found (a stopped container, a Kubernetes service without ready pods) then ends the whole start. `ListenerStarter` starts them in the background instead and tries again every 5 s.
 - **A pod may die at any moment.** Work that must not stop is written down in Postgres with a time at which it is due again, not kept in memory. After a crash (`kill -9`, tested under load) its searches for drivers go on after 10 s, its events after 15 s, and its share of Kafka after 10 s; the rides themselves do not stop.
@@ -683,6 +705,7 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 |---|---|
 | core-platform | unit and integration tests with real Postgres, PgBouncer, Redis, Kafka and OSRM in containers |
 | location-gateway | format, `go vet`, tests with the race detector, tests against the real Redis and Kafka |
+| Images, production profile, attacks | both images are built; production refuses to start with stand-ins; with them it starts, passes `make check` and `make audit`, and the images have no known holes with a fix |
 | Envoy, alerts, database, contracts | edge tests, alert rules, migrations and their guardrails, generated code is up to date, pods of the last version understand the new contracts |
 | Secrets | Gitleaks over all files and all commits |
 | Known vulnerabilities | `govulncheck` for the gateway, [Grype](https://github.com/anchore/grype) for core-platform's libraries (fails on High and Critical) and all images (fails on Critical) |
@@ -698,40 +721,44 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 `make up` starts it with the rest. Everything is free, runs on this machine and stays under fixed memory limits (about 0.6 GB in use, over half of it Grafana).
 
 ```
- core-platform :8081   location-gateway :8091   Envoy :9901
+ core-platform :8081   location-gateway :8091   Envoy :9902
  Postgres, PgBouncer, 2x Redis, Kafka (through exporters)
         │  every 15 s
         ▼
-   Prometheus ──► Grafana   (12 dashboards, http://localhost:3000)
+   Prometheus ──► Grafana   (13 dashboards, http://localhost:3000)
         │  a rule is true for long enough
         ▼
    Alertmanager ──► Mailpit (mail inbox, http://localhost:8025)
 ```
 
-- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes, 10 Payments and history, 11 Service goals, 12 Safety. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
-- **Alerts:** 58 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back, books that do not fit, payments that hang, a provider that disagrees, trips nobody charged, a read replica that is not used, a safety case nobody looks at, rides nobody watches over, no table for the trips of the next months, and the two for the [service goals](#service-goals). Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
+- **Dashboards:** 1 Overview, 2 Edge (Envoy), 3 core-platform, 4 location-gateway, 5 PostgreSQL/PgBouncer/Redis, 6 Kafka, 7 Prices and surge, 8 Trips and dispatch, 9 Accounts and codes, 10 Payments and history, 11 Service goals, 12 Safety, 13 Security. They are generated from `scripts/monitoring/dashboards.py`, which holds one short entry per panel; run `make dashboards` after a change. Edits in the browser are not saved.
+- **Alerts:** 63 rules in `infra/prometheus/alerts.yml`, e.g. a component down, requests waiting for a database connection, Redis almost full (its writes would then fail), over 5% of requests failing, the rate limiter off, the gateway without signing keys, driver locations not stored, positions not reaching Kafka or the rider, internal calls without the token, routes estimated because OSRM does not answer, drivers about to fall off the map, surge switched off for lack of positions, events that wait for Kafka, records nobody could process, trips nobody looks after, riders who find no driver, codes that do not arrive or are guessed, database connections nobody gives back, books that do not fit, payments that hang, a provider that disagrees, trips nobody charged, a read replica that is not used, a safety case nobody looks at, rides nobody watches over, no table for the trips of the next months, and the two for the [service goals](#service-goals). Each says what to do first. core-platform and location-gateway are started by hand, so they only alert if they were running within the last hour and stopped.
 - **Every rule is tested** by `make monitoring-verify` with made-up measurements: a case in which it must fire, with the exact text, and one in which it must stay quiet.
 - **Typos do not become empty graphs:** `make check` runs every dashboard and alert query against the real Prometheus and fails if a metric name does not exist. (Our two services' metrics are checked while they run; four metrics only appear after their first event and are listed in `scripts/monitoring/check-live.py`.)
-- **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `monitor-role`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
-- **Not public:** all metrics are on internal ports Envoy never routes to, and the four web pages are bound to 127.0.0.1. Prometheus, Alertmanager and Mailpit have no login, so a shared environment must put one in front.
-- **Alert mail stays here:** Mailpit catches mail and delivers none. For real notifications, change the receiver in `infra/alertmanager/alertmanager.yml`.
+- **Least privilege:** the exporters log in as `uber_monitor`, a role that reads statistics but no table, holds at most 5 connections and cannot pause PgBouncer. It is created by the one-shot container `db-roles`, not by Flyway, because roles belong to the whole server and a migration must not contain a password.
+- **Not public:** all metrics are on internal ports Envoy never routes to, and the web pages are bound to 127.0.0.1. Prometheus, Alertmanager and Jaeger have no login, so in the production profile they have no port either: Grafana, which has one, shows what they know.
+- **Alert mail stays here** by default: Mailpit catches mail and delivers none. With `ALERT_MAIL_TO` and the free login of Brevo in `infra/.env` it goes to a real mailbox; production does not start without.
 
 ## Repository layout
 
 ```
 .github/workflows/         tests and scans on every push; exceptions, with reasons, in .gitleaks.toml and .grype.yaml
 docs/ROADMAP.md            what is still to come, day by day
-infra/                     docker-compose stack, PgBouncer, pg_hba, read replica and logins (postgres/), Envoy, global rate limit rules (ratelimit/), Prometheus
+docs/KEYS.md               every key and password: what it protects, and how to change it
+infra/                     docker-compose stack and its production profile, certificates (tls/), logins and rights (postgres/, redis/, kafka/), PgBouncer,
+                           read replica, Envoy, global rate limit rules (ratelimit/), Prometheus
                            (rules and their tests), Alertmanager, Grafana dashboards, OSRM
 scripts/db/                migration + guardrail test runner
-scripts/dev/               stack health checks, restart of containers whose configuration changed
+scripts/dev/               stack health checks, a whole ride with two phones, restart of containers whose configuration changed
+scripts/lib/               what the ride and the attacks share: accounts and phones that go through Envoy
 scripts/monitoring/        dashboard generator, checks for monitoring configuration and queries
 scripts/edge/              Envoy tests: stub backends and checks (Go, standard library)
-scripts/security/          scan for known vulnerabilities
+scripts/ops/               change a key, renew certificates
+scripts/security/          attacks on the running stack, scan for known vulnerabilities
 services/core-platform/    Spring Boot service; Flyway migrations in src/main/resources/db/migration,
                            config in src/main/resources/application*.yml
 services/location-gateway/ Go service for driver locations: cmd/gateway (main), internal/ (config, logging,
-                           httpx, server, auth, socket, registry, location, kafka, tracking, rpc, tracing, metrics), gen/ holds the generated gRPC code
+                           identity, httpx, server, auth, socket, registry, location, kafka, tracking, rpc, tracing, metrics), gen/ holds the generated gRPC code
 api/proto/                 gRPC contracts between services (buf.yaml, buf.gen.yaml at the root)
 api/testdata/              examples both services are tested with: a driver position, points and their hexagons
 ```
@@ -763,7 +790,7 @@ api/testdata/              examples both services are tested with: a driver posi
 | 21 | Codes by SMS and email over Kafka without their content in it, two free channels with spare providers; forgotten password, my account, deletion, every login ended at once, second factor for admins, blocking users; six alerts | Done |
 | 22 | Payments: one charge per trip whatever is repeated, signed webhooks, ledger with tax and platform fee, refunds, cancellation fees, nightly reconciliation, a simulated provider; trip history, receipts and earnings from a read replica, ratings; nine alerts | Done |
 | 23 | Safety: crashes, long stops, wrong ways and silent phones noticed from the driver's positions, the rider asked, then a person; signs of fraud; calls without real numbers; one ride is one trace through Envoy, Java, Go and Kafka; service goals; five alerts | Done |
-| 24 | Hardening: images, mTLS and TLS, least rights for every login, key rotation, security tests for every endpoint | Planned |
+| 24 | Hardening: images, mTLS and TLS, least rights for every login, keys changed without logging anybody out, a production profile that refuses development shortcuts, access tests for every endpoint, attacks on the running stack; five alerts | Done |
 | 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
 
 What each day builds, protects against and must prove is in [docs/ROADMAP.md](docs/ROADMAP.md).
