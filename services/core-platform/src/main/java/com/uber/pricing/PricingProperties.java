@@ -8,6 +8,7 @@ import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
+import jakarta.validation.constraints.PositiveOrZero;
 import org.hibernate.validator.constraints.time.DurationMax;
 import org.hibernate.validator.constraints.time.DurationMin;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -35,8 +36,12 @@ public record PricingProperties(
         }
     }
 
-    /** @param rounding fares are a multiple of this: 100 = whole rupees, as nobody pays cash in paise */
+    /**
+     * @param rounding        fares are a multiple of this: 100 = whole rupees
+     * @param cancellationFee for a trip that is cancelled after the driver has set out; when, says CancellationFees
+     */
     public record City(@NotNull @Pattern(regexp = "[A-Z]{3}") String currency, @Positive long rounding,
+                       @PositiveOrZero long cancellationFee,
                        @NotEmpty Map<VehicleTier, @Valid Fare> fares) {
     }
 

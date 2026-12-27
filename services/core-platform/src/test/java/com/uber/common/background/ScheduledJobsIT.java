@@ -22,7 +22,7 @@ class ScheduledJobsIT extends IntegrationTest {
     @Autowired
     Leases leases;
 
-    /** Whoever adds the 17th job is reminded here to add a thread. */
+    /** Whoever adds more jobs than there are threads is reminded here. */
     @Test
     void everyJobHasAThread() {
         assertThat(jobs.getScheduledTasks()).hasSizeBetween(10, scheduler.getPoolSize());

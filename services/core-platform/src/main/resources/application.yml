@@ -227,6 +227,7 @@ uber:
       BLR:
         currency: INR
         rounding: 100           # whole rupees
+        cancellation-fee: 3000
         fares:
           AUTO:    { base: 2500, per-km: 1100, per-minute: 100, minimum: 4000 }
           MINI:    { base: 3000, per-km: 1200, per-minute: 150, minimum: 5000 }
@@ -253,6 +254,10 @@ uber:
   trips:
     pin-key: ${RIDE_PIN_KEY}    # no default: whoever knows it can calculate every ride PIN
     search-time: 3m             # nobody found: the trip ends with NO_DRIVER_FOUND
+    cancellation:               # when it costs the rider something (CancellationFees); how much: pricing.cities
+      free-for: 3m              # after a driver has accepted
+      late-after: 5m            # the driver is so much later than promised: free again
+      driver-waits: 5m          # at the pickup, before "nobody there" costs the rider the fee
 
   # --- Looking for a driver (com.uber.dispatch, Days 19-20) -------------------------
   dispatch:
@@ -262,6 +267,38 @@ uber:
     candidates: 10              # compared by driving time
     retry: 3s                   # nobody near: look again
     parallel: 50
+
+  # --- Payments (com.uber.payment, Day 22) ------------------------------------------
+  payments:
+    # Example numbers: 5% GST inside the fare, and 20% of the rest for the platform.
+    tax-percent: 5
+    platform-fee-percent: 20
+    time-zone: Asia/Kolkata     # a day of the books begins and ends here
+    reconcile-at: "04:00"       # the day before is compared, while few people drive
+    provider:
+      # No real provider yet: it needs a registered business. This one says "paid" and moves no
+      # money, so the app refuses to start with it unless development integrations are allowed.
+      name: simulator
+      url: ${PAYMENT_PROVIDER_URL:http://localhost:8095}
+      api-key: ${PAYMENT_API_KEY}                 # no default, like every secret
+      webhook-secret: ${PAYMENT_WEBHOOK_SECRET}   # whoever knows it can say that a trip is paid
+      poll: 1s                  # how often open orders are looked at
+      timeout: 3s               # for a whole call
+      answer-within: 30s        # no webhook so long: we ask, then after 1, 2, 4 ... 15 minutes
+      parallel: 16              # calls at the same time from one pod
+      circuit-breaker:
+        failure-rate-threshold: 50
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        wait-in-open-state: 5s
+        permitted-calls-in-half-open-state: 3
+
+  # --- The copy of the database for long lists of the past (com.uber.common.db.ReadReplica) ---
+  replica:
+    url: ${DB_REPLICA_URL:jdbc:postgresql://localhost:6432/uber_core_replica}   # empty: there is none
+    pool-size: 10
+    max-lag: 5s                 # further behind: the main database answers
+    main-parallel: 5            # then so many of these reads at a time: bookings come first
 
 server:
   port: 8080

@@ -143,7 +143,8 @@ class TripPushes {
             }
             case "TripCancelled" -> {
                 push.setTripCancelled(TripCancelled.newBuilder().setReason(event.reason())
-                        .setCancelledBy(CancelledBy.valueOf("CANCELLED_BY_" + event.cancelled_by())));
+                        .setCancelledBy(CancelledBy.valueOf("CANCELLED_BY_" + event.cancelled_by()))
+                        .setFeeMinorUnits(event.fare() == null ? 0 : event.fare()).setCurrency(event.currency() == null ? "" : event.currency()));
                 Set<UUID> told = new LinkedHashSet<>();
                 if (event.cancelled_by() != Party.RIDER) {
                     told.add(event.rider_id());

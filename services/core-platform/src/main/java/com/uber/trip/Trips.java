@@ -1,5 +1,6 @@
 package com.uber.trip;
 
+import com.uber.common.db.ReadReplica;
 import com.uber.common.db.Sql;
 import com.uber.common.id.UuidV7;
 import com.uber.common.outbox.Outbox;
@@ -55,16 +56,20 @@ public class Trips {
     private final JdbcClient jdbc;
     private final RidePins pins;
     private final Outbox outbox;
+    private final CancellationFees fees;
+    private final ReadReplica replica;
     private final ApplicationEventPublisher events;
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
     private final Timer timeToDriver;
 
-    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, ApplicationEventPublisher events, MeterRegistry meters,
-                 PlatformTransactionManager transactions) {
+    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, CancellationFees fees, ReadReplica replica, ApplicationEventPublisher events,
+                 MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.pins = pins;
         this.outbox = outbox;
+        this.fees = fees;
+        this.replica = replica;
         this.events = events;
         this.meters = meters;
         this.transaction = new TransactionTemplate(transactions);
@@ -255,8 +260,14 @@ public class Trips {
         if (trip.active() != null && trip.active().offerDriverId() != null) {
             details.put("offered_driver_id", trip.active().offerDriverId());   // takes the offer off that phone
         }
-        Trip after = write(trip.trip(), TripStatus.CANCELLED, who, "cancelled_at = :at, cancelled_by = :by, cancellation_reason = :reason",
-                Map.of("by", who.name(), "reason", reason.name()), details);
+        long fee = fees.fee(trip.trip(), who, reason, trip.active() == null ? null : trip.active().pickupEtaSeconds(), Instant.now());
+        if (fee > 0) {
+            details.put("fare", fee);   // starts the payment, see TripCharges
+            details.put("currency", trip.trip().currency());
+        }
+        Trip after = write(trip.trip(), TripStatus.CANCELLED, who,
+                "cancelled_at = :at, cancelled_by = :by, cancellation_reason = :reason, final_fare = :fee",
+                Map.of("by", who.name(), "reason", reason.name(), "fee", fee), details);
         end(after);
         return trip.done(after);
     }
@@ -268,7 +279,8 @@ public class Trips {
     }
 
     /** A row of active_trips. offerOpen: by the clock of the database. */
-    private record Active(UUID tripId, UUID driverId, UUID offerId, UUID offerDriverId, boolean offerOpen, int pinVersion, int pinAttempts) {
+    private record Active(UUID tripId, UUID driverId, UUID offerId, UUID offerDriverId, boolean offerOpen, int pinVersion, int pinAttempts,
+                          Integer pickupEtaSeconds) {
     }
 
     private record Locked(Trip trip, Active active, Party party) {
@@ -303,6 +315,7 @@ public class Trips {
 
     /** The change is saved. Whatever goes wrong now must not tell the phone that it failed. */
     void tell(TripChanged changed) {
+        replica.changed(changed.trip().riderId(), changed.trip().driverId());   // so that both see it in their history at once
         try {
             events.publishEvent(changed);
         } catch (RuntimeException e) {
@@ -318,7 +331,7 @@ public class Trips {
     private Optional<Active> lock(String condition, UUID id) {
         return jdbc.sql("""
                         SELECT trip_id, driver_id, offer_id, offer_driver_id, coalesce(offer_expires_at > now(), false) AS offer_open,
-                               pin_version, pin_attempts
+                               pin_version, pin_attempts, pickup_eta_seconds
                         FROM active_trips WHERE\s""" + condition + " FOR UPDATE")
                 .param("id", id).query(Active.class).optional();
     }

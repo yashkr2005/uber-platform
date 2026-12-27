@@ -22,6 +22,7 @@ import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -134,17 +135,39 @@ class TripPushesIT extends IntegrationTest {
         assertThat((System.nanoTime() - started) / 1_000_000).as("no retries").isLessThan(1500);
 
         List<ConsumerRecord<String, String>> dead = dead(700);
-        assertThat(dead).extracting(ConsumerRecord::value).containsExactly(broken, "{\"event_id\":null}");
+        assertThat(dead).extracting(r -> reader(r) + " " + r.value()).as("two readers, and neither can read them").containsExactlyInAnyOrder(
+                "trip-push " + broken, "trip-push {\"event_id\":null}", "payments " + broken, "payments {\"event_id\":null}");
         ConsumerRecord<String, String> first = dead.getFirst();
         assertThat(first.key()).isEqualTo(trip.toString());
         assertThat(first.headers().lastHeader("kafka_dlt-original-offset")).as("where it came from").isNotNull();
         first.headers().forEach(h -> assertThat(h.key()).doesNotContain("exception"));
         assertThat(log).contains("record_moved_to_dead_letter_topic").doesNotContain("Secret Person");
 
+        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isEqualTo(4);
+        assertThat(dead(1500)).as("still broken: back again, not twice as many, and the command did not run in circles").hasSize(4);
+        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).as("goes on where it stopped").isEqualTo(4);
+        assertThat(dead(1500)).extracting(TripPushesIT::reader).containsExactlyInAnyOrder("trip-push", "trip-push", "payments", "payments");
+    }
+
+    private static String reader(ConsumerRecord<String, String> dead) {
+        return new String(dead.headers().lastHeader("kafka_dlt-original-consumer-group").value(), StandardCharsets.UTF_8);
+    }
+
+    /** What only the payments could not read is not shown to the rider a second time. */
+    @Test
+    void aReplayReachesOnlyTheReaderThatHadFailed() throws Exception {
+        String forPayments = event("DriverArrived", 1, System.currentTimeMillis(), rider);
+        String forUs = event("DriverArrived", 1, System.currentTimeMillis(), rider);
+        int partition = 5;
+        for (String[] record : new String[][]{{"payments", forPayments}, {"trip-push", forUs}}) {
+            ProducerRecord<String, String> dead = new ProducerRecord<>(Trips.TOPIC + ".DLT", partition, trip.toString(), record[1]);
+            dead.headers().add("kafka_dlt-original-consumer-group", record[0].getBytes(StandardCharsets.UTF_8));
+            kafka.send(dead).get(10, TimeUnit.SECONDS);
+        }
         assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).isEqualTo(2);
-        assertThat(dead(1500)).as("still broken: back again, and the command did not run in circles").hasSize(2);
-        assertThat(DeadLetterReplay.replay(consumers, kafka, Trips.TOPIC)).as("goes on where it stopped").isEqualTo(2);
-        assertThat(dead(1500)).hasSize(2);
+        await("ours", () -> !GATEWAY.events.isEmpty());
+        pause(300);
+        assertThat(GATEWAY.events).extracting(e -> forUs.contains(e.getEventId())).containsExactly(true);
     }
 
     /** Kafka goes away after the first record. The next run sends the rest and nothing twice. */
@@ -213,7 +236,7 @@ class TripPushesIT extends IntegrationTest {
         await("shown", () -> GATEWAY.events.size() == 1);
         GATEWAY.failEvents.set(2);
         send(event("TripStarted", 2, System.currentTimeMillis(), rider));
-        send(event("TripCompleted", 3, System.currentTimeMillis(), rider).replace("}", ",\"fare\":100,\"currency\":\"INR\"}"));
+        send(event("TripCompleted", 3, System.currentTimeMillis(), rider).replace("}", ",\"fare\":0,\"currency\":\"INR\"}"));   // 0: nothing to pay for a trip that does not exist
         await("the next one", () -> GATEWAY.events.size() == 2);
         assertThat(GATEWAY.events.getLast().hasTripCompleted()).as("a gateway that is gone does not stop the queue").isTrue();
         pause(200);

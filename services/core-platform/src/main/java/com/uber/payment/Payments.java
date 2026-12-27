@@ -1,0 +1,361 @@
+package com.uber.payment;
+
+import com.uber.common.db.ReadReplica;
+import com.uber.common.id.UuidV7;
+import com.uber.common.web.ApiException;
+import com.uber.payment.Ledger.Account;
+import com.uber.payment.Ledger.Type;
+import com.uber.payment.PaymentProvider.OrderState;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Duration;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+import static com.uber.payment.Ledger.credit;
+import static com.uber.payment.Ledger.debit;
+
+/**
+ * Every change of a payment: a trip is over, the provider has answered, the rider pays
+ * again, support gives money back. Each is one transaction over the payment, its orders
+ * and the ledger.
+ *
+ * <p><b>Nothing counts twice.</b> A trip has at most one payment (a unique column). An
+ * order ends once: each change first locks the payment, and whoever comes second finds
+ * the order ended. So the event from Kafka, the provider's webhook and our own question
+ * may each come three times and in any order.
+ *
+ * <p><b>No call to the provider happens here.</b> A transaction only writes down what the
+ * provider has to do; {@link PaymentOrders} sends it afterwards, and again until there
+ * is an answer.
+ */
+@Service
+public class Payments {
+
+    private static final Logger log = LoggerFactory.getLogger(Payments.class);
+    /** So many times a rider can try to pay for one trip, and so many times a refund goes out by itself. */
+    static final int MAX_ORDERS = 10;
+    private static final Duration REFUND_AGAIN_AFTER = Duration.ofHours(1);
+
+    /** What became of an answer of the provider. */
+    enum Result {
+        /** It has changed something. */
+        APPLIED,
+        /** The order is still being worked on. */
+        PROCESSING,
+        /** The order had ended like this before: a repetition. */
+        REPEATED,
+        /** "Declined" after "paid": the first answer stays, and the daily comparison would find a mistake. */
+        TOO_LATE,
+        /** Another amount, currency or kind than we asked for. Nothing is changed; somebody has to look. */
+        MISMATCH,
+        /** Not our order. */
+        UNKNOWN
+    }
+
+    /** A payment was decided: for the rider's phone (Spring event, after the commit). */
+    public record PaymentDecided(UUID paymentId, UUID tripId, UUID riderId, String status, long amount, String currency) {
+    }
+
+    private final JdbcClient jdbc;
+    private final Ledger ledger;
+    private final PaymentProperties properties;
+    private final ReadReplica replica;
+    private final ApplicationEventPublisher events;
+    private final MeterRegistry meters;
+    private final TransactionTemplate transaction;
+
+    public Payments(JdbcClient jdbc, Ledger ledger, PaymentProperties properties, ReadReplica replica, ApplicationEventPublisher events,
+                    MeterRegistry meters, PlatformTransactionManager transactions) {
+        this.jdbc = jdbc;
+        this.ledger = ledger;
+        this.properties = properties;
+        this.replica = replica;
+        this.events = events;
+        this.meters = meters;
+        this.transaction = new TransactionTemplate(transactions);
+        for (Payment.Status status : Payment.Status.values()) {   // all from the start: a graph shows 0, not a gap
+            changes(status);
+        }
+        for (Result result : Result.values()) {
+            answers(result);
+        }
+    }
+
+    // --- A trip is over ----------------------------------------------------------------------
+
+    /** @return false if this trip has its payment already */
+    boolean open(UUID tripId, Payment.Kind kind, UUID riderId, UUID driverId, long amount, String currency) {
+        UUID id = UuidV7.next();
+        Split split = Split.of(amount, properties.taxPercent(), properties.platformFeePercent());
+        boolean opened = Boolean.TRUE.equals(transaction.execute(status -> {
+            int isNew = jdbc.sql("""
+                            INSERT INTO payments (payment_id, trip_id, kind, rider_id, driver_id, currency, amount, tax, platform_fee, driver_share)
+                            VALUES (:id, :trip, :kind, :rider, :driver, :currency, :amount, :tax, :fee, :share) ON CONFLICT (trip_id) DO NOTHING""")
+                    .param("id", id).param("trip", tripId).param("kind", kind.name()).param("rider", riderId).param("driver", driverId)
+                    .param("currency", currency).param("amount", amount)
+                    .param("tax", split.tax()).param("fee", split.platformFee()).param("share", split.driverShare())
+                    .update();
+            if (isNew == 0) {
+                return false;
+            }
+            ledger.post("charge:" + tripId, kind == Payment.Kind.FARE ? Type.TRIP_CHARGE : Type.CANCELLATION_FEE, tripId, currency,
+                    debit(Account.RIDER, riderId, amount), credit(Account.DRIVER, driverId, split.driverShare()),
+                    credit(Account.PLATFORM_REVENUE, null, split.platformFee()), credit(Account.TAX_PAYABLE, null, split.tax()));
+            order(id, PaymentOrder.Kind.CHARGE, null, amount, currency, Duration.ZERO);
+            return true;
+        }));
+        if (opened) {
+            changes(Payment.Status.PENDING).increment();
+            replica.changed(riderId, driverId);
+            log.atInfo().addKeyValue("trip_id", tripId).addKeyValue("payment_id", id).addKeyValue("kind", kind).log("payment_opened");
+        }
+        return opened;
+    }
+
+    // --- The provider has answered -------------------------------------------------------------
+
+    /** Takes over what the provider says about an order: by webhook, or because we have asked. */
+    Result settle(OrderState state) {
+        return settle(state, result -> { });
+    }
+
+    /** @param alsoSave runs in the same transaction, whatever the result is */
+    Result settle(OrderState state, Consumer<Result> alsoSave) {
+        Runnable[] afterwards = {() -> { }};
+        Result result = transaction.execute(status -> {
+            Result r = settleLocked(state, afterwards);
+            alsoSave.accept(r);
+            return r;
+        });
+        answers(result).increment();
+        if (result == Result.MISMATCH || result == Result.TOO_LATE) {
+            log.atError().addKeyValue("order_id", state.orderId()).addKeyValue("result", result).addKeyValue("provider_status", state.status())
+                    .log("payment_provider_disagrees");
+        }
+        afterwards[0].run();
+        return result;
+    }
+
+    private Result settleLocked(OrderState state, Runnable[] afterwards) {
+        // First the payment, then its orders, in every transaction: so two of them never wait for each other in a circle.
+        Payment payment = jdbc.sql("SELECT " + Payment.COLUMNS
+                        + " FROM payments WHERE payment_id = (SELECT payment_id FROM payment_orders WHERE order_id = :order) FOR UPDATE")
+                .param("order", state.orderId()).query(Payment.class).optional().orElse(null);
+        if (payment == null) {
+            return Result.UNKNOWN;
+        }
+        PaymentOrder order = jdbc.sql("SELECT " + PaymentOrder.COLUMNS + " FROM payment_orders WHERE order_id = :id")
+                .param("id", state.orderId()).query(PaymentOrder.class).single();
+        if (state.amount() != order.amount() || !state.currency().equals(order.currency()) || !state.kind().equals(order.kind().atProvider())) {
+            return Result.MISMATCH;
+        }
+        if (state.status() == PaymentProvider.Status.PROCESSING) {
+            return Result.PROCESSING;   // also when it has ended: the webhook was faster than the answer to our call
+        }
+        PaymentOrder.Status now = PaymentOrder.Status.valueOf(state.status().name());
+        if (order.status() == now) {
+            return Result.REPEATED;
+        }
+        if (order.status() == PaymentOrder.Status.SUCCEEDED) {
+            return Result.TOO_LATE;
+        }
+        // Also from FAILED to SUCCEEDED: money that has arrived has to be in the books, whatever was said before.
+        jdbc.sql("""
+                        UPDATE payment_orders SET status = :status, failure_code = :failure, ended_at = now(),
+                               provider_ref = :ref, provider_created_at = to_timestamp(:created / 1000.0)
+                        WHERE order_id = :id""")
+                .param("status", now.name()).param("failure", state.failureCode()).param("ref", state.reference())
+                .param("created", state.createdAt().toEpochMilli()).param("id", order.orderId()).update();
+        if (order.kind() != PaymentOrder.Kind.CHARGE) {
+            refundEnded(payment, order, now);
+        } else if (now == PaymentOrder.Status.SUCCEEDED) {
+            paid(payment, order, afterwards);
+        } else {
+            declined(payment, state.failureCode(), afterwards);
+        }
+        return Result.APPLIED;
+    }
+
+    private void paid(Payment payment, PaymentOrder order, Runnable[] afterwards) {
+        ledger.post("received:" + order.orderId(), Type.PAYMENT_RECEIVED, payment.tripId(), order.currency(),
+                debit(Account.PAYMENT_GATEWAY_CLEARING, null, order.amount()), credit(Account.RIDER, payment.riderId(), order.amount()));
+        if (payment.status() == Payment.Status.PAID || payment.status() == Payment.Status.WAIVED) {
+            // An order that was "declined" went through after all, and the rider has paid with another one, or did not have to.
+            order(payment.paymentId(), PaymentOrder.Kind.RETURN, order.orderId(), order.amount(), order.currency(), Duration.ZERO);
+            log.atWarn().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId()).log("paid_twice_returning_it");
+            return;
+        }
+        jdbc.sql("UPDATE payments SET status = 'PAID', paid_at = now(), paid_by = :order, failure_code = NULL WHERE payment_id = :id")
+                .param("order", order.orderId()).param("id", payment.paymentId()).update();
+        afterwards[0] = () -> decided(payment, Payment.Status.PAID);
+    }
+
+    private void declined(Payment payment, String why, Runnable[] afterwards) {
+        if (payment.status() != Payment.Status.PENDING) {
+            return;
+        }
+        jdbc.sql("UPDATE payments SET status = 'FAILED', failure_code = :why WHERE payment_id = :id")
+                .param("why", why).param("id", payment.paymentId()).update();
+        afterwards[0] = () -> decided(payment, Payment.Status.FAILED);
+    }
+
+    private void refundEnded(Payment payment, PaymentOrder order, PaymentOrder.Status now) {
+        if (now == PaymentOrder.Status.SUCCEEDED) {
+            ledger.post("refunded:" + order.orderId(), Type.REFUND_PAID, payment.tripId(), order.currency(),
+                    debit(Account.RIDER, payment.riderId(), order.amount()), credit(Account.PAYMENT_GATEWAY_CLEARING, null, order.amount()));
+            return;
+        }
+        // The books say that we owe it, so it goes out again, as a new order: the old one is over for the provider.
+        long failed = jdbc.sql("SELECT count(*) FROM payment_orders WHERE payment_id = :id AND kind <> 'CHARGE' AND status = 'FAILED'")
+                .param("id", payment.paymentId()).query(Long.class).single();
+        if (failed < MAX_ORDERS) {
+            order(payment.paymentId(), PaymentOrder.Kind.RETURN, order.chargeId(), order.amount(), order.currency(), REFUND_AGAIN_AFTER);
+        }
+        log.atError().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId())
+                .addKeyValue("again", failed < MAX_ORDERS).log("refund_failed");
+    }
+
+    private void decided(Payment payment, Payment.Status status) {
+        changes(status).increment();
+        replica.changed(payment.riderId(), payment.driverId());
+        log.atInfo().addKeyValue("trip_id", payment.tripId()).addKeyValue("payment_id", payment.paymentId()).addKeyValue("status", status)
+                .log("payment_decided");
+        try {
+            events.publishEvent(new PaymentDecided(payment.paymentId(), payment.tripId(), payment.riderId(), status.name(),
+                    payment.amount(), payment.currency()));
+        } catch (RuntimeException e) {   // it is saved; the phone asks by itself
+            log.atError().setCause(e).addKeyValue("payment_id", payment.paymentId()).log("payment_not_followed_up");
+        }
+    }
+
+    // --- The rider pays again ----------------------------------------------------------------------
+
+    /** For a payment that was declined. A second tap finds it PENDING, and nothing more happens. */
+    void payAgain(UUID tripId, UUID riderId) {
+        Payment.Status before = transaction.execute(status -> {
+            Payment payment = lock(tripId).filter(p -> p.riderId().equals(riderId)).orElseThrow(Payments::notFound);
+            if (payment.status() != Payment.Status.FAILED) {
+                return payment.status();
+            }
+            long orders = jdbc.sql("SELECT count(*) FROM payment_orders WHERE payment_id = :id AND kind = 'CHARGE'")
+                    .param("id", payment.paymentId()).query(Long.class).single();
+            if (orders >= MAX_ORDERS) {
+                throw new ApiException(HttpStatus.CONFLICT, "TOO_MANY_TRIES", "This payment was declined too often; please contact support");
+            }
+            jdbc.sql("UPDATE payments SET status = 'PENDING', failure_code = NULL WHERE payment_id = :id").param("id", payment.paymentId()).update();
+            order(payment.paymentId(), PaymentOrder.Kind.CHARGE, null, payment.amount(), payment.currency(), Duration.ZERO);
+            return payment.status();
+        });
+        if (before == Payment.Status.FAILED) {
+            changes(Payment.Status.PENDING).increment();
+            replica.changed(riderId);
+        }
+    }
+
+    /** The trip this rider has not paid for: nobody drives on with a card that does not work. */
+    public Optional<UUID> owedBy(UUID riderId) {
+        return jdbc.sql("SELECT trip_id FROM payments WHERE rider_id = :id AND status = 'FAILED' LIMIT 1")
+                .param("id", riderId).query(UUID.class).optional();
+    }
+
+    // --- Support gives money back -----------------------------------------------------------------------
+
+    /** @param refunded all refunds of this payment so far. waived: the rider had not paid, and does not have to any more */
+    record Refund(UUID paymentId, long amount, String currency, long refunded, boolean waived) {
+    }
+
+    /**
+     * @param amount      null: everything that is left
+     * @param driverPays  the driver gives back their share (they took a detour); else we pay it
+     * @param soFar       what the admin has seen as already refunded. Two admins with the same complaint in
+     *                    front of them, or one who taps twice, would otherwise refund it twice
+     * @param alsoSave    runs in the same transaction
+     */
+    Refund refund(UUID tripId, Long amount, boolean driverPays, long soFar, Consumer<Refund> alsoSave) {
+        Payment[] was = new Payment[1];
+        Refund refund = transaction.execute(status -> {
+            Payment payment = lock(tripId).orElseThrow(Payments::notFound);
+            was[0] = payment;
+            if (payment.refunded() != soFar || payment.status() == Payment.Status.WAIVED) {
+                throw new ApiException(HttpStatus.CONFLICT, "ALREADY_REFUNDED",
+                        payment.status() == Payment.Status.WAIVED ? "This payment was waived" : "Meanwhile " + payment.refunded() + " was refunded; look again");
+            }
+            long left = payment.amount() - payment.refunded();
+            long now = amount == null ? left : amount;
+            if (now <= 0 || now > left) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "REFUND_TOO_HIGH", "At most " + left + " can be refunded");
+            }
+            boolean waived = payment.status() == Payment.Status.FAILED;
+            if (payment.status() == Payment.Status.PENDING || waived && now != payment.amount()) {
+                throw new ApiException(HttpStatus.CONFLICT, "NOT_PAID_YET", waived ? "The rider has not paid; only the whole amount can be waived"
+                        : "The provider has not decided yet; try again later");
+            }
+            Split parts = payment.split().ofRefund(payment.refunded(), now);
+            UUID orderId = waived ? null : order(payment.paymentId(), PaymentOrder.Kind.REFUND, payment.paidBy(), now, payment.currency(), Duration.ZERO);
+            ledger.post("refund:" + (waived ? "waived:" + tripId : orderId), Type.TRIP_REFUND, tripId, payment.currency(),
+                    credit(Account.RIDER, payment.riderId(), now), debit(Account.TAX_PAYABLE, null, parts.tax()),
+                    debit(Account.PLATFORM_REVENUE, null, parts.platformFee() + (driverPays ? 0 : parts.driverShare())),
+                    debit(Account.DRIVER, payment.driverId(), driverPays ? parts.driverShare() : 0));
+            jdbc.sql("UPDATE payments SET status = :status, refunded = refunded + :now WHERE payment_id = :id")
+                    .param("status", (waived ? Payment.Status.WAIVED : payment.status()).name()).param("now", waived ? 0 : now)
+                    .param("id", payment.paymentId()).update();
+            Refund r = new Refund(payment.paymentId(), now, payment.currency(), payment.refunded() + (waived ? 0 : now), waived);
+            alsoSave.accept(r);
+            return r;
+        });
+        if (refund.waived()) {
+            changes(Payment.Status.WAIVED).increment();
+        }
+        replica.changed(was[0].riderId(), was[0].driverId());
+        log.atInfo().addKeyValue("trip_id", tripId).addKeyValue("payment_id", refund.paymentId()).addKeyValue("waived", refund.waived()).log("payment_refunded");
+        return refund;
+    }
+
+    // --- What they share --------------------------------------------------------------------------------------
+
+    private Optional<Payment> lock(UUID tripId) {
+        return jdbc.sql("SELECT " + Payment.COLUMNS + " FROM payments WHERE trip_id = :trip FOR UPDATE")
+                .param("trip", tripId).query(Payment.class).optional();
+    }
+
+    Optional<Payment> find(UUID tripId) {
+        return jdbc.sql("SELECT " + Payment.COLUMNS + " FROM payments WHERE trip_id = :trip")
+                .param("trip", tripId).query(Payment.class).optional();
+    }
+
+    private UUID order(UUID paymentId, PaymentOrder.Kind kind, UUID chargeId, long amount, String currency, Duration later) {
+        UUID id = UuidV7.next();
+        jdbc.sql("""
+                        INSERT INTO payment_orders (order_id, payment_id, kind, charge_id, currency, amount, next_step_at)
+                        VALUES (:id, :payment, :kind, :charge, :currency, :amount, now() + :later * interval '1 millisecond')""")
+                .param("id", id).param("payment", paymentId).param("kind", kind.name()).param("charge", chargeId)
+                .param("currency", currency).param("amount", amount).param("later", later.toMillis()).update();
+        return id;
+    }
+
+    private Counter changes(Payment.Status status) {
+        return Counter.builder("payments.changes").description("Payments that reached a state")
+                .tag("status", status.name().toLowerCase(Locale.ROOT)).register(meters);
+    }
+
+    private Counter answers(Result result) {
+        return Counter.builder("payments.provider.answers").description("What became of the provider's answers and webhooks")
+                .tag("result", result.name().toLowerCase(Locale.ROOT)).register(meters);
+    }
+
+    static ApiException notFound() {
+        return new ApiException(HttpStatus.NOT_FOUND, "PAYMENT_NOT_FOUND", "There is no payment for this trip");
+    }
+}

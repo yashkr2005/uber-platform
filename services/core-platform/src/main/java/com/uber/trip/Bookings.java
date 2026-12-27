@@ -26,6 +26,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -52,15 +53,17 @@ public class Bookings {
     private final Quotes quotes;
     private final Trips trips;
     private final TripProperties properties;
+    private final List<BookingCheck> checks;
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
 
-    public Bookings(JdbcClient jdbc, Quotes quotes, Trips trips, TripProperties properties, MeterRegistry meters,
-                    PlatformTransactionManager transactions) {
+    public Bookings(JdbcClient jdbc, Quotes quotes, Trips trips, TripProperties properties, List<BookingCheck> checks,
+                    MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.quotes = quotes;
         this.trips = trips;
         this.properties = properties;
+        this.checks = checks;
         this.meters = meters;
         this.transaction = new TransactionTemplate(transactions);
         for (Result result : Result.values()) {
@@ -80,7 +83,7 @@ public class Bookings {
     /**
      * @param key chosen by the app, new for each booking, the same for each repetition
      * @throws ApiException 422 IDEMPOTENCY_KEY_REUSED (same key, other content), 409 TRIP_ALREADY_ACTIVE,
-     *                      409 QUOTE_ALREADY_USED, and those of {@link Quotes#check}
+     *                      409 QUOTE_ALREADY_USED, and those of {@link Quotes#check} and every {@link BookingCheck}
      */
     public Booked book(UUID riderId, String key, String quoteToken, VehicleTier tier) {
         String hash = sha256(tier + "\n" + quoteToken);
@@ -93,6 +96,7 @@ public class Bookings {
             // Before the quote is used up. It may also be the trip of this very key, booked a moment ago by a repetition.
             return new Booked(earlier(riderId, key, hash).orElseThrow(() -> refused(Result.TRIP_ACTIVE)), false);
         }
+        checks.forEach(check -> check.mayBook(riderId));
         Quote quote = quotes.check(quoteToken, riderId, tier);
         UUID tripId = UuidV7.next();
         Result result = transaction.execute(status -> {

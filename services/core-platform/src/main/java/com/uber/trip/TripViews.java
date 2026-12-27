@@ -23,13 +23,18 @@ public class TripViews {
     private final JdbcClient jdbc;
     private final Trips trips;
     private final RidePins pins;
+    private final CancellationFees fees;
+    private final Ratings ratings;
     private final Duration offerGrace;
 
     /** @param offerGrace an answer is taken so much longer than the driver is told */
-    public TripViews(JdbcClient jdbc, Trips trips, RidePins pins, @Value("${uber.dispatch.offer-grace}") Duration offerGrace) {
+    public TripViews(JdbcClient jdbc, Trips trips, RidePins pins, CancellationFees fees, Ratings ratings,
+                     @Value("${uber.dispatch.offer-grace}") Duration offerGrace) {
         this.jdbc = jdbc;
         this.trips = trips;
         this.pins = pins;
+        this.fees = fees;
+        this.ratings = ratings;
         this.offerGrace = offerGrace;
     }
 
@@ -37,19 +42,23 @@ public class TripViews {
     }
 
     /**
-     * @param fare             what the rider pays, in the smallest unit of the currency
+     * @param fare             what the rider pays, in the smallest unit of the currency; after a cancellation, the fee for it
      * @param surge            1.40 = 40% more than normal, already in the fare
      * @param driver           for the rider, once there is one
      * @param pickupEtaSeconds for the rider: how long the driver needed to the pickup when they accepted
      * @param ridePin          for the rider only, until the ride starts
+     * @param cancellationFee  for the rider, until the ride starts: what it costs to cancel now
+     * @param freeCancellationUntil for the rider: until then it costs nothing
      * @param riderName        for the driver
+     * @param riderRating      for the driver
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record TripView(UUID tripId, TripStatus status, long version, VehicleTier vehicleTier, GeoPoint pickup, GeoPoint drop,
                            long fare, String currency, BigDecimal surge,
                            Instant createdAt, Instant assignedAt, Instant arrivedAt, Instant startedAt, Instant completedAt, Instant cancelledAt,
                            Party cancelledBy, CancelReason cancellationReason,
-                           DriverCard driver, Integer pickupEtaSeconds, String ridePin, String riderName) {
+                           DriverCard driver, Integer pickupEtaSeconds, String ridePin, Long cancellationFee, Instant freeCancellationUntil,
+                           String riderName, BigDecimal riderRating) {
         /** Without the PIN. */
         @Override
         public String toString() {
@@ -73,13 +82,15 @@ public class TripViews {
         boolean rider = t.partyOf(viewer) == Party.RIDER;
         Pickup pickup = rider && waitingForStart(t) ? pickup(t.tripId()).orElse(null) : null;
         return new TripView(t.tripId(), t.status(), t.version(), t.vehicleTier(), t.pickup(), t.drop(),
-                t.finalFare() == null ? t.estimatedFare() : t.finalFare(), t.currency(), t.surgeMultiplier(),
+                t.finalFare() != null ? t.finalFare() : t.status() == TripStatus.CANCELLED ? 0 : t.estimatedFare(), t.currency(), t.surgeMultiplier(),
                 t.createdAt(), t.assignedAt(), t.arrivedAt(), t.startedAt(), t.completedAt(), t.cancelledAt(),
                 t.cancelledBy(), t.cancellationReason(),
                 rider && t.driverId() != null ? driver(t.driverId()) : null,
                 pickup == null ? null : pickup.pickupEtaSeconds(),
                 pickup == null ? null : pins.pin(t.tripId(), pickup.pinVersion()),
-                rider ? null : firstName(t.riderId()));
+                pickup == null ? null : fees.fee(t, Party.RIDER, CancelReason.CHANGED_MIND, pickup.pickupEtaSeconds(), Instant.now()),
+                pickup == null ? null : fees.freeUntil(t),
+                rider ? null : firstName(t.riderId()), rider ? null : ratings.ofRider(t.riderId()));
     }
 
     public Current current(UUID userId) {

@@ -60,10 +60,10 @@ class RidePinsTest {
     @Test
     void aBadKeyStopsTheStartWithoutShowingIt() {
         for (String bad : new String[]{"not base64 secret!", Base64.getEncoder().encodeToString(new byte[31])}) {
-            assertThatThrownBy(() -> new RidePins(new TripProperties(bad, Duration.ofMinutes(3))))
+            assertThatThrownBy(() -> new RidePins(new TripProperties(bad, Duration.ofMinutes(3), null)))
                     .hasMessageContaining("uber.trips.pin-key").hasMessageNotContaining(bad);
         }
-        assertThat(new TripProperties("the key", Duration.ofMinutes(3)).toString()).doesNotContain("the key");
+        assertThat(new TripProperties("the key", Duration.ofMinutes(3), null).toString()).doesNotContain("the key");
     }
 
     private static byte[] key(int fill) {
@@ -73,6 +73,6 @@ class RidePinsTest {
     }
 
     private static RidePins pins(byte[] key) {
-        return new RidePins(new TripProperties(Base64.getEncoder().encodeToString(key), Duration.ofMinutes(3)));
+        return new RidePins(new TripProperties(Base64.getEncoder().encodeToString(key), Duration.ofMinutes(3), null));
     }
 }

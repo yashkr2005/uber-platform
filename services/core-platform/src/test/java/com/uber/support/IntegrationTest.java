@@ -9,6 +9,7 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestComponent;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -34,6 +35,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.MountableFile;
 
 import javax.sql.DataSource;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.UUID;
@@ -51,6 +54,8 @@ import java.util.stream.Stream;
  *   app         ──► Mailpit (a real mail server that keeps what it gets)
  *   app         ──► FakeTurnstile (stands in for Cloudflare)
  *   app         ──► FakeGateway (stands in for location-gateway, over real gRPC)
+ *   app         ──► PaymentSimulator (the same file as the stack's, inside this JVM)
+ *   app history ──► PgBouncer ──► a real copy of that PostgreSQL, fed by streaming replication
  * </pre>
  */
 @SpringBootTest(
@@ -61,6 +66,9 @@ import java.util.stream.Stream;
                 "management.prometheus.metrics.export.enabled=true",
                 "spring.jpa.properties.hibernate.generate_statistics=true",
                 "uber.dispatch.offer-time=2s", "uber.dispatch.offer-grace=500ms", "uber.dispatch.retry=300ms",   // nobody waits 15 s here
+                "uber.trips.cancellation.free-for=2s", "uber.trips.cancellation.driver-waits=2s",
+                "uber.payments.provider.poll=100ms", "uber.payments.provider.timeout=500ms", "uber.payments.provider.answer-within=500ms",
+                "uber.payments.provider.circuit-breaker.wait-in-open-state=1s",
                 "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })
 @Import({IntegrationTest.TestEndpoints.class, Road.class})
@@ -76,7 +84,23 @@ public abstract class IntegrationTest {
             .withUsername(USER)
             .withPassword(PASSWORD)
             .withNetwork(NETWORK)
-            .withNetworkAliases("postgres");   // host name used in infra/pgbouncer.ini
+            .withNetworkAliases("postgres")   // host name used in infra/pgbouncer.ini
+            .withEnv("REPLICATION_PASSWORD", PASSWORD + "-copy")
+            .withCopyFileToContainer(MountableFile.forHostPath("../../infra/pg_hba.conf", 0644), "/etc/postgresql/pg_hba.conf")
+            .withCopyFileToContainer(MountableFile.forHostPath("../../infra/postgres/replica-role.sql", 0644), "/replica-role.sql")
+            .withCommand("postgres", "-c", "fsync=off", "-c", "wal_keep_size=256MB", "-c", "hba_file=/etc/postgresql/pg_hba.conf");
+
+    /** A real copy of that database, started by the stack's own script. */
+    protected static final GenericContainer<?> REPLICA = new GenericContainer<>(StackImages.of("postgres"))
+            .withNetwork(NETWORK)
+            .withNetworkAliases("postgres-replica")   // also in infra/pgbouncer.ini
+            .withEnv("PRIMARY_HOST", "postgres")
+            .withEnv("REPLICATION_PASSWORD", PASSWORD + "-copy")
+            .withEnv("SHARED_BUFFERS", "32MB")
+            .withCopyFileToContainer(MountableFile.forHostPath("../../infra/pg_hba.conf", 0644), "/etc/postgresql/pg_hba.conf")
+            .withCopyFileToContainer(MountableFile.forHostPath("../../infra/postgres/start-replica.sh", 0755), "/start-replica.sh")
+            .withCreateContainerCmdModifier(cmd -> cmd.withUser("postgres").withEntrypoint("bash", "/start-replica.sh"))
+            .waitingFor(Wait.forLogMessage(".*ready to accept read-only connections.*", 1));
 
     protected static final GenericContainer<?> PGBOUNCER = new GenericContainer<>(StackImages.of("edoburu/pgbouncer"))
             .dependsOn(POSTGRES)
@@ -107,14 +131,33 @@ public abstract class IntegrationTest {
     protected static final FakeTurnstile TURNSTILE = FakeTurnstile.start();
     protected static final FakeGateway GATEWAY = FakeGateway.start();
     protected static final TestKeys KEYS = TestKeys.generate();
+    protected static final String PAYMENT_API_KEY = "it-key-" + UUID.randomUUID();
+    protected static final String PAYMENT_WEBHOOK_SECRET = "it-webhook-" + UUID.randomUUID();
+    protected static final PaymentSimulator PROVIDER = PaymentSimulator.start(PAYMENT_API_KEY, PAYMENT_WEBHOOK_SECRET);
 
     static {
         // Started once for the whole run; Testcontainers removes them when the JVM exits.
         Startables.deepStart(POSTGRES, PGBOUNCER, REDIS, KAFKA, MAILPIT).join();
+        startReplica();
         try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             admin.createTopics(Stream.of("driver.location", "trip.events", "trip.events.DLT", MessageQueue.TOPIC)
                     .map(topic -> new NewTopic(topic, 12, (short) 1)).toList()).all().toCompletionStage().toCompletableFuture().join();
         }
+    }
+
+    private static void startReplica() {
+        try {
+            var role = POSTGRES.execInContainer("psql", "-U", USER, "-d", DB, "-f", "/replica-role.sql");
+            if (role.getExitCode() != 0) {
+                throw new IllegalStateException(role.getStderr());
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+        REPLICA.start();
     }
 
     @DynamicPropertySource
@@ -143,6 +186,10 @@ public abstract class IntegrationTest {
         registry.add("uber.messages.email[0].port", MAILPIT::smtpPort);
         registry.add("uber.messages.email[0].tls", () -> "false");
         registry.add("uber.messages.email[0].login", () -> "false");
+        registry.add("uber.payments.provider.url", () -> "http://127.0.0.1:" + PROVIDER.port());
+        registry.add("uber.payments.provider.api-key", () -> PAYMENT_API_KEY);
+        registry.add("uber.payments.provider.webhook-secret", () -> PAYMENT_WEBHOOK_SECRET);
+        registry.add("uber.replica.url", () -> pgBouncerUrl("uber_core_replica"));
         registry.add("uber.redis.circuit-breaker.wait-in-open-state", () -> "2s");   // shorter, for the outage test
     }
 
@@ -152,6 +199,14 @@ public abstract class IntegrationTest {
     private CircuitBreaker breakerOfRedis;
     @Autowired
     private DataSource poolOfTheApp;
+    @Value("${local.server.port}")
+    private int portOfTheApp;
+
+    /** The provider sends its messages here. The app's port is known only now. */
+    @BeforeEach
+    void theProviderKnowsUs() {
+        PROVIDER.webhookUrl = "http://127.0.0.1:" + portOfTheApp + "/api/v1/webhooks/payments";
+    }
 
     /** A test that froze Redis leaves an open circuit breaker behind. It closes by itself, after a pause and a few good calls. */
     @BeforeEach

@@ -27,7 +27,7 @@ class BackgroundWork {
     @Bean
     ThreadPoolTaskScheduler taskScheduler() {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(16);   // more than there are jobs; ScheduledJobsIT counts them
+        scheduler.setPoolSize(28);   // more than there are jobs; ScheduledJobsIT counts them
         scheduler.setThreadNamePrefix("job-");
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
         scheduler.setAwaitTerminationSeconds(15);
