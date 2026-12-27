@@ -20,6 +20,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -60,6 +61,7 @@ type Metrics interface {
 // Options configures a Producer. Zero Topic and Capacity take the defaults.
 type Options struct {
 	Brokers  []string // host:port; one that answers is enough to find the others
+	TLS      *tls.Config
 	Log      *slog.Logger
 	Metrics  Metrics
 	Topic    string
@@ -93,7 +95,7 @@ func New(o Options) (*Producer, error) {
 	if o.Capacity <= 0 {
 		o.Capacity = Capacity
 	}
-	client, err := kgo.NewClient(
+	options := []kgo.Opt{
 		kgo.SeedBrokers(o.Brokers...),
 		kgo.ClientID("location-gateway"),
 		// The broker stores LZ4 too (KAFKA_COMPRESSION_TYPE), so it can keep
@@ -101,13 +103,17 @@ func New(o Options) (*Producer, error) {
 		kgo.ProducerBatchCompression(kgo.Lz4Compression()),
 		// Only so that a whole batch is buffered before the first request
 		// leaves; ProduceSync ends the wait.
-		kgo.ProducerLinger(50*time.Millisecond),
+		kgo.ProducerLinger(50 * time.Millisecond),
 		// A broker that vanished without a word is noticed after 10 s, not 20.
-		kgo.DialTimeout(5*time.Second),
-		kgo.ProduceRequestTimeout(5*time.Second),
-		kgo.RequestTimeoutOverhead(5*time.Second),
+		kgo.DialTimeout(5 * time.Second),
+		kgo.ProduceRequestTimeout(5 * time.Second),
+		kgo.RequestTimeoutOverhead(5 * time.Second),
 		kgo.WithLogger(&clientLog{log: o.Log, limit: logging.NewThrottle(logEvery)}),
-	)
+	}
+	if o.TLS != nil {
+		options = append(options, kgo.DialTLSConfig(o.TLS)) // also the login: Kafka knows us by our certificate
+	}
+	client, err := kgo.NewClient(options...)
 	if err != nil {
 		return nil, fmt.Errorf("Kafka client: %w", err)
 	}

@@ -23,6 +23,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,6 +56,8 @@ type Options struct {
 	Metrics http.Handler
 	// GRPC answers core-platform's calls (nil: no gRPC port).
 	GRPC GRPCServer
+	// TLS for the public port: only Envoy may use it. (The gRPC server has its own.)
+	TLS *tls.Config
 }
 
 // GRPCServer is rpc.Server.
@@ -147,6 +150,11 @@ func (s *Server) Listen() error {
 	var err error
 	if s.publicLn, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.WSPort)); err != nil {
 		return fmt.Errorf("public port %d: %w", s.cfg.WSPort, err)
+	}
+	if s.opts.TLS != nil {
+		config := s.opts.TLS.Clone()
+		config.NextProtos = []string{"http/1.1"} // a WebSocket takes the whole connection over, which HTTP/2 has no word for
+		s.publicLn = tls.NewListener(s.publicLn, config)
 	}
 	if s.adminLn, err = net.Listen("tcp", ":"+strconv.Itoa(s.cfg.AdminPort)); err != nil {
 		_ = s.publicLn.Close()

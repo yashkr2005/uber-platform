@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/grpclog"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
@@ -60,6 +62,8 @@ type Tracking interface {
 // Options configures a Server. All fields are required.
 type Options struct {
 	Token    logging.Secret // what callers must present
+	Before   logging.Secret // accepted too while the token is being changed; may be empty
+	TLS      *tls.Config    // who may call at all: core-platform, by its certificate
 	Pod      string         // name of this pod, in every answer
 	Log      *slog.Logger
 	Sockets  Sockets
@@ -72,25 +76,34 @@ type Options struct {
 type Server struct {
 	dispatchv1.UnimplementedLocationGatewayServiceServer
 	opt     Options
-	token   [sha256.Size]byte
+	tokens  [][sha256.Size]byte
 	refused *logging.Throttle
 	grpc    *grpc.Server
 }
 
 // New returns a Server; call Serve.
 func New(o Options) *Server {
-	s := &Server{opt: o, token: sha256.Sum256([]byte(o.Token.Reveal())), refused: logging.NewThrottle(refusedLogEvery)}
-	s.grpc = grpc.NewServer(
+	s := &Server{opt: o, refused: logging.NewThrottle(refusedLogEvery)}
+	for _, token := range []logging.Secret{o.Token, o.Before} {
+		if token != "" {
+			s.tokens = append(s.tokens, sha256.Sum256([]byte(token.Reveal())))
+		}
+	}
+	options := []grpc.ServerOption{
 		grpc.UnaryInterceptor(s.around),
 		grpc.MaxRecvMsgSize(maxRequestBytes),
 		grpc.MaxConcurrentStreams(1000),
-		grpc.ConnectionTimeout(5*time.Second), // for the HTTP/2 handshake
+		grpc.ConnectionTimeout(5 * time.Second), // for the HTTP/2 handshake
 		// Notice a caller that vanished without closing its connection ...
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 10 * time.Second}),
 		// ... and let callers check on us too. By default gRPC treats a ping
 		// more often than every 5 minutes as an attack and hangs up.
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
-	)
+	}
+	if o.TLS != nil {
+		options = append(options, grpc.Creds(credentials.NewTLS(o.TLS)))
+	}
+	s.grpc = grpc.NewServer(options...)
 	dispatchv1.RegisterLocationGatewayServiceServer(s.grpc, s)
 	return s
 }
@@ -169,7 +182,11 @@ func (s *Server) authorized(ctx context.Context) bool {
 	}
 	token, ok := strings.CutPrefix(values[0], "Bearer ")
 	got := sha256.Sum256([]byte(token))
-	return ok && subtle.ConstantTimeCompare(got[:], s.token[:]) == 1
+	known := 0
+	for _, token := range s.tokens {
+		known |= subtle.ConstantTimeCompare(got[:], token[:])
+	}
+	return ok && known == 1
 }
 
 // PushRideOffer shows an offer card to a driver.

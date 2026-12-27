@@ -24,6 +24,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/httpx"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
@@ -989,7 +990,7 @@ func TestMemoryPerIdleSocket(t *testing.T) {
 func withRegistry(t *testing.T, o *Options) *redis.Client {
 	t.Helper()
 	mini := miniredis.RunT(t)
-	rdb := registry.NewClient(mini.Addr())
+	rdb := registry.NewClient(identity.Redis{Addr: mini.Addr()})
 	t.Cleanup(func() { rdb.Close() })
 	o.Registry = registry.New(rdb, registry.Options{Pod: "10.0.4.18:9090", Log: o.Log})
 	return rdb
@@ -1167,7 +1168,7 @@ func TestASilentRedisDelaysTheFirstAckByAtMostHalfASecond(t *testing.T) {
 		}
 	})
 	e := setup(t, func(o *Options) {
-		rdb := registry.NewClient(ln.Addr().String())
+		rdb := registry.NewClient(identity.Redis{Addr: ln.Addr().String()})
 		t.Cleanup(func() { rdb.Close() })
 		o.Registry = registry.New(rdb, registry.Options{Pod: "10.0.4.18:9090", Log: o.Log})
 	})

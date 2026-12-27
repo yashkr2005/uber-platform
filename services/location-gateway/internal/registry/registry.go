@@ -52,6 +52,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/redis/go-redis/v9/maintnotifications"
 
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
@@ -76,8 +77,6 @@ func Key(userID string) string { return "ws:conn:{" + userID + "}" }
 // same hash tag as Key: one script reads both.
 func generationKey(userID string) string { return "auth:gen:{" + userID + "}" }
 
-func keys(userID string) []string { return []string{Key(userID), generationKey(userID)} }
-
 // Pod returns the pod's address from the value of an entry.
 func Pod(value string) string {
 	pod, _, _ := strings.Cut(value, " ")
@@ -94,12 +93,14 @@ const (
 )
 
 var (
-	// claim: KEYS[1] the entry, KEYS[2] the generation of logins that goes on.
-	// ARGV[1] our value, ARGV[2] TTL in ms, ARGV[3] our claim time, ARGV[4] our
-	// generation. An entry not in the three-field form counts as older.
+	// claim: KEYS[1] the entry. ARGV[1] our value, ARGV[2] TTL in ms, ARGV[3] our
+	// claim time, ARGV[4] our generation, ARGV[5] the key with the generation of
+	// logins that goes on. That one is not among the KEYS: Redis takes it that a
+	// script writes all of those, and our login may only read this one. Both have
+	// the same hash tag. An entry not in the three-field form counts as older.
 	claimScript = redis.NewScript(`
 local current = redis.call('GET', KEYS[1])
-local generation = tonumber(redis.call('GET', KEYS[2]) or '0')
+local generation = tonumber(redis.call('GET', ARGV[5]) or '0')
 if generation and generation > tonumber(ARGV[4]) then
   if current == ARGV[1] then
     redis.call('DEL', KEYS[1])
@@ -134,9 +135,12 @@ return 0`)
 // NewClient returns a Redis client tuned for the socket path: short
 // timeouts and no automatic retries (the next renewal is the retry), so a
 // slow Redis costs a socket at most callTimeout.
-func NewClient(addr string) *redis.Client {
+func NewClient(login identity.Redis) *redis.Client {
 	return redis.NewClient(&redis.Options{
-		Addr:                  addr,
+		Addr:                  login.Addr,
+		Username:              login.User,
+		Password:              login.Password.Reveal(),
+		TLSConfig:             login.TLS,
 		DialTimeout:           time.Second,
 		ReadTimeout:           callTimeout,
 		WriteTimeout:          callTimeout,
@@ -237,8 +241,8 @@ func New(rdb *redis.Client, o Options) *Registry {
 
 func (r *Registry) value(e entry) string { return fmt.Sprintf("%s %s %d", r.pod, e.connID, e.stamp) }
 
-func (r *Registry) claimArgs(e entry) []any {
-	return []any{r.value(e), r.ttl.Milliseconds(), e.stamp, e.generation}
+func (r *Registry) claimArgs(userID string, e entry) []any {
+	return []any{r.value(e), r.ttl.Milliseconds(), e.stamp, e.generation, generationKey(userID)}
 }
 
 // Claim records connID on this pod as the user's socket, opened with a token
@@ -258,7 +262,7 @@ func (r *Registry) Claim(userID, connID string, generation int64, lost func(Loss
 
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
-	n, err := claimScript.Run(ctx, r.rdb, keys(userID), r.claimArgs(mine)...).Int()
+	n, err := claimScript.Run(ctx, r.rdb, []string{Key(userID)}, r.claimArgs(userID, mine)...).Int()
 	switch {
 	case err != nil:
 		r.warn("write", err) // written at the next renewal
@@ -392,7 +396,7 @@ func (r *Registry) RenewAll(ctx context.Context) {
 		batchCtx, cancel := context.WithTimeout(ctx, 4*callTimeout)
 		cmds, _ := r.rdb.Pipelined(batchCtx, func(p redis.Pipeliner) error {
 			for _, c := range batch {
-				claimScript.EvalSha(batchCtx, p, keys(c.userID), r.claimArgs(c.entry)...)
+				claimScript.EvalSha(batchCtx, p, []string{Key(c.userID)}, r.claimArgs(c.userID, c.entry)...)
 			}
 			return nil
 		})

@@ -66,15 +66,18 @@ func (e ImpossibleMove) Error() string {
 // position is in Redis, not in the socket's memory. The clock is Redis' own,
 // the same for all pods.
 //
-//	KEYS  1 driver:loc   2 driver:last   3 the new cell   4 driver:online
+//	KEYS  1 driver:loc   2 driver:last   3 the new cell
 //	ARGV  1 driver ID    2 lat   3 lng   4 new cell   5 prefix of cell keys
 //	      6 TTL (ms)     7 memory (ms)   8 max speed (m/s)   9 most spare metres
-//	      10... more fields for driver:loc: name, value, name, value
+//	      10 driver:online   11... more fields for driver:loc: name, value, name, value
+//
+// driver:online is not among the KEYS: Redis takes it that a script writes all of those,
+// and our login may only read this one. Its hash tag puts it into the slot of the others.
 //
 // Returns {1, time of storing in unix ms} when stored, {0, metres, allowed metres} when impossible,
 // {2} when the driver is not online.
 var moveScript = redis.NewScript(`
-if redis.call('EXISTS', KEYS[4]) == 0 then
+if redis.call('EXISTS', ARGV[10]) == 0 then
   return {2}
 end
 local time = redis.call('TIME')
@@ -106,7 +109,7 @@ end
 
 redis.call('DEL', KEYS[1])
 redis.call('HSET', KEYS[1], 'lat', ARGV[2], 'lng', ARGV[3], 'h3', ARGV[4],
-  'seen_ms', string.format('%.0f', now), unpack(ARGV, 10))
+  'seen_ms', string.format('%.0f', now), unpack(ARGV, 11))
 redis.call('PEXPIRE', KEYS[1], ARGV[6])
 
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', string.format('%.0f', now))
@@ -159,9 +162,9 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 		return err
 	}
 	prefix := cellPrefix(p.CityID)
-	args := make([]any, 0, 15)
+	args := make([]any, 0, 16)
 	args = append(args, p.DriverID, decimal(p.Lat, 6), decimal(p.Lng, 6), cell, prefix,
-		s.ttl.Milliseconds(), s.memory.Milliseconds(), decimal(MaxSpeedKmh/3.6, 3), SpareMetres)
+		s.ttl.Milliseconds(), s.memory.Milliseconds(), decimal(MaxSpeedKmh/3.6, 3), SpareMetres, OnlineKey(p.CityID, p.DriverID))
 	for _, f := range [...]struct {
 		name  string
 		value *float64
@@ -175,7 +178,7 @@ func (s *Store) Publish(ctx context.Context, p Ping) error {
 	defer cancel()
 	start := time.Now()
 	res, err := moveScript.Run(ctx, s.rdb,
-		[]string{locKey(p.CityID, p.DriverID), lastKey(p.CityID, p.DriverID), prefix + cell, OnlineKey(p.CityID, p.DriverID)},
+		[]string{locKey(p.CityID, p.DriverID), lastKey(p.CityID, p.DriverID), prefix + cell},
 		args...).Int64Slice()
 	s.observe(time.Since(start))
 	switch {

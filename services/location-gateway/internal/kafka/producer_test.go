@@ -20,6 +20,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 )
 
@@ -62,7 +63,7 @@ func (e *env) startFake(opts ...kfake.Opt) {
 
 func (e *env) realTopic() {
 	e.t.Helper()
-	cl, err := kgo.NewClient(kgo.SeedBrokers(e.brokers...))
+	cl, err := kgo.NewClient(kgo.SeedBrokers(e.brokers...), kgo.DialTLSConfig(identitytest.Kafka(e.t)))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -98,7 +99,7 @@ func (e *env) needsFake() {
 
 func (e *env) producer(tune func(*Options)) *Producer {
 	e.t.Helper()
-	o := Options{Brokers: e.brokers, Topic: e.topic, Metrics: e.counts, Log: slog.New(slog.NewJSONHandler(e.logs, nil))}
+	o := Options{Brokers: e.brokers, TLS: identitytest.Kafka(e.t), Topic: e.topic, Metrics: e.counts, Log: slog.New(slog.NewJSONHandler(e.logs, nil))}
 	if tune != nil {
 		tune(&o)
 	}
@@ -127,8 +128,11 @@ func (e *env) freeze() (thaw func()) {
 // read returns the first n records in the topic, or what is there after 10 s.
 func (e *env) read(n int) []*kgo.Record {
 	e.t.Helper()
-	cl, err := kgo.NewClient(kgo.SeedBrokers(e.brokers...), kgo.ConsumeTopics(e.topic),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	options := []kgo.Opt{kgo.SeedBrokers(e.brokers...), kgo.ConsumeTopics(e.topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart())}
+	if config := identitytest.Kafka(e.t); config != nil {
+		options = append(options, kgo.DialTLSConfig(config))
+	}
+	cl, err := kgo.NewClient(options...)
 	if err != nil {
 		e.t.Fatal(err)
 	}

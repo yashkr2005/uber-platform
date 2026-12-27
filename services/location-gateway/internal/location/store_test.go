@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +17,9 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/uber/h3-go/v4"
+
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 )
 
 // Tests run against an in-memory Redis (miniredis), or against a real one
@@ -26,6 +28,7 @@ import (
 
 type env struct {
 	*Store
+	rdb  *redis.Client // the test's own view; the store has the gateway's login, with its few rights
 	t    *testing.T
 	mini *miniredis.Miniredis
 	city string
@@ -36,22 +39,29 @@ type env struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t}
-	addr := os.Getenv("REDIS_TEST_ADDR")
-	if addr == "" {
+	gateway, admin, _, real := identitytest.Stack(t)
+	if !real {
 		e.mini = miniredis.RunT(t)
-		addr = e.mini.Addr()
+		gateway = identity.Redis{Addr: e.mini.Addr()}
+		admin = gateway
 	}
+	e.rdb = client(admin)
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	e.city = "TEST_" + strings.ToUpper(hex.EncodeToString(b))
-	e.Store = NewStore(redis.NewClient(&redis.Options{Addr: addr}), nil, func(p Position) { e.accepted = append(e.accepted, p) })
+	e.Store = NewStore(client(gateway), nil, func(p Position) { e.accepted = append(e.accepted, p) })
 	t.Cleanup(func() {
 		if keys := e.keys(); len(keys) > 0 {
 			e.rdb.Del(context.Background(), keys...)
 		}
 		e.rdb.Close()
+		e.Store.rdb.Close()
 	})
 	return e
+}
+
+func client(login identity.Redis) *redis.Client {
+	return redis.NewClient(&redis.Options{Addr: login.Addr, Username: login.User, Password: login.Password.Reveal(), TLSConfig: login.TLS})
 }
 
 func (e *env) keys() []string {
@@ -390,8 +400,8 @@ func TestATeleportIsRefusedAndChangesNothing(t *testing.T) {
 func TestReconnectingDoesNotResetTheCheck(t *testing.T) {
 	e := setup(t)
 	e.accept("d1", lat0, lng0)
-	otherPod := &env{Store: NewStore(redis.NewClient(e.rdb.Options()), nil, nil), t: t, city: e.city}
-	defer otherPod.rdb.Close()
+	otherPod := &env{Store: NewStore(redis.NewClient(e.Store.rdb.Options()), nil, nil), rdb: e.rdb, t: t, city: e.city}
+	defer otherPod.Store.rdb.Close()
 	otherPod.refuse("d1", 19.0760, 72.8777)
 }
 

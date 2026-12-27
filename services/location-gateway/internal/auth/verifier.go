@@ -15,6 +15,7 @@ package auth
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,7 @@ type Claims struct {
 // Config names the key source and the values tokens must carry.
 type Config struct {
 	JWKSURL  string
+	TLS      *tls.Config // for the connection to JWKSURL
 	Issuer   string
 	Audience string
 	// RefreshEvery: keys are fetched again this often (Envoy: 5 minutes).
@@ -91,6 +93,13 @@ type Verifier struct {
 	fetches   atomic.Int64 // attempts, for tests and logs
 }
 
+// transport is Go's own with our certificates.
+func transport(config *tls.Config) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = config
+	return t
+}
+
 // NewVerifier returns a Verifier with no keys yet: run Run (or Refresh) to load them.
 func NewVerifier(cfg Config, log *slog.Logger) *Verifier {
 	if cfg.RefreshEvery <= 0 {
@@ -103,7 +112,7 @@ func NewVerifier(cfg Config, log *slog.Logger) *Verifier {
 		cfg:    cfg,
 		log:    log,
 		born:   time.Now(),
-		client: &http.Client{Timeout: fetchTimeout},
+		client: &http.Client{Timeout: fetchTimeout, Transport: transport(cfg.TLS)},
 		parser: jwt.NewParser(
 			jwt.WithValidMethods([]string{"RS256"}), // no "none", no HS256 with the public key
 			jwt.WithIssuer(cfg.Issuer),

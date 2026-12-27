@@ -57,8 +57,16 @@ type Config struct {
 	// has to be empty within ShutdownTimeout.
 	ReconnectsPerSec int
 
-	// RedisAddr is the Redis holding the socket registry (host:port).
-	RedisAddr string
+	// TLSDir holds the gateway's certificate and key and the certificate of our
+	// authority (tls.crt, tls.key, ca.crt). Every connection inside the network
+	// is encrypted with them; there is no setting to do without.
+	TLSDir string
+
+	// RedisAddr is the Redis holding the socket registry (host:port), and the
+	// login there. Its rights: infra/redis/users.acl.
+	RedisAddr     string
+	RedisUser     string
+	RedisPassword logging.Secret
 	// KafkaBrokers are the brokers to ask first (host:port, comma-separated);
 	// they name all the others.
 	KafkaBrokers []string
@@ -67,6 +75,9 @@ type Config struct {
 	GRPCPort int
 	// GRPCToken is the secret core-platform presents on every call.
 	GRPCToken logging.Secret
+	// GRPCTokenBefore is accepted too while the token is being changed: first
+	// the gateways learn the new one, then core-platform uses it.
+	GRPCTokenBefore logging.Secret
 	// AdvertiseAddr is where other services reach GRPCPort on this pod
 	// (host:port), written into the socket registry.
 	// In Kubernetes: GRPC_ADVERTISE_ADDR=$(POD_IP):9090.
@@ -92,15 +103,19 @@ func Load(getenv func(string) string) (Config, error) {
 		LogLevel:         r.level("LOG_LEVEL", slog.LevelInfo),
 		DrainDelay:       r.duration("DRAIN_DELAY", 5*time.Second, 0, time.Minute),
 		ShutdownTimeout:  r.duration("SHUTDOWN_TIMEOUT", 30*time.Second, time.Second, 10*time.Minute),
-		JWKSURL:          r.url("JWKS_URL", "http://core-platform:8080/.well-known/jwks.json"),
+		JWKSURL:          r.url("JWKS_URL", "https://core-platform:8080/.well-known/jwks.json"),
 		JWTIssuer:        r.str("JWT_ISSUER", "uber-platform"),
 		JWTAudience:      r.str("JWT_AUDIENCE", "uber-apps"),
 		MaxConnections:   r.number("WS_MAX_CONNECTIONS", 20000, 1, 1_000_000),
 		ReconnectsPerSec: r.number("WS_RECONNECTS_PER_SECOND", 1000, 1, 100_000),
+		TLSDir:           r.str("TLS_DIR", "/tls"),
 		RedisAddr:        r.hostPort("REDIS_ADDR", "redis:6379"),
+		RedisUser:        r.str("REDIS_USER", "gateway"),
+		RedisPassword:    r.secret("REDIS_PASSWORD"),
 		KafkaBrokers:     r.hostPorts("KAFKA_BROKERS", "kafka:29092"),
 		GRPCPort:         r.port("GRPC_PORT", 9090),
 		GRPCToken:        r.secret("GATEWAY_GRPC_TOKEN"),
+		GRPCTokenBefore:  r.optionalSecret("GATEWAY_GRPC_TOKEN_BEFORE"),
 		AdvertiseAddr:    r.hostPort("GRPC_ADVERTISE_ADDR", net.JoinHostPort(hostname(), "9090")),
 		RegistryTTL:      r.duration("WS_REGISTRY_TTL", time.Minute, 3*time.Second, 10*time.Minute),
 		TracesAddr:       r.hostPort("OTLP_TRACES_ADDR", ""),
@@ -158,6 +173,13 @@ func (r *reader) secret(key string) logging.Secret {
 
 const minSecretLength = 32
 
+func (r *reader) optionalSecret(key string) logging.Secret {
+	if strings.TrimSpace(r.getenv(key)) == "" {
+		return ""
+	}
+	return r.secret(key)
+}
+
 // port accepts 0 (any free port, used by tests) to 65535.
 func (r *reader) port(key string, fallback int) int {
 	v := strings.TrimSpace(r.getenv(key))
@@ -185,15 +207,16 @@ func (r *reader) number(key string, fallback, minimum, maximum int) int {
 	return n
 }
 
-// url accepts only absolute http(s) URLs.
+// url accepts only absolute https URLs: over plain http, anybody in between
+// could hand us keys of their own and sign tokens for every user.
 func (r *reader) url(key, fallback string) string {
 	v := strings.TrimSpace(r.getenv(key))
 	if v == "" {
 		return fallback
 	}
 	u, err := url.Parse(v)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		r.fail("%s=%q must be an http:// or https:// URL", key, v)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		r.fail("%s=%q must be an https:// URL", key, v)
 		return fallback
 	}
 	return v

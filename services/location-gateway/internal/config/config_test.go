@@ -12,10 +12,10 @@ import (
 
 const token = "0123456789abcdef0123456789abcdef"
 
-// env is an environment with these values, and the token the gateway needs.
+// env is an environment with these values, and the two secrets the gateway needs.
 func env(values map[string]string) func(string) string {
 	return func(key string) string {
-		if v, set := values[key]; set || key != "GATEWAY_GRPC_TOKEN" {
+		if v, set := values[key]; set || (key != "GATEWAY_GRPC_TOKEN" && key != "REDIS_PASSWORD") {
 			return v
 		}
 		return token
@@ -30,8 +30,9 @@ func TestDefaults(t *testing.T) {
 	want := Config{
 		ServiceName: "location-gateway", PodName: "gw-1", WSPort: 8090, AdminPort: 8091,
 		LogLevel: slog.LevelInfo, DrainDelay: 5 * time.Second, ShutdownTimeout: 30 * time.Second,
-		JWKSURL: "http://core-platform:8080/.well-known/jwks.json", JWTIssuer: "uber-platform",
+		JWKSURL: "https://core-platform:8080/.well-known/jwks.json", JWTIssuer: "uber-platform",
 		JWTAudience: "uber-apps", MaxConnections: 20000, ReconnectsPerSec: 1000,
+		TLSDir: "/tls", RedisUser: "gateway", RedisPassword: token,
 		RedisAddr: "redis:6379", KafkaBrokers: []string{"kafka:29092"}, RegistryTTL: time.Minute,
 		GRPCPort: 9090, GRPCToken: token, AdvertiseAddr: net.JoinHostPort(hostname(), "9090"),
 	}
@@ -57,6 +58,7 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		"JWKS_URL": "https://auth.example/jwks", "JWT_ISSUER": "iss", "JWT_AUDIENCE": "aud", "WS_MAX_CONNECTIONS": "500", "WS_RECONNECTS_PER_SECOND": "50",
 		"REDIS_ADDR": "10.0.0.5:6380", "GRPC_ADVERTISE_ADDR": "10.0.4.18:9090", "WS_REGISTRY_TTL": "30s",
 		"KAFKA_BROKERS": "k1:9092, k2:9093", "GRPC_PORT": "9091", "GATEWAY_GRPC_TOKEN": strings.Repeat("k", 32), "OTLP_TRACES_ADDR": "jaeger:4317",
+		"TLS_DIR": "/etc/tls", "REDIS_USER": "gw", "REDIS_PASSWORD": strings.Repeat("r", 32), "GATEWAY_GRPC_TOKEN_BEFORE": strings.Repeat("b", 32),
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +68,9 @@ func TestEveryValueCanBeSet(t *testing.T) {
 		cfg.JWTIssuer != "iss" || cfg.JWTAudience != "aud" || cfg.MaxConnections != 500 || cfg.ReconnectsPerSec != 50 ||
 		cfg.RedisAddr != "10.0.0.5:6380" || cfg.AdvertiseAddr != "10.0.4.18:9090" || cfg.RegistryTTL != 30*time.Second ||
 		cfg.GRPCPort != 9091 || cfg.GRPCToken.Reveal() != strings.Repeat("k", 32) ||
-		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) || cfg.TracesAddr != "jaeger:4317" {
+		!slices.Equal(cfg.KafkaBrokers, []string{"k1:9092", "k2:9093"}) || cfg.TracesAddr != "jaeger:4317" ||
+		cfg.TLSDir != "/etc/tls" || cfg.RedisUser != "gw" || cfg.RedisPassword.Reveal() != strings.Repeat("r", 32) ||
+		cfg.GRPCTokenBefore.Reveal() != strings.Repeat("b", 32) {
 		t.Fatalf("got %+v", cfg)
 	}
 }
@@ -101,6 +105,10 @@ func TestOutOfRangeValuesAreRefused(t *testing.T) {
 		"gRPC on the WS port":     {"GRPC_PORT": "8090"},
 		"no gRPC token":           {"GATEWAY_GRPC_TOKEN": ""},
 		"gRPC token too short":    {"GATEWAY_GRPC_TOKEN": token[1:]},
+		"old token too short":     {"GATEWAY_GRPC_TOKEN_BEFORE": token[1:]},
+		"no Redis password":       {"REDIS_PASSWORD": ""},
+		"short Redis password":    {"REDIS_PASSWORD": "uber_local"},
+		"JWKS without encryption": {"JWKS_URL": "http://core-platform:8080/api/v1/auth/jwks"},
 		"JWKS not a URL":          {"JWKS_URL": "core-platform/jwks"},
 		"JWKS over ftp":           {"JWKS_URL": "ftp://core-platform/jwks"},
 		"no socket allowed":       {"WS_MAX_CONNECTIONS": "0"},

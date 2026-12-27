@@ -128,16 +128,15 @@ func (e *env) counted() string {
 	return strings.Join(e.results, " ")
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T, change ...func(*Options)) *env {
 	t.Helper()
 	e := &env{sockets: &fakeSockets{}, tracking: &fakeTracking{}, logs: &syncBuffer{}, spans: tracetest.NewInMemoryExporter(), served: make(chan error, 1)}
 	e.tracer = tracing.To(e.spans, "gw", "gw-1")
-	e.srv = New(Options{Token: token, Pod: "gw-1", Log: logging.New(e.logs, "gw", "gw-1", slog.LevelDebug),
-		Sockets: e.sockets, Tracking: e.tracking, Tracer: e.tracer, Count: func(method, result string) {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			e.results = append(e.results, method+"="+result)
-		}})
+	o := options(e)
+	for _, c := range change {
+		c(&o)
+	}
+	e.srv = New(o)
 	ln := bufconn.Listen(1 << 20)
 	go func() { e.served <- e.srv.Serve(ln) }()
 	conn, err := grpc.NewClient("passthrough:///gw", grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -155,6 +154,15 @@ func authed(t *testing.T, d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
+}
+
+func options(e *env) Options {
+	return Options{Token: token, Pod: "gw-1", Log: logging.New(e.logs, "gw", "gw-1", slog.LevelDebug),
+		Sockets: e.sockets, Tracking: e.tracking, Tracer: e.tracer, Count: func(method, result string) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.results = append(e.results, method+"="+result)
+		}}
 }
 
 func anOffer(expires time.Time) *dispatchv1.PushRideOfferRequest {
@@ -323,6 +331,29 @@ func TestWhatBecomesOfAnOffer(t *testing.T) {
 				t.Fatalf("counted %s", e.counted())
 			}
 		})
+	}
+}
+
+// How the token is changed without a refused call: the gateways first take both, then
+// core-platform uses the new one, then the old one goes.
+func TestWhileTheTokenIsChangedBothAreAccepted(t *testing.T) {
+	const next = "fedcba9876543210fedcba9876543210"
+	call := func(e *env, token string) codes.Code {
+		ctx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+token)
+		_, err := e.client.EndSession(ctx, &dispatchv1.EndSessionRequest{UserId: driver, Generation: 1})
+		return status.Code(err)
+	}
+	during := setup(t, func(o *Options) { o.Token, o.Before = next, token })
+	after := setup(t, func(o *Options) { o.Token = next })
+	if a, b := call(during, token), call(during, next); a != codes.OK || b != codes.OK {
+		t.Errorf("during the change: old %v, new %v", a, b)
+	}
+	if a, b := call(after, token), call(after, next); a != codes.Unauthenticated || b != codes.OK {
+		t.Errorf("after it: old %v, new %v", a, b)
+	}
+	// "No second token" must not mean "an empty one".
+	if got := call(after, ""); got != codes.Unauthenticated {
+		t.Errorf("an empty token: %v", got)
 	}
 }
 

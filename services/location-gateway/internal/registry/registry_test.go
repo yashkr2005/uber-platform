@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +18,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
 )
 
@@ -26,34 +27,42 @@ import (
 // when REDIS_TEST_ADDR is set (make gateway-it, on the stack's Redis).
 
 type env struct {
-	t    *testing.T
-	addr string
-	mini *miniredis.Miniredis
-	rdb  *redis.Client // the test's own view of Redis
-	logs *syncBuffer
+	t     *testing.T
+	login identity.Redis // the gateway's own, with its few rights
+	mini  *miniredis.Miniredis
+	rdb   *redis.Client // the test's own view of Redis
+	logs  *syncBuffer
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, logs: &syncBuffer{}}
-	if addr := os.Getenv("REDIS_TEST_ADDR"); addr != "" {
-		e.addr = addr
-	} else {
+	gateway, admin, _, real := identitytest.Stack(t)
+	if !real {
 		e.mini = miniredis.RunT(t)
-		e.addr = e.mini.Addr()
+		gateway = identity.Redis{Addr: e.mini.Addr()}
+		admin = gateway
 	}
-	e.rdb = NewClient(e.addr)
+	e.login = gateway
+	e.rdb = NewClient(admin)
 	t.Cleanup(func() { e.rdb.Close() })
 	return e
 }
 
 // registry returns a Registry for one "pod", with a short TTL so tests can
 // watch entries expire.
-func (e *env) registry(pod, addr string, ttl time.Duration) *Registry {
-	rdb := NewClient(addr)
+func (e *env) registry(pod string, login identity.Redis, ttl time.Duration) *Registry {
+	rdb := NewClient(login)
 	e.t.Cleanup(func() { rdb.Close() })
 	log := slog.New(slog.NewJSONHandler(e.logs, nil))
 	return New(rdb, Options{Pod: pod, Log: log, TTL: ttl, RenewEvery: ttl / 3})
+}
+
+// at is the same login at another address: a proxy in front of Redis.
+func (e *env) at(addr string) identity.Redis {
+	login := e.login
+	login.Addr = addr
+	return login
 }
 
 // user returns a fresh user ID; on a real Redis its key is deleted afterwards.
@@ -120,7 +129,7 @@ func TestAClaimNamesThePodAndTheConnectionAndExpires(t *testing.T) {
 	if Key("u1") != "ws:conn:{u1}" {
 		t.Fatalf("key %q: the user ID must be the Redis Cluster hash tag", Key("u1"))
 	}
-	r := e.registry("10.0.4.18:9090", e.addr, 600*time.Millisecond)
+	r := e.registry("10.0.4.18:9090", e.login, 600*time.Millisecond)
 	u := e.user()
 	before := time.Now().UnixMilli()
 	r.Claim(u, "c1", 0, never)
@@ -144,7 +153,7 @@ func TestAClaimNamesThePodAndTheConnectionAndExpires(t *testing.T) {
 
 func TestRenewalKeepsEntriesAlive(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, 600*time.Millisecond)
+	r := e.registry("pod-a:9090", e.login, 600*time.Millisecond)
 	u := e.user()
 	r.Claim(u, "c1", 0, never)
 	for i := 0; i < 3; i++ { // 3 x 400 ms: twice the TTL
@@ -178,7 +187,7 @@ func TestRenewalRunsThreeTimesPerTTL(t *testing.T) {
 // Run renews on its own, every third of the TTL, and stops with its context.
 func TestRunRenewsUntilStopped(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, 600*time.Millisecond) // renews every 200 ms
+	r := e.registry("pod-a:9090", e.login, 600*time.Millisecond) // renews every 200 ms
 	u := e.user()
 	r.Claim(u, "c1", 0, never)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -209,7 +218,7 @@ func TestRunRenewsUntilStopped(t *testing.T) {
 // Redis restarted, or the entry expired while Redis was unreachable.
 func TestALostEntryIsWrittenBackAtTheNextRenewal(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	u := e.user()
 	r.Claim(u, "c1", 0, never)
 	e.rdb.Del(context.Background(), Key(u))
@@ -223,7 +232,7 @@ func TestALostEntryIsWrittenBackAtTheNextRenewal(t *testing.T) {
 // later, no offer reached a driver.
 func TestARestartOfRedisIsNoticedLongBeforeTheNextRenewal(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, 30*time.Second) // renews every 10 s, looks every second
+	r := e.registry("pod-a:9090", e.login, 30*time.Second) // renews every 10 s, looks every second
 	u := e.user()
 	r.Claim(u, "c1", 0, never)
 	r.RenewAll(context.Background())
@@ -251,8 +260,8 @@ func TestARestartOfRedisIsNoticedLongBeforeTheNextRenewal(t *testing.T) {
 // old socket on pod A was not yet closed.
 func TestANewerSocketOnAnotherPodClosesTheOlderAtTheNextRenewal(t *testing.T) {
 	e := newEnv(t)
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", e.addr, time.Minute)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.login, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
 	podA.Claim(u, "old", 0, func(Loss) { replaced.Add(1) })
@@ -281,8 +290,8 @@ func TestANewerSocketOnAnotherPodClosesTheOlderAtTheNextRenewal(t *testing.T) {
 // renewal noticed the newer socket on pod B: its cleanup must leave B's entry.
 func TestTheOlderSocketEndingDoesNotDeleteTheNewerEntry(t *testing.T) {
 	e := newEnv(t)
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", e.addr, time.Minute)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.login, time.Minute)
 	u := e.user()
 	podA.Claim(u, "old", 0, never)
 	podB.Claim(u, "new", 0, never)
@@ -296,7 +305,7 @@ func TestTheOlderSocketEndingDoesNotDeleteTheNewerEntry(t *testing.T) {
 // claim gets the later claim time, so it wins and exactly one socket stays.
 func TestClaimTimesOnOnePodAlwaysIncrease(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	at := time.Now()
 	r.now = func() time.Time { return at } // the clock does not move between the two
 	u := e.user()
@@ -310,7 +319,7 @@ func TestClaimTimesOnOnePodAlwaysIncrease(t *testing.T) {
 
 func TestANewerSocketOnThisPodClosesTheOlderAtOnce(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
 	r.Claim(u, "c1", 0, func(Loss) { replaced.Add(1) })
@@ -331,9 +340,9 @@ func TestANewerSocketOnThisPodClosesTheOlderAtOnce(t *testing.T) {
 // socket at its renewal: B takes the entry over, and A closes its socket.
 func TestANewerSocketWhoseFirstWriteFailedStillWins(t *testing.T) {
 	e := newEnv(t)
-	p := newProxy(t, e.addr)
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", p.addr(), time.Minute)
+	p := newProxy(t, e.login.Addr)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.at(p.addr()), time.Minute)
 	u := e.user()
 	var oldReplaced, newReplaced atomic.Int32
 	podA.Claim(u, "old", 0, func(Loss) { oldReplaced.Add(1) })
@@ -357,8 +366,8 @@ func TestANewerSocketWhoseFirstWriteFailedStillWins(t *testing.T) {
 // renewal came first: it writes the old entry back, the new pod takes over.
 func TestAnOldSocketWrittenBackAfterARedisRestartDoesNotWin(t *testing.T) {
 	e := newEnv(t)
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", e.addr, time.Minute)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.login, time.Minute)
 	u := e.user()
 	var oldReplaced, newReplaced atomic.Int32
 	podA.Claim(u, "old", 0, func(Loss) { oldReplaced.Add(1) })
@@ -377,8 +386,8 @@ func TestAnOldSocketWrittenBackAfterARedisRestartDoesNotWin(t *testing.T) {
 // Redis call was slow) must not overwrite the newer socket: it is closed.
 func TestALateWriteOfAnOlderClaimLosesAtOnce(t *testing.T) {
 	e := newEnv(t)
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", e.addr, time.Minute)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.login, time.Minute)
 	podA.now = func() time.Time { return time.Now().Add(-2 * time.Second) }
 	u := e.user()
 	var oldReplaced atomic.Int32
@@ -394,8 +403,8 @@ func TestALateWriteOfAnOlderClaimLosesAtOnce(t *testing.T) {
 func TestEqualClaimTimesHaveOneWinner(t *testing.T) {
 	e := newEnv(t)
 	at := time.Now()
-	podA := e.registry("pod-a:9090", e.addr, time.Minute)
-	podB := e.registry("pod-b:9090", e.addr, time.Minute)
+	podA := e.registry("pod-a:9090", e.login, time.Minute)
+	podB := e.registry("pod-b:9090", e.login, time.Minute)
 	podA.now = func() time.Time { return at }
 	podB.now = func() time.Time { return at }
 	u := e.user()
@@ -413,7 +422,7 @@ func TestEqualClaimTimesHaveOneWinner(t *testing.T) {
 // An entry in another form (not three fields) counts as older.
 func TestAnEntryInAnotherFormIsTakenOver(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	u := e.user()
 	e.rdb.Set(context.Background(), Key(u), "pod-z:9090 9999999999999999", time.Minute)
 	r.Claim(u, "c1", 0, never)
@@ -428,7 +437,7 @@ func TestAnEntryInAnotherFormIsTakenOver(t *testing.T) {
 // behind (dispatch would see the driver online for a whole TTL).
 func TestARenewalDoesNotBringBackASocketThatEndedMeanwhile(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	u := e.user()
 	r.Claim(u, "c1", 0, never)
 	r.afterSnapshot = func() { r.Release(u, "c1") } // ends between snapshot and write
@@ -442,7 +451,7 @@ func TestARenewalDoesNotBringBackASocketThatEndedMeanwhile(t *testing.T) {
 // once (by the newer Claim), not again by the renewal, and the newer entry stays.
 func TestARenewalDoesNotReplaceASocketTwice(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	u := e.user()
 	var replaced atomic.Int32
 	r.Claim(u, "c1", 0, func(Loss) { replaced.Add(1) })
@@ -460,7 +469,7 @@ func TestARenewalDoesNotReplaceASocketTwice(t *testing.T) {
 func TestASlowRedisCostsASocketAtMostHalfASecond(t *testing.T) {
 	e := newEnv(t)
 	hole := blackHole(t)
-	r := e.registry("pod-a:9090", hole, time.Minute)
+	r := e.registry("pod-a:9090", e.at(hole), time.Minute)
 
 	u := e.user()
 	for _, op := range []struct {
@@ -491,8 +500,8 @@ func TestASlowRedisCostsASocketAtMostHalfASecond(t *testing.T) {
 
 func TestEntriesComeBackWhenRedisDoes(t *testing.T) {
 	e := newEnv(t)
-	p := newProxy(t, e.addr)
-	r := e.registry("pod-a:9090", p.addr(), time.Minute)
+	p := newProxy(t, e.login.Addr)
+	r := e.registry("pod-a:9090", e.at(p.addr()), time.Minute)
 
 	p.cut() // Redis unreachable: sockets still open, entries are not written
 	users := []string{e.user(), e.user(), e.user()}
@@ -543,7 +552,7 @@ func TestGoRedisMessagesAreJSONAndThrottled(t *testing.T) {
 // longer than the time limit when the machine is busy.)
 func TestRenewalCoversEveryEntryAcrossBatches(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a:9090", e.addr, time.Minute)
+	r := e.registry("pod-a:9090", e.login, time.Minute)
 	r.batch = 50
 	users := make([]string, 121)
 	for i := range users {
@@ -575,7 +584,7 @@ func TestRenewalCoversEveryEntryAcrossBatches(t *testing.T) {
 //   - 500 ms read/write timeouts besides the context deadline: either alone
 //     bounds a call, so a slip in one does not hang sockets.
 func TestTheClientIsTunedForTheSocketPath(t *testing.T) {
-	rdb := NewClient("127.0.0.1:1")
+	rdb := NewClient(identity.Redis{Addr: "127.0.0.1:1"})
 	defer rdb.Close()
 	o := rdb.Options()
 	if o.MaxRetries != 0 || o.DialerRetries != 1 || o.ReadTimeout != callTimeout || o.WriteTimeout != callTimeout ||
@@ -688,7 +697,7 @@ func (p *proxy) restore() {
 // newer login stays.
 func TestASocketOfAnEndedLoginIsClosed(t *testing.T) {
 	e := newEnv(t)
-	r := e.registry("pod-a", e.addr, time.Minute)
+	r := e.registry("pod-a", e.login, time.Minute)
 	ctx := context.Background()
 	u, other := e.user(), e.user()
 	t.Cleanup(func() { e.rdb.Del(ctx, generationKey(u), generationKey(other)) })
@@ -726,7 +735,7 @@ func TestASocketOfAnEndedLoginIsClosed(t *testing.T) {
 	}
 
 	// An old socket must not end the entry of a newer one on another pod.
-	e.registry("pod-b", e.addr, time.Minute).Claim(u, "late", 6, func(Loss) {})
+	e.registry("pod-b", e.login, time.Minute).Claim(u, "late", 6, func(Loss) {})
 	if got := e.rdb.Get(ctx, Key(u)).Val(); !strings.HasPrefix(got, "pod-a new ") {
 		t.Fatalf("entry %q, want the new login's", got)
 	}

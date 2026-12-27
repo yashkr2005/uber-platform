@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +14,8 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity/identitytest"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/registry"
 )
@@ -22,21 +23,24 @@ import (
 // Tests run against an in-memory Redis (miniredis), or against a real one when
 // REDIS_TEST_ADDR is set (make gateway-it).
 type env struct {
-	t    *testing.T
-	mini *miniredis.Miniredis
-	addr string
-	rdb  *redis.Client
-	logs *syncBuffer
+	t     *testing.T
+	mini  *miniredis.Miniredis
+	login identity.Redis // the gateway's own, with its few rights
+	rdb   *redis.Client
+	logs  *syncBuffer
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, logs: &syncBuffer{}, addr: os.Getenv("REDIS_TEST_ADDR")}
-	if e.addr == "" {
+	e := &env{t: t, logs: &syncBuffer{}}
+	gateway, admin, _, real := identitytest.Stack(t)
+	if !real {
 		e.mini = miniredis.RunT(t)
-		e.addr = e.mini.Addr()
+		gateway = identity.Redis{Addr: e.mini.Addr()}
+		admin = gateway
 	}
-	e.rdb = registry.NewClient(e.addr)
+	e.login = gateway
+	e.rdb = registry.NewClient(admin)
 	t.Cleanup(func() { e.rdb.Close() })
 	return e
 }
@@ -67,7 +71,7 @@ type pod struct {
 func (e *env) pod(name string) *pod {
 	e.t.Helper()
 	p := &pod{addr: name + "-" + e.id() + ":9090", env: e, riders: map[string][]string{}, counts: map[string]int{}}
-	rdb := registry.NewClient(e.addr)
+	rdb := registry.NewClient(e.login)
 	p.Tracker = New(Options{Redis: rdb, Pod: p.addr, Log: slog.New(slog.NewJSONHandler(e.logs, nil)),
 		Deliver: func(riderID string, frame []byte) bool {
 			p.mu.Lock()
@@ -441,8 +445,8 @@ func TestRedisGoneAndBack(t *testing.T) {
 	e.mini.Set(liveKey(driver), saved)
 	e.mini.Set(registry.Key(rider), entry)
 	a.Add(at(driver, 20_000))
-	e.waitFor("the position after the outage", func() bool { return len(b.frames(rider)) > 0 })
-	if got := b.frames(rider); !strings.Contains(got[len(got)-1], `"seen_ms":20000}`) {
-		t.Fatalf("got %v", got)
-	}
+	// Positions of the outage that were still waiting may come first; the app ignores older ones.
+	e.waitFor("the position after the outage", func() bool {
+		return strings.Contains(strings.Join(b.frames(rider), ""), `"seen_ms":20000}`)
+	})
 }

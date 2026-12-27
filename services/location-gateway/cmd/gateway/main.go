@@ -19,6 +19,7 @@ import (
 
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/auth"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/config"
+	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/identity"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/kafka"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/location"
 	"github.com/yashkr2005/uber-platform/services/location-gateway/internal/logging"
@@ -36,6 +37,9 @@ import (
 const lastSend = 3 * time.Second
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		os.Exit(healthcheck(os.Getenv))
+	}
 	// SIGTERM from Kubernetes or docker stop, SIGINT from Ctrl+C.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	go func() {
@@ -45,6 +49,26 @@ func main() {
 		stop()
 	}()
 	os.Exit(run(ctx, os.Getenv, os.Stdout))
+}
+
+// healthcheck asks the gateway in the same container whether it is ready: the
+// image has no shell and no curl that Docker could do it with. (Kubernetes asks
+// the port itself.)
+func healthcheck(getenv func(string) string) int {
+	port := getenv("ADMIN_PORT")
+	if port == "" {
+		port = "8091"
+	}
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/readyz")
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
 }
 
 // run is main without the process-wide parts, so tests can drive it.
@@ -61,28 +85,40 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 
 	stats := metrics.New()
 
+	self, err := identity.Load(cfg.TLSDir, log)
+	if err != nil {
+		log.Error("no_certificate", "dir", cfg.TLSDir, "error", err)
+		return 2
+	}
+	stats.Gauge("gateway_certificate_expires_timestamp_seconds", "When the certificate in use ends (Unix time).",
+		func() float64 { return float64(self.Expires().Unix()) })
+	stats.Counter("gateway_internal_calls_refused_total", "Calls of our own services that have no business on that port.",
+		func() float64 { return float64(self.Strangers()) })
+
 	// Redis is not needed to start or to be ready: sockets work without it,
 	// and the registry writes its entries back once Redis answers again.
 	registry.UseLogger(log)
 	rpc.UseLogger(log)
-	rdb := registry.NewClient(cfg.RedisAddr)
+	login := identity.Redis{Addr: cfg.RedisAddr, User: cfg.RedisUser, Password: cfg.RedisPassword, TLS: self.Client()}
+	rdb := registry.NewClient(login)
 	defer rdb.Close() // deferred first, so it runs last: after the background work below stops
 	// Its own connections: a burst of locations must not hold up the registry.
-	locationRDB := registry.NewClient(cfg.RedisAddr)
+	locationRDB := registry.NewClient(login)
 	defer locationRDB.Close()
 
 	// Signing keys and registry entries keep being renewed during the
 	// drain, until run returns.
 	background, stopBackground := context.WithCancel(context.Background())
 	defer stopBackground()
-	verifier := auth.NewVerifier(auth.Config{JWKSURL: cfg.JWKSURL, Issuer: cfg.JWTIssuer, Audience: cfg.JWTAudience}, log)
+	go self.Watch(background, time.Minute)
+	verifier := auth.NewVerifier(auth.Config{JWKSURL: cfg.JWKSURL, TLS: self.Client(), Issuer: cfg.JWTIssuer, Audience: cfg.JWTAudience}, log)
 	go verifier.Run(background)
 	sockets := registry.New(rdb, registry.Options{Pod: cfg.AdvertiseAddr, Log: log, TTL: cfg.RegistryTTL,
 		OnError: stats.RegistryError})
 	go sockets.Run(background)
 
 	// Kafka is not needed either: positions wait in memory until it answers.
-	positions, err := kafka.New(kafka.Options{Brokers: cfg.KafkaBrokers, Log: log, Metrics: stats})
+	positions, err := kafka.New(kafka.Options{Brokers: cfg.KafkaBrokers, TLS: self.Client(), Log: log, Metrics: stats})
 	if err != nil {
 		log.Error("kafka_config_invalid", "error", err)
 		return 1
@@ -140,7 +176,8 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) int {
 		Ready:      verifier.Ready, // no keys, no logins: stay out of the load balancer
 		Metrics:    stats.Handler(),
 		OnShutdown: hub.Shutdown, // move every app to another pod
-		GRPC: rpc.New(rpc.Options{Token: cfg.GRPCToken, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker, Tracer: tracer,
+		TLS:        self.Server("envoy"),
+		GRPC: rpc.New(rpc.Options{TLS: self.Server("core-platform"), Token: cfg.GRPCToken, Before: cfg.GRPCTokenBefore, Pod: cfg.PodName, Log: log, Sockets: hub, Tracking: tracker, Tracer: tracer,
 			Count: stats.GRPCCall}),
 	})
 	if err := srv.Listen(); err != nil {
