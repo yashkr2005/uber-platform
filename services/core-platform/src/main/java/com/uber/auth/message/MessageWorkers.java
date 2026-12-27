@@ -157,6 +157,9 @@ public class MessageWorkers {
     }
 
     void deliver(Channel channel, Ticket ticket) {
+        if (ticket.leadsNowhere()) {
+            return;   // not late: a pod has started
+        }
         String claimed = claim(channel, ticket);
         if (claimed == null) {
             return;

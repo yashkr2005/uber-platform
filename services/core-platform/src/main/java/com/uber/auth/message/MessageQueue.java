@@ -49,6 +49,15 @@ public class MessageQueue {
 
     /** What Kafka carries. */
     record Ticket(UUID id, long sentAt, long expiresAt) {
+
+        /** Leads to no message: see connectEarly. */
+        static Ticket forNobody() {
+            return new Ticket(UUID.randomUUID(), System.currentTimeMillis(), 0);
+        }
+
+        boolean leadsNowhere() {
+            return expiresAt == 0;
+        }
     }
 
     /** Not sent, and it will not be sent later either. */
@@ -79,15 +88,20 @@ public class MessageQueue {
         return "msg:{" + id + "}";
     }
 
-    /** The first call connects and loads classes, which takes longer than the limit. Not with somebody waiting. */
+    /**
+     * The first ticket opens an encrypted connection to the broker that keeps the topic, asks
+     * for a number for this producer and loads classes. That can take longer than the limit,
+     * so a ticket for nobody goes first. Asking about the topic is not enough: it uses
+     * another connection.
+     */
     @EventListener(ApplicationReadyEvent.class)
     void connectEarly() {
         Thread.startVirtualThread(() -> {
             for (int i = 0; i < 5; i++) {
                 try {
-                    kafka.partitionsFor(TOPIC);
+                    hand(Ticket.forNobody());
                     return;
-                } catch (KafkaException | org.apache.kafka.common.KafkaException e) {
+                } catch (Unavailable e) {
                     // slow or away: the next request finds out
                 }
             }
@@ -106,13 +120,20 @@ public class MessageQueue {
         redis.execute(KEEP, List.of(key(id)), Base64.getEncoder().encodeToString(cipher.encrypt(json.writeValueAsString(message), id)),
                 String.valueOf(life.toMillis()));
         try {
-            kafka.send(TOPIC, id.toString(), json.writeValueAsString(new Ticket(id, now, now + life.toMillis())))
-                    .get(700, TimeUnit.MILLISECONDS);
+            hand(new Ticket(id, now, now + life.toMillis()));
+        } catch (Unavailable e) {
+            redis.delete(key(id));
+            throw e;
+        }
+    }
+
+    private void hand(Ticket ticket) {
+        try {
+            kafka.send(TOPIC, ticket.id().toString(), json.writeValueAsString(ticket)).get(700, TimeUnit.MILLISECONDS);
         } catch (InterruptedException | ExecutionException | TimeoutException | KafkaException | org.apache.kafka.common.KafkaException e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            redis.delete(key(id));
             throw new Unavailable(e);
         }
     }

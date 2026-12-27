@@ -5,15 +5,19 @@ import com.uber.auth.message.Message.Kind;
 import com.uber.auth.message.MessageQueue.Ticket;
 import com.uber.auth.message.MessageWorkers.Channel;
 import com.uber.auth.user.Accounts;
+import com.uber.support.AsAdmin;
 import com.uber.support.IntegrationTest;
 import com.uber.support.Road;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import tools.jackson.databind.json.JsonMapper;
@@ -27,6 +31,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -38,6 +43,7 @@ class MessagesIT extends IntegrationTest {
     private static final String MAILBOX = "asha@example.com";
 
     @Autowired
+    @AsAdmin
     StringRedisTemplate redis;
     @Autowired
     PiiCipher cipher;
@@ -47,6 +53,10 @@ class MessagesIT extends IntegrationTest {
     Accounts accounts;
     @Autowired
     KafkaTemplate<String, String> kafka;
+    @Autowired
+    ConsumerFactory<String, String> consumers;
+    @Autowired
+    MessageQueue queue;
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
     private final List<String> sent = new CopyOnWriteArrayList<>();
@@ -144,6 +154,25 @@ class MessagesIT extends IntegrationTest {
         redis.opsForHash().put(MessageQueue.key(longAgo.id()), "sms", String.valueOf(System.currentTimeMillis() - 65_000));
         workers.deliver(Channel.SMS, longAgo);
         assertThat(sent).containsExactly("sms " + PHONE + " 123456");
+    }
+
+    /** It opens the connection, so that the first person who asks for a code does not wait for that. */
+    @Test
+    void theFirstTicketOfAPodIsForNobodyAndNotLate() {
+        workers(provider("sms", to -> false)).deliver(Channel.SMS, Ticket.forNobody());
+        assertThat(sent).isEmpty();
+        assertThat(count("sms", "late")).isZero();
+
+        long before = ticketsInKafka();
+        queue.connectEarly();
+        Road.await("the ticket", () -> ticketsInKafka() > before);
+    }
+
+    private long ticketsInKafka() {
+        try (Consumer<String, String> reader = readerOf(consumers)) {
+            return reader.endOffsets(IntStream.range(0, 12).mapToObj(p -> new TopicPartition(MessageQueue.TOPIC, p)).toList())
+                    .values().stream().mapToLong(Long::longValue).sum();
+        }
     }
 
     @Test
