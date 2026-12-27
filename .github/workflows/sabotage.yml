@@ -1,0 +1,23 @@
+# Only on the branch day-25: every new protection is broken once, and a test has to notice.
+name: Sabotage
+on:
+  push: { branches: [day-25] }
+permissions: { contents: read }
+jobs:
+  break:
+    name: ${{ matrix.case }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: { case: [envoy-buffer, envoy-keys, envoy-slow, gateway-gap, gateway-401, pace, breaker, limit, log, streams, age, damage] }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: "25", cache: maven, cache-dependency-path: services/core-platform/pom.xml }
+      - run: |
+          python3 .github/tmp/sabotage.py ${{ matrix.case }}; git diff | grep '^[-+]'
+          if bash -c "$(cat /tmp/command)" > /tmp/log 2>&1; then echo "NOBODY NOTICED"; exit 1; fi
+          grep -a -E 'FAIL|ERROR.*(Test|IT)[.:]|<<< |COMPILATION' /tmp/log | head -20; echo "== end of the log"; tail -c 1500 /tmp/log
+          grep -a -q -E 'FAIL|<<< |ERROR.*(Test|IT)[.:]' /tmp/log || { echo "it broke, but no test said so"; exit 1; }

@@ -36,12 +36,23 @@ jobs:
       - id: pick
         env: { ONLY: "${{ inputs.only || 'all' }}" }
         run: |
-          [[ $ONLY = all ]] && list='["load","sockets","attacks","outages","backups"]' || list="[\"$ONLY\"]"
+          [[ $ONLY = all ]] && list='["sockets","attacks","outages","backups"]' || list="[\"$ONLY\"]"
           echo "drills=$list" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: make env images && mkdir built && scripts/ops/publish-images.sh pack built
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: images, path: built, retention-days: 1, compression-level: 0 }
 
   drill:
     name: ${{ matrix.drill }}
-    needs: which
+    needs: [which, images]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -51,20 +62,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: make prod-up STAND_INS=yes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: images, path: built }
+      - run: zstd -dc built/images.tar.zst | docker load && make prod-up STAND_INS=yes BUILT=yes
       - name: Run it
-        env: { DRILL: "${{ matrix.drill }}" }
+        env: { WHICH: "${{ matrix.drill }}" }
         run: |
           nproc; free -m | sed -n 2p
           {
             echo '```'
-            case $DRILL in
+            case $WHICH in
               load)    for rate in 5 10 20 40; do echo "== $rate bookings a second"; make load-test RATE=$rate; done
                        echo "== 10 bookings a second, with traces"; make load-test RATE=10 TRACES=yes ;;
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
               attacks) make attacks ;;
               outages) make chaos ;;
-              backups) make backup-test ;;
+              backups) make ride; make backup-test ;;   # there has to be something to compare
             esac
             echo '```'
           } 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

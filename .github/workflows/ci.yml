@@ -66,6 +66,7 @@ jobs:
         with: { persist-credentials: false, fetch-depth: 0 }
       - run: make edge-verify
       - run: make monitoring-verify
+      - run: make docs-check
       - run: make env && docker compose -f infra/docker-compose.yml up -d --wait postgres && make db-verify
       # The generated Go code belongs to the contracts of this commit.
       - run: make proto-gen && git diff --exit-code

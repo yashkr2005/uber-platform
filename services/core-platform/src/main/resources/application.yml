@@ -366,6 +366,7 @@ uber:
   # --- As many requests at a time as are answered in time (com.uber.common.web.RequestLimit) ---
   requests:
     late: 2s                    # Envoy gives up at 2.5 s
+    patience: 250ms             # a burst waits so long for a place; more than that is overload
     rides:  { least: 4, start: 32, most: 192 }    # moves between least and most by itself;
     logins: { least: 4, start: 16, most: 64 }     # most: as in the circuit breaker in infra/envoy/envoy.yaml
 

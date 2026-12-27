@@ -551,8 +551,11 @@ class AuthApiIT extends IntegrationTest {
             assertThat(get("/api/v1/users/" + userId, access).statusCode())
                     .as("a logged-in user's request is answered from the database").isEqualTo(200);
 
-            // More than five failed Redis calls so far (login, refresh, the check of the token, the profile):
-            // the breaker is open, and calls no longer wait for Redis' timeout.
+            // Some more failed calls, until most calls of the last five seconds have failed: then the breaker
+            // is open, and calls no longer wait for Redis' timeout.
+            for (int i = 0; i < 12 && redisCircuitBreaker.getState() == CircuitBreaker.State.CLOSED; i++) {
+                assertThat(refresh(refreshToken).statusCode()).isEqualTo(503);
+            }
             assertThat(redisCircuitBreaker.getState()).isEqualTo(CircuitBreaker.State.OPEN);
             started = System.nanoTime();
             HttpResponse<String> fastLogin = login(phone, PASSWORD, newAddress(), null);

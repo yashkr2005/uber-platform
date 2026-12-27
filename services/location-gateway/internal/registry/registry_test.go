@@ -351,7 +351,10 @@ func TestANewerSocketWhoseFirstWriteFailedStillWins(t *testing.T) {
 	p.restore()
 
 	podA.RenewAll(context.Background()) // A renews first: its entry is still there
-	podB.RenewAll(context.Background())
+	// B's first try may still meet a connection that was cut; the next renewal comes 20 s later, here at once.
+	for i := 0; i < 5 && e.owner(u) != "pod-b:9090 new"; i++ {
+		podB.RenewAll(context.Background())
+	}
 	if got := e.owner(u); got != "pod-b:9090 new" {
 		t.Fatalf("entry %q after B's renewal, want B's socket", got)
 	}

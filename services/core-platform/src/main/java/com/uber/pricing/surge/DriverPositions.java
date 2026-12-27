@@ -62,7 +62,7 @@ public class DriverPositions implements ConsumerSeekAware {
                 .description("Driver positions read from Kafka for surge pricing").register(meters);
     }
 
-    /** The fields surge needs; the record has more (README: Positions for other services). */
+    /** The fields surge needs; the record has more (docs/DESIGN.md: Positions for other services). */
     private record Position(String driver_id, String city_id, String h3, long seen_ms) {
         boolean valid() {
             return driver_id != null && driver_id.length() == 36 && city_id != null && CITY.matcher(city_id).matches()

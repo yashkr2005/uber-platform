@@ -18,10 +18,13 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 
 /**
- * Refuses at once what this pod cannot answer in time.
+ * Refuses early what this pod cannot answer in time.
  *
  * <p>Envoy waits 2.5 s for an answer, then gives up. The service does not notice and goes on
  * working. So a pod that was too slow for a moment (just started, or the database paused) worked only
@@ -33,6 +36,10 @@ import java.util.concurrent.atomic.AtomicInteger;
  * time allows one more, every late one takes a tenth away. A pod that has just started begins with
  * few, because Java is slow until it has compiled the code.
  *
+ * <p>Forty taps in the same moment are no overload: whoever finds no place waits a quarter of a
+ * second for one before they are refused. That is enough for a pod that works quickly, and
+ * one that does not gets no more to do.
+ *
  * <p>Two limits, as in Envoy's circuit breaker: a flood of logins must not take the places of
  * people who are on a ride.
  */
@@ -42,11 +49,12 @@ public class RequestLimit extends OncePerRequestFilter {
 
     /**
      * @param late   an answer after this long is of no use any more: a little less than Envoy's patience
+     * @param patience so long a request waits for a place. Together with late less than Envoy's patience
      * @param rides  everything a logged-in person does
      * @param logins what comes without a token: logins, and messages of the payment provider
      */
     @ConfigurationProperties("uber.requests")
-    public record Limits(Duration late, Range rides, Range logins) {
+    public record Limits(Duration late, Duration patience, Range rides, Range logins) {
         /** @param most as many as Envoy lets through to one pod (circuit breaker in infra/envoy/envoy.yaml) */
         public record Range(int least, int start, int most) {
         }
@@ -59,8 +67,8 @@ public class RequestLimit extends OncePerRequestFilter {
 
     public RequestLimit(Limits limits, MeterRegistry meters, JsonMapper json) {
         this.lateNanos = limits.late().toNanos();
-        this.rides = new Places("rides", limits.rides(), meters);
-        this.logins = new Places("logins", limits.logins(), meters);
+        this.rides = new Places("rides", limits.rides(), limits.patience(), meters);
+        this.logins = new Places("logins", limits.logins(), limits.patience(), meters);
         this.json = json;
     }
 
@@ -92,38 +100,68 @@ public class RequestLimit extends OncePerRequestFilter {
         private final int least;
         private final int most;
         private final Counter refused;
+        private final long patienceNanos;
         private final AtomicInteger limit;
-        private final AtomicInteger taken = new AtomicInteger();
+        private final Free free;
 
-        Places(String kind, Limits.Range range, MeterRegistry meters) {
+        Places(String kind, Limits.Range range, Duration patience, MeterRegistry meters) {
             this.least = range.least();
             this.most = range.most();
+            this.patienceNanos = patience.toNanos();
             this.limit = new AtomicInteger(range.start());
+            this.free = new Free(range.start());
             this.refused = Counter.builder("requests.refused").tag("kind", kind)
                     .description("Refused at once, because this pod has more to do than it can").register(meters);
             Gauge.builder("requests.limit", limit, AtomicInteger::get).tag("kind", kind)
                     .description("How many requests this pod takes at a time at the moment").strongReference(true).register(meters);
-            Gauge.builder("requests.taken", taken, AtomicInteger::get).tag("kind", kind)
+            Gauge.builder("requests.taken", this, Places::taken).tag("kind", kind)
                     .description("Requests being worked on").strongReference(true).register(meters);
         }
 
-        // No lock: in a rush, hundreds of requests are here at the same moment.
+        int taken() {
+            return Math.max(0, limit.get() - free.availablePermits());
+        }
+
         boolean enter() {
-            if (taken.incrementAndGet() > limit.get()) {
-                taken.decrementAndGet();
-                refused.increment();
-                return false;
+            try {
+                if (free.tryAcquire() || free.tryAcquire(patienceNanos, TimeUnit.NANOSECONDS)) {
+                    return true;
+                }
+            } catch (InterruptedException e) {   // the pod is stopping
+                Thread.currentThread().interrupt();
             }
-            return true;
+            refused.increment();
+            return false;
         }
 
         void leave(boolean inTime) {
-            int busy = taken.getAndDecrement();
             if (!inTime) {
-                limit.updateAndGet(now -> Math.max(least, now * 9 / 10));
-            } else if (busy * 2 > limit.get()) {   // with half of the places empty, an answer in time proves nothing
-                limit.updateAndGet(now -> Math.min(most, now + 1));
+                change(now -> Math.max(least, now * 9 / 10));
+            } else if (taken() * 2 > limit.get()) {   // with half of the places empty, an answer in time proves nothing
+                change(now -> Math.min(most, now + 1));
             }
+            free.release();
+        }
+
+        private void change(IntUnaryOperator step) {
+            int before = limit.getAndUpdate(step);
+            int more = step.applyAsInt(before) - before;
+            if (more > 0) {
+                free.release(more);
+            } else if (more < 0) {
+                free.takeAway(-more);
+            }
+        }
+    }
+
+    /** Places can also be taken away while all are in use: then the next ones to become free are gone. */
+    private static final class Free extends Semaphore {
+        Free(int places) {
+            super(places, true);   // whoever came first gets the next place
+        }
+
+        void takeAway(int places) {
+            reducePermits(places);
         }
     }
 }

@@ -1,6 +1,36 @@
 # Roadmap: Days 17–25
 
-Days 1–24 are done (see [Progress](../README.md#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+Days 1–24 are done (see [Progress](#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+
+## Progress
+
+| Day | Topic | Status |
+|---|---|---|
+| 1 | Repository scaffold and local infrastructure | Done |
+| 2 | Users and drivers schema (V1) | Done |
+| 3 | Trips, ledger and outbox schema (V2) | Done |
+| 4 | Spring Boot bootstrap: Flyway on startup, PgBouncer pool, virtual threads, JSON logs, health probes | Done |
+| 5 | gRPC contracts: dispatch.v1 proto, Buf lint and breaking checks, generated Go and Java code, contract tests | Done |
+| 6 | Envoy edge proxy: routing, load balancing, circuit breaker, outlier detection, timeouts, JSON access log, edge tests | Done |
+| 7 | Envoy: per-client rate limiting, 20% retry budget, UUID and request-ID checks at the edge | Done |
+| 8 | Accounts and tokens: Argon2id, RS256 JWT + rotating refresh tokens, encrypted phone numbers, step-up CAPTCHA, RedisBloom shield | Done |
+| 9 | Envoy checks access tokens (jwt_authn + JWKS), global per-user/per-address rate limits (envoyproxy/ratelimit + Redis), priority load shedding | Done |
+| 10 | Go location gateway skeleton: validated config, ECS JSON logs with secret redaction, request IDs, problem+json, admin probes, graceful drain on SIGTERM | Done |
+| 11 | WebSockets: token check in Go (JWKS, rotation, flood-proof refresh), driver locations with validation, rate limit, heartbeat, token expiry, connection cap, close codes, graceful 1001 on shutdown | Done |
+| 12 | Socket registry in Redis: one socket per account (newest claim wins, close 4002), batched renewals, works through Redis outages; `BUFFER_FULL` close reason | Done |
+| 13 | Monitoring: Prometheus, Grafana (6 dashboards) and Alertmanager (19 tested rules, mail to a local inbox) with exporters for Postgres, PgBouncer, Redis and Kafka, plus Envoy and both services | Done |
+| 14 | Driver locations: H3 hexagons in Redis, one Lua script per ping that moves the driver and refuses impossible moves (also after a reconnect), two alerts | Done |
+| 15 | Driver positions to Kafka: a ring in memory that loses only the oldest, in order and once per driver, LZ4, unharmed by Kafka outages; positions kept 2 h; two alerts | Done |
+| 16 | gRPC server for core-platform (ride offers, trip updates; shared token) and live tracking: the rider sees the driver from any pod, only during the trip; three alerts | Done |
+| 17 | Clean deploys, maps, drivers: apps move one after the other from a stopping pod, OSRM with circuit breaker and fallback, driver sign-up, KYC, going online, suspension, admins, audit log; two alerts | Done |
+| 18 | Prices, surge, caches, CI: signed quotes used once, demand and supply per hexagon, one route lookup however many ask, all tests and scans on every push, newer images without known critical holes; one alert | Done |
+| 19 | Booking, trips, events: one trip however often a booking is sent, every step checked, nobody sees another's trip, events to Kafka that are neither lost nor out of order, dead-letter topics with a replay command; four alerts | Done |
+| 20 | Dispatch: nearest drivers by driving time, one offer at a time, two guards against double booking, ride PIN, live position, trip state after a reconnect, silent drivers, support; repairs within seconds after a restart of Redis; four alerts | Done |
+| 21 | Codes by SMS and email over Kafka without their content in it, two free channels with spare providers; forgotten password, my account, deletion, every login ended at once, second factor for admins, blocking users; six alerts | Done |
+| 22 | Payments: one charge per trip whatever is repeated, signed webhooks, ledger with tax and platform fee, refunds, cancellation fees, nightly reconciliation, a simulated provider; trip history, receipts and earnings from a read replica, ratings; nine alerts | Done |
+| 23 | Safety: crashes, long stops, wrong ways and silent phones noticed from the driver's positions, the rider asked, then a person; signs of fraud; calls without real numbers; one ride is one trace through Envoy, Java, Go and Kafka; service goals; five alerts | Done |
+| 24 | Hardening: images, mTLS and TLS, least rights for every login, keys changed without logging anybody out, a production profile that refuses development shortcuts, access tests for every endpoint, attacks on the running stack; five alerts | Done |
+| 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
 
 ## The order, and why
 
@@ -32,7 +62,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 17: Clean deploys, maps, drivers
 
-**Done** on 26 December 2026. How it works is in the README: [a pod stops](../README.md#a-pod-stops), [routes](../README.md#routes-comuberrouting-osrm), [drivers](../README.md#drivers-comuberdriver-comuberadmin).
+**Done** on 26 December 2026. How it works is in the design notes: [a pod stops](DESIGN.md#a-pod-stops), [routes](DESIGN.md#routes-comuberrouting-osrm), [drivers](DESIGN.md#drivers-comuberdriver-comuberadmin).
 
 **Built**
 - **Staggered reconnects:** when a gateway pod stops, it gives each app its own turn to move, 1,000 a second, or faster when the shutdown time is short. The old socket stays open until the new one is. Apps that lose the connection without a message wait with growing, random delays.
@@ -50,7 +80,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 18: Prices, surge, caches, CI
 
-**Done** on 26 December 2026. How it works is in the README: [prices](../README.md#prices-comuberpricing), [routes](../README.md#routes-comuberrouting-osrm), [checks on every push](../README.md#checks-on-every-push-githubworkflows).
+**Done** on 26 December 2026. How it works is in the design notes: [prices](DESIGN.md#prices-comuberpricing), [routes](DESIGN.md#routes-comuberrouting-osrm), [checks on every push](DESIGN.md#checks-on-every-push-githubworkflows).
 
 **Built**
 - **Fares** per city and vehicle tier: base, distance, time, minimum. Whole paise, never floating point.
@@ -68,7 +98,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 19: Booking, trips, events
 
-**Done** on 26 December 2026, in one piece with Day 20: a booking without a search for a driver leads nowhere, and an offer without a trip has nothing to offer. How it works is in the README: [trips](../README.md#trips-comubertrip), [events](../README.md#events-comubercommonoutbox-comubercommonkafka).
+**Done** on 26 December 2026, in one piece with Day 20: a booking without a search for a driver leads nowhere, and an offer without a trip has nothing to offer. How it works is in the design notes: [trips](DESIGN.md#trips-comubertrip), [events](DESIGN.md#events-comubercommonoutbox-comubercommonkafka).
 
 **Built**
 - **Booking** with a quote and an idempotency key; one active trip per rider.
@@ -86,7 +116,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 20: Dispatch, ride PIN, reconnect state
 
-**Done** on 26 December 2026. How it works is in the README: [finding a driver](../README.md#finding-a-driver-comuberdispatch), [trips](../README.md#trips-comubertrip), [drivers](../README.md#drivers-comuberdriver-comuberadmin).
+**Done** on 26 December 2026. How it works is in the design notes: [finding a driver](DESIGN.md#finding-a-driver-comuberdispatch), [trips](DESIGN.md#trips-comubertrip), [drivers](DESIGN.md#drivers-comuberdriver-comuberadmin).
 
 **Built**
 - **Search:** the rider's hexagon and its neighbours in one atomic read, only drivers who are online, approved, free, of the right tier and seen in the last 30 s.
@@ -108,7 +138,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 21: Codes by SMS and email, account security
 
-**Done** on 27 December 2026. How it works is in the README: [accounts and tokens](../README.md#accounts-and-tokens-comuberauth), [messages](../README.md#messages-comuberauthmessage).
+**Done** on 27 December 2026. How it works is in the design notes: [accounts and tokens](DESIGN.md#accounts-and-tokens-comuberauth), [messages](DESIGN.md#messages-comuberauthmessage).
 
 **Built**
 - **Codes over Kafka:** the request answers 202 at once; one worker per channel sends. Kafka carries only a request ID and the expiry; code and address stay encrypted in Redis.
@@ -130,7 +160,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 22: Payments, ledger, history
 
-**Done** on 27 December 2026. How it works is in the README: [payments](../README.md#payments-comuberpayment), [history](../README.md#history-receipts-earnings-comubercommondbreadreplica).
+**Done** on 27 December 2026. How it works is in the design notes: [payments](DESIGN.md#payments-comuberpayment), [history](DESIGN.md#history-receipts-earnings-comubercommondbreadreplica).
 
 **Built**
 - **Payments** started by the trip's event: one charge per trip, whatever is repeated. A simulated payment provider that answers late, twice, wrongly or not at all.
@@ -159,7 +189,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 23: Safety, tracing, service goals
 
-**Done** on 27 December 2026. How it works is in the README: [safety](../README.md#safety-comubersafety), [tracing](../README.md#tracing-comubercommontracing-internaltracing), [service goals](../README.md#service-goals).
+**Done** on 27 December 2026. How it works is in the design notes: [safety](DESIGN.md#safety-comubersafety), [tracing](DESIGN.md#tracing-comubercommontracing-internaltracing), [service goals](DESIGN.md#service-goals).
 
 **Built**
 - **RideCheck:** leaving the route, a long stop, a possible crash. Each must last a moment before it counts, so a traffic light is no emergency. The rider is asked, ops gets an alert.
@@ -191,7 +221,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 24: Hardening and security tests
 
-**Done** on 27 December 2026. How it works is in the README: [security](../README.md#security), [secrets](../README.md#secrets), [checks on every push](../README.md#checks-on-every-push-githubworkflows); and in [KEYS.md](KEYS.md).
+**Done** on 27 December 2026. How it works is in the design notes: [security](DESIGN.md#security), [secrets](DESIGN.md#secrets), [checks on every push](DESIGN.md#checks-on-every-push-githubworkflows); and in [KEYS.md](KEYS.md).
 
 **Built**
 - **Images** for both services: small, not running as root, read-only file system, no shell where possible, scanned.

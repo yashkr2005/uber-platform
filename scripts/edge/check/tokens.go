@@ -110,6 +110,13 @@ func unsigned(c claims) string {
 	return base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 }
 
+// withHeader is a token with a header of an attacker's choice; the signature cannot fit.
+func withHeader(alg, kid string, c claims) string {
+	header, _ := json.Marshal(map[string]any{"alg": alg, "kid": kid, "typ": "JWT"})
+	payload, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(payload)
+}
+
 func tokenFor(subject string) string {
 	key, _ := keys()
 	return sign(key, validClaims(subject))

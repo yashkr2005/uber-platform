@@ -261,12 +261,13 @@ static_resources:
                     # Envoy has not got core-platform's keys yet (both have just been
                     # started), so it cannot check any token. A 401 would tell the
                     # apps that their login is over; it is only a matter of seconds.
+                    # (Only this reason. "No key fits this token" is a forged one: 401.)
                     - filter:
                         extension_filter:
                           name: envoy.access_loggers.extension_filters.cel
                           typed_config:
                             "@type": type.googleapis.com/envoy.extensions.access_loggers.filters.cel.v3.ExpressionFilter
-                            expression: "response.code_details.startsWith('jwt_authn_access_denied{Jwks')"
+                            expression: "response.code_details == 'jwt_authn_access_denied{Jwks_remote_fetch_is_failed}'"
                       status_code: 503
                       headers_to_add:
                         - append_action: OVERWRITE_IF_EXISTS_OR_ADD

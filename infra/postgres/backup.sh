@@ -13,9 +13,9 @@
 #
 # Everything lies in the volume pg_backups. That protects against a broken database and
 # against people, not against a broken disk or a lost server: there, the folder has to be
-# copied to another place as well. Names, phone numbers and mail addresses in it are
-# encrypted with AUTH_PII_KEY, which is NOT in the backup: keep it somewhere else, or they
-# are gone (docs/KEYS.md).
+# copied to another place as well. Phone numbers and mail addresses in it are encrypted
+# with AUTH_PII_KEY, which is NOT in the backup: keep it somewhere else, or they are gone
+# (docs/KEYS.md). Names and trips are readable: treat a copy like the database itself.
 #
 #   ROOT/7588…/base/20261227T031502Z/   the copies, named after the moment they were complete
 #   ROOT/7588…/wal/                     all changes since the oldest of them

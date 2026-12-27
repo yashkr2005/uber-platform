@@ -27,6 +27,8 @@ interrupted goes on. It also removes the evidence, so save the log first: `docke
 ## What happens by itself
 
 Before you repair something: most things come back on their own once the cause is gone.
+`make chaos` tries it out: it kills and freezes all of these while people ride, and checks the
+books afterwards.
 
 | Away | Still works | Does not | Comes back by itself |
 |---|---|---|---|
@@ -504,7 +506,7 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 
 ## Service goals
 
-The goals are in the [README](../README.md#service-goals). These two alerts look at what users feel, whatever the reason.
+The goals are in the [design notes](DESIGN.md#service-goals). These two alerts look at what users feel, whatever the reason.
 
 ### ServiceGoalBurnsFast
 
@@ -550,10 +552,13 @@ What was written after that second never happened for our database, but it did f
 Every migration only adds to the database, so the version before still works with it.
 
 ```
-git log --oneline -5           # which one was good?
-git checkout <commit>
-make prod-up                   # builds it and exchanges only what is different
+git log --format='%H %s' -5     # which one was good?
+make prod-up IMAGES=ghcr.io/yashkr2005/uber-platform VERSION=<commit>   # the images that were tested then
 make check && make ride
 ```
+
+The last five versions from `main` are there (`docker login ghcr.io` first, they are private). For an
+older one, or if its configuration was different too: `git checkout <commit>`, then `make prod-up`
+without a version builds it. Both exchange only what is different.
 
 Never undo a migration by hand. If a new column is the problem, the old version simply does not look at it.

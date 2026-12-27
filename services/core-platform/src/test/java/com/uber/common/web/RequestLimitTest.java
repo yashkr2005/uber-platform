@@ -19,7 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class RequestLimitTest {
 
     private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
-    private final RequestLimit limit = new RequestLimit(new RequestLimit.Limits(Duration.ofMillis(200),
+    private final RequestLimit limit = new RequestLimit(new RequestLimit.Limits(Duration.ofMillis(200), Duration.ofMillis(100),
             new RequestLimit.Limits.Range(4, 8, 16), new RequestLimit.Limits.Range(2, 2, 2)), meters, JsonMapper.shared());
 
     private MockHttpServletResponse send(String path, FilterChain work) throws Exception {
@@ -33,7 +33,7 @@ class RequestLimitTest {
     }
 
     @Test
-    void whatDoesNotFitIsRefusedAtOnceAndEverythingElseIsFinished() throws Exception {
+    void whatDoesNotFitIsRefusedSoonAndEverythingElseIsFinished() throws Exception {
         CountDownLatch finish = new CountDownLatch(1);
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             List<Future<MockHttpServletResponse>> inWork = new ArrayList<>();
@@ -60,6 +60,27 @@ class RequestLimitTest {
                 assertThat(answer.get().getStatus()).isEqualTo(200);
             }
         }
+        assertThat(gauge("requests.taken", "rides")).isZero();
+    }
+
+    /** Forty people tap in the same moment, and the pod works quickly: nobody is refused. */
+    @Test
+    void aBurstWaitsForAMomentInsteadOfBeingRefused() throws Exception {
+        CountDownLatch together = new CountDownLatch(40);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<MockHttpServletResponse>> taps = new ArrayList<>();
+            for (int i = 0; i < 40; i++) {
+                taps.add(threads.submit(() -> {
+                    together.countDown();
+                    await(together);
+                    return send("/api/v1/me/trip", (request, response) -> sleep(5));
+                }));
+            }
+            for (var tap : taps) {
+                assertThat(tap.get().getStatus()).isEqualTo(200);
+            }
+        }
+        assertThat(meters.get("requests.refused").tag("kind", "rides").counter().count()).isZero();
         assertThat(gauge("requests.taken", "rides")).isZero();
     }
 

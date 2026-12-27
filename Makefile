@@ -14,7 +14,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify audit dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -63,7 +63,8 @@ up: env ## Start everything and wait until it is healthy
 images: ## Build the images of core-platform and location-gateway, or get published ones: IMAGES=ghcr.io/... VERSION=...
 	@# Without the attestations (when and where it was built) the same content is the same image, and
 	@# prod-up restarts only what has changed. A variable, because older Compose has no setting for it.
-	$(if $(VERSION),$(PROD) pull -q core-migrate location-gateway,BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build)
+	@# BUILT=yes: they are here already (.github/workflows/drills.yml).
+	$(if $(VERSION),$(PROD) pull -q core-migrate location-gateway,$(if $(BUILT),docker image inspect uber/core-platform:local uber/location-gateway:local >/dev/null,BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build))
 
 prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins)
 	@# The services started from source (make core-run, make gateway-run) have the same names.
@@ -115,6 +116,9 @@ edge-verify: ## Test envoy.yaml in a real Envoy against stub backends
 
 monitoring-verify: ## Test the alert rules and check the monitoring configuration
 	@scripts/monitoring/verify.sh
+
+docs-check: ## Look whether every link in the documents leads somewhere
+	@scripts/dev/check-links.py
 
 dashboards: ## Regenerate the Grafana dashboards from scripts/monitoring/dashboards.py
 	@scripts/monitoring/dashboards.py

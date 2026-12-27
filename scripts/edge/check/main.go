@@ -367,6 +367,8 @@ func checkAccessTokens() {
 		{"an expired token", "Bearer " + sign(signing, valid.with("exp", past))},
 		{"a token from another issuer", "Bearer " + sign(signing, valid.with("iss", "evil"))},
 		{"an unsigned token (alg none)", "Bearer " + unsigned(valid)},
+		{"a token that names a key we do not have", "Bearer " + withHeader("RS256", "stranger", valid)},
+		{"a token signed with a password instead of a key (HS256)", "Bearer " + withHeader("HS256", "stranger", valid)},
 	} {
 		r := get(target, http.Header{"Authorization": {c.auth}})
 		expect(r.status == 401 && !r.fromStub() && r.code() == "UNAUTHENTICATED" &&
