@@ -3,7 +3,7 @@
 # (`make monitoring-verify`).
 #
 # severity: critical = users are affected now; warning = they soon will be.
-# Business alerts (dispatch latency, OTP completion) come with those features.
+# The last group measures the service goals: whatever breaks, it shows there.
 groups:
   - name: availability
     rules:
@@ -59,6 +59,16 @@ groups:
         annotations:
           summary: "A transaction in {{ $labels.datname }} has been open for {{ $value | humanizeDuration }}"
           action: "It holds locks and one of PgBouncer's few server connections; look in pg_stat_activity"
+
+      # Trips of a month without a partition are refused: from that second on nobody can book.
+      # A job creates three months ahead every night, so 60 days mean that it has failed for weeks.
+      - alert: TripPartitionsEnd
+        expr: min(trips_partitions_left_seconds) < 60 * 86400
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "In {{ $value | humanizeDuration }} there is no table for new trips any more"
+          action: "trip_partitions_ensure_failed in core-platform's log has the reason. By hand: SELECT ensure_monthly_partitions('trips')"
 
   - name: pgbouncer
     rules:
@@ -530,3 +540,126 @@ groups:
         annotations:
           summary: "{{ $value | humanizePercentage }} of driver positions are refused as impossible moves"
           action: "One driver or many? Count user_id in the location_impossible_move log lines; for many, suspect a new app release"
+
+  - name: safety
+    rules:
+      # Somebody may be hurt. The rider had their minute to answer, and has not said "all is well".
+      - alert: UrgentCaseWaits
+        expr: max(safety_cases_oldest_urgent_seconds) > 120
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "An urgent safety case has waited {{ $value | humanizeDuration }} for a person"
+          action: "GET /api/v1/admin/safety/cases, the urgent ones come first. Call the rider, then the driver; the case shows where the car is"
+
+      # Then nobody notices a crash. One or two rides may be missing: they have just begun, or the driver's phone is off.
+      - alert: RidesNotWatched
+        expr: max(safety_rides_going) - sum(safety_rides_watched) > 2 + 0.1 * max(safety_rides_going)
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Nobody watches over {{ $value | printf \"%.0f\" }} rides: no positions of these cars arrive"
+          action: "Do positions arrive at all (gateway_kafka_positions_total, lag of the group safety)? rides_not_read in core-platform's log: Postgres"
+
+  # What people can count on, one number for each way through the app. The goal is
+  # the share that has to go well over 30 days; the rest is the error budget:
+  #   login          99.5 %  sign-up, codes, passwords, tokens: no error on our side (at Envoy)
+  #   booking        99.5 %  no error on our side, and an answer within 1 s
+  #   dispatch       99 %    somebody looks for a driver within 1 s after it was due
+  #   live_position  99.5 %  the position of a car is taken and passed on
+  #   payment        99 %    a payment is decided within a minute
+  #
+  # The alerts look at how fast the budget is used up, not at single errors, and
+  # at two windows together: the long one shows that it matters, the short one
+  # that it is still going on. So nobody is woken up for five bad minutes that
+  # are over, and a small leak is noticed too. Numbers are those of Google's
+  # SRE workbook, chapter 5.
+  - name: service-goals
+    interval: 1m
+    rules:
+      - { record: "slo:budget", expr: vector(0.005), labels: { slo: login } }
+      - { record: "slo:budget", expr: vector(0.005), labels: { slo: booking } }
+      - { record: "slo:budget", expr: vector(0.01), labels: { slo: dispatch } }
+      - { record: "slo:budget", expr: vector(0.005), labels: { slo: live_position } }
+      - { record: "slo:budget", expr: vector(0.01), labels: { slo: payment } }
+
+      # Counted at Envoy, so also when core-platform is not there to count.
+      - record: slo:total:rate5m
+        expr: sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="login"}[5m]))
+        labels: { slo: login }
+      - record: slo:bad:rate5m
+        expr: sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="5"}[5m])) or vector(0)
+        labels: { slo: login }
+
+      - record: slo:total:rate5m
+        expr: sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="booking"}[5m]))
+        labels: { slo: booking }
+      - record: slo:bad:rate5m
+        expr: |
+          (sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}[5m])) or vector(0))
+          + ((sum(rate(http_server_requests_seconds_count{uri="/api/v1/trips",method="POST",status!~"5.."}[5m]))
+              - sum(rate(http_server_requests_seconds_bucket{uri="/api/v1/trips",method="POST",status!~"5..",le="1.0"}[5m]))) or vector(0))
+        labels: { slo: booking }
+
+      # A search that broke off is neither fast nor slow, but it is bad.
+      - record: slo:total:rate5m
+        expr: sum(rate(dispatch_delay_seconds_count[5m])) + sum(rate(dispatch_steps_seconds_count{result="failed"}[5m]))
+        labels: { slo: dispatch }
+      - record: slo:bad:rate5m
+        expr: |
+          sum(rate(dispatch_delay_seconds_count[5m])) - sum(rate(dispatch_delay_seconds_bucket{le="1.0"}[5m]))
+          + sum(rate(dispatch_steps_seconds_count{result="failed"}[5m]))
+        labels: { slo: dispatch }
+
+      # A phone that gets no socket cannot even send. A rider who is offline is no
+      # failure: the position is not lost, only nobody looks.
+      - record: slo:total:rate5m
+        expr: |
+          (sum(rate(gateway_ws_messages_total{result=~"ack|UNAVAILABLE"}[5m])) or vector(0))
+          + (sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="socket",envoy_response_code_class="5"}[5m])) or vector(0))
+        labels: { slo: live_position }
+      - record: slo:bad:rate5m
+        expr: |
+          (sum(rate(gateway_ws_messages_total{result="UNAVAILABLE"}[5m])) or vector(0))
+          + (sum(rate(gateway_tracking_positions_total{result="failed"}[5m])) or vector(0))
+          + (sum(rate(envoy_vhost_route_upstream_rq_xx{envoy_route="socket",envoy_response_code_class="5"}[5m])) or vector(0))
+        labels: { slo: live_position }
+
+      # Paid or declined, both are a decision. What is still open is seen by PaymentsStuck.
+      - record: slo:total:rate5m
+        expr: sum(rate(payments_decision_seconds_count[5m]))
+        labels: { slo: payment }
+      - record: slo:bad:rate5m
+        expr: sum(rate(payments_decision_seconds_count[5m])) - sum(rate(payments_decision_seconds_bucket{le="60.0"}[5m]))
+        labels: { slo: payment }
+
+      # How many times faster than allowed the budget is used up. 1: it lasts for
+      # exactly 30 days. No traffic: no value.
+      - { record: "slo:burn:5m", expr: "slo:bad:rate5m / (slo:total:rate5m > 0) / slo:budget" }
+      - { record: "slo:burn:30m", expr: "sum_over_time(slo:bad:rate5m[30m]) / (sum_over_time(slo:total:rate5m[30m]) > 0) / slo:budget" }
+      - { record: "slo:burn:1h", expr: "sum_over_time(slo:bad:rate5m[1h]) / (sum_over_time(slo:total:rate5m[1h]) > 0) / slo:budget" }
+      - { record: "slo:burn:6h", expr: "sum_over_time(slo:bad:rate5m[6h]) / (sum_over_time(slo:total:rate5m[6h]) > 0) / slo:budget" }
+      - { record: "slo:burn:3d", expr: "sum_over_time(slo:bad:rate5m[3d]) / (sum_over_time(slo:total:rate5m[3d]) > 0) / slo:budget" }
+      - { record: "slo:burn:7d", expr: "sum_over_time(slo:bad:rate5m[7d]) / (sum_over_time(slo:total:rate5m[7d]) > 0) / slo:budget" }
+
+      # 2 % of the 30 days' budget in one hour, or 5 % in six. The last condition
+      # (one value a minute, so times 60 is the number of events) keeps one failed
+      # test call at night from being "100 % of all bookings".
+      - alert: ServiceGoalBurnsFast
+        expr: |
+          (slo:burn:1h > 14.4 and slo:burn:5m > 14.4 and sum_over_time(slo:bad:rate5m[1h]) * 60 >= 10)
+          or (slo:burn:6h > 6 and slo:burn:30m > 6 and sum_over_time(slo:bad:rate5m[6h]) * 60 >= 10)
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.slo }} fails so often that the errors allowed for 30 days are used up {{ $value | printf \"%.0f\" }} times too fast"
+          action: "Dashboard Service goals shows since when. Which other alert came at the same time? If none: a failed request in Jaeger (http://localhost:16686, tag error=true) shows the step"
+
+      # 10 % of the budget in three days: nobody has to get up, but somebody has to look.
+      - alert: ServiceGoalBurnsSlowly
+        expr: slo:burn:3d > 1 and slo:burn:6h > 1 and sum_over_time(slo:bad:rate5m[3d]) * 60 >= 10
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.slo }} will miss its goal for 30 days if it goes on like this ({{ $value | printf \"%.1f\" }} times the allowed errors)"
+          action: "Not urgent, but no accident either: it has been going on for days. What was released last? Look for the most frequent error in the log"

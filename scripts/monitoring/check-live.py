@@ -24,11 +24,12 @@ RULES = pathlib.Path(__file__).resolve().parents[2] / "infra/prometheus/alerts.y
 # Started by hand (make core-run, make gateway-run); their metrics can only be
 # checked while they run.
 BY_HAND = {"core-platform": ("http_server_", "hikaricp_", "jvm_", "auth_", "redis_circuit_", "osrm_circuit_", "route_", "driver_", "pricing_", "surge_",
-                              "trips_", "trip_", "dispatch_", "outbox_", "payments_", "payment_provider_", "replica_", "ratings_", "gateway_calls_"),   # before the gateway's own gateway_*
+                              "trips_", "trip_", "dispatch_", "outbox_", "payments_", "payment_provider_", "replica_", "ratings_", "safety_", "calls_", "gateway_calls_"),   # before the gateway's own gateway_*
            "location-gateway": ("gateway_", "go_", "process_")}
 # Metrics that only appear once something happened.
 APPEAR_LATER = {
     "kafka_consumergroup_lag": "no consumer group yet",
+    "envoy_vhost_route_upstream_rq_xx": "nobody has logged in, booked or opened a socket yet",
     "envoy_cluster_ratelimit_over_limit": "no request was over a global limit yet",
     "envoy_cluster_ratelimit_failure_mode_allowed": "the rate limit service never failed yet",
 }
@@ -89,12 +90,12 @@ def main():
 
     _, rules = get(f"{PROM}/api/v1/rules")
     rules = [r for g in rules["data"]["groups"] for r in g["rules"]]
-    in_file = set(re.findall(r"^\s*- alert: (\w+)", RULES.read_text(), re.M))
+    in_file = set(re.findall(r'^\s*- (?:{ )?(?:alert|record): "?([\w:]+)', RULES.read_text(), re.M))
     loaded = {r["name"] for r in rules}
     report("Prometheus runs the rules of infra/prometheus/alerts.yml",
            [f"not loaded: {n} (make up reloads)" for n in sorted(in_file - loaded)] +
            [f"no longer in the file: {n}" for n in sorted(loaded - in_file)])
-    report(f"all {len(rules)} alert rules are loaded and use metrics that exist",
+    report(f"all {len(rules)} rules are loaded and use metrics that exist",
            ([] if rules else ["no rules"]) + [p for r in rules for p in problems(r["query"])])
     _, managers = get(f"{PROM}/api/v1/alertmanagers")
     report("Prometheus is connected to Alertmanager", [] if managers["data"]["activeAlertmanagers"] else ["it is not"])

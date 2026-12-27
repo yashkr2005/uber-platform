@@ -29,7 +29,7 @@
   {
    "type": "stat",
    "title": "Alerts firing",
-   "description": "Details: http://localhost:9093",
+   "description": "Details: http://localhost:9093. What people notice of it: dashboard 11, Service goals",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"

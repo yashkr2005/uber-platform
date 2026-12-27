@@ -1357,3 +1357,214 @@ tests:
             exp_annotations:
               summary: 'The copy of the database is away or too far behind; the main one answers history'
               action: "docker logs uber-postgres-replica. If it says 'requested WAL segment has already been removed', it was away for too long: make replica-rebuild"
+
+  - name: TripPartitionsEnd
+    interval: 1m
+    input_series:
+      - series: 'trips_partitions_left_seconds{instance="c:1"}'
+        values: '5187600-60x200'   # 60 days and an hour, and nobody creates new ones
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: TripPartitionsEnd
+        exp_alerts: []
+      - eval_time: 130m
+        alertname: TripPartitionsEnd
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'In 59d 22h 50m 0s there is no table for new trips any more'
+              action: "trip_partitions_ensure_failed in core-platform's log has the reason. By hand: SELECT ensure_monthly_partitions('trips')"
+
+  - name: UrgentCaseWaits
+    interval: 1m
+    input_series:
+      - series: 'safety_cases_oldest_urgent_seconds{instance="c:1"}'
+        values: '0 60 110 0x10 0 60 120 180 240 300'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: UrgentCaseWaits
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: UrgentCaseWaits
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'An urgent safety case has waited 5m 0s for a person'
+              action: "GET /api/v1/admin/safety/cases, the urgent ones come first. Call the rider, then the driver; the case shows where the car is"
+
+  - name: RidesNotWatched
+    interval: 1m
+    input_series:
+      # Each pod knows all rides and follows some of them.
+      - series: 'safety_rides_going{instance="c:1"}'
+        values: '100x40'
+      - series: 'safety_rides_going{instance="c:2"}'
+        values: '100x40'
+      - series: 'safety_rides_watched{instance="c:1"}'
+        values: '50x20 0x20'
+      - series: 'safety_rides_watched{instance="c:2"}'
+        values: '39x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: RidesNotWatched
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: RidesNotWatched
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'Nobody watches over 61 rides: no positions of these cars arrive'
+              action: "Do positions arrive at all (gateway_kafka_positions_total, lag of the group safety)? rides_not_read in core-platform's log: Postgres"
+
+  # What counts as good and bad, for each goal. Per minute: 60 events are 1 a second.
+  - name: service goals are measured
+    interval: 1m
+    input_series:
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="2"}'
+        values: '0+48x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="4"}'
+        values: '0+6x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="5"}'
+        values: '0+6x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="2"}'
+        values: '0+54x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}'
+        values: '0+6x20'
+      # 3 of the 54 took longer than a second. Those with 5xx are counted at Envoy already.
+      - series: 'http_server_requests_seconds_count{uri="/api/v1/trips",method="POST",status="201"}'
+        values: '0+54x20'
+      - series: 'http_server_requests_seconds_bucket{uri="/api/v1/trips",method="POST",status="201",le="1.0"}'
+        values: '0+51x20'
+      - series: 'http_server_requests_seconds_count{uri="/api/v1/trips",method="POST",status="503"}'
+        values: '0+6x20'
+      - series: 'http_server_requests_seconds_bucket{uri="/api/v1/trips",method="POST",status="503",le="1.0"}'
+        values: '0x20'
+      - series: 'http_server_requests_seconds_count{uri="/api/v1/trips",method="GET",status="200"}'
+        values: '0+600x20'
+      - series: 'dispatch_delay_seconds_count'
+        values: '0+54x20'
+      - series: 'dispatch_delay_seconds_bucket{le="1.0"}'
+        values: '0+48x20'
+      - series: 'dispatch_steps_seconds_count{result="failed"}'
+        values: '0+6x20'
+      - series: 'gateway_ws_messages_total{result="ack"}'
+        values: '0+48x20'
+      - series: 'gateway_ws_messages_total{result="UNAVAILABLE"}'
+        values: '0+6x20'
+      - series: 'gateway_ws_messages_total{result="INVALID_LOCATION"}'
+        values: '0+60x20'
+      - series: 'gateway_tracking_positions_total{result="failed"}'
+        values: '0+3x20'
+      - series: 'gateway_tracking_positions_total{result="rider_offline"}'
+        values: '0+30x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="socket",envoy_response_code_class="5"}'
+        values: '0+6x20'
+      - series: 'payments_decision_seconds_count'
+        values: '0+60x20'
+      - series: 'payments_decision_seconds_bucket{le="60.0"}'
+        values: '0+57x20'
+    promql_expr_test:
+      - expr: slo:total:rate5m
+        eval_time: 15m
+        exp_samples:
+          - { labels: 'slo:total:rate5m{slo="login"}', value: 1 }
+          - { labels: 'slo:total:rate5m{slo="booking"}', value: 1 }
+          - { labels: 'slo:total:rate5m{slo="dispatch"}', value: 1 }
+          - { labels: 'slo:total:rate5m{slo="live_position"}', value: 1 }
+          - { labels: 'slo:total:rate5m{slo="payment"}', value: 1 }
+      - expr: round(slo:bad:rate5m, 0.001)
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{slo="login"}', value: 0.1 }
+          - { labels: '{slo="booking"}', value: 0.15 }
+          - { labels: '{slo="dispatch"}', value: 0.2 }
+          - { labels: '{slo="live_position"}', value: 0.25 }
+          - { labels: '{slo="payment"}', value: 0.05 }
+      # 10 % errors where 0.5 % are allowed: 20 times too fast.
+      - expr: round(slo:burn:5m, 0.001)
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{slo="login"}', value: 20 }
+          - { labels: '{slo="booking"}', value: 30 }
+          - { labels: '{slo="dispatch"}', value: 20 }
+          - { labels: '{slo="live_position"}', value: 50 }
+          - { labels: '{slo="payment"}', value: 5 }
+
+  # Neither service runs: every number is missing at its source, and riders still see errors.
+  - name: service goals notice when nobody is there
+    interval: 1m
+    input_series:
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}'
+        values: '0+60x20'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="socket",envoy_response_code_class="5"}'
+        values: '0+60x20'
+    promql_expr_test:
+      - expr: slo:burn:5m
+        eval_time: 15m
+        exp_samples:
+          - { labels: 'slo:burn:5m{slo="booking"}', value: 200 }
+          - { labels: 'slo:burn:5m{slo="live_position"}', value: 200 }
+
+  # Two hours of peace, then one booking in six fails for 40 minutes, then it is over.
+  - name: ServiceGoalBurnsFast
+    interval: 1m
+    input_series:
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="2"}'
+        values: '0+100x300'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}'
+        values: '0x120 20+20x39 800x140'
+    alert_rule_test:
+      - eval_time: 130m
+        alertname: ServiceGoalBurnsFast
+        exp_alerts: []
+      - eval_time: 159m
+        alertname: ServiceGoalBurnsFast
+        exp_alerts:
+          - exp_labels: { severity: "critical", slo: "booking" }
+            exp_annotations:
+              summary: 'booking fails so often that the errors allowed for 30 days are used up 22 times too fast'
+              action: "Dashboard Service goals shows since when. Which other alert came at the same time? If none: a failed request in Jaeger (http://localhost:16686, tag error=true) shows the step"
+      # The last hours still look bad, but it has been over for more than 30 minutes.
+      - eval_time: 195m
+        alertname: ServiceGoalBurnsFast
+        exp_alerts: []
+
+  # At night: one booking every 20 minutes, and one of them fails.
+  - name: ServiceGoalBurnsFast stays quiet
+    interval: 1m
+    input_series:
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="2"}'
+        values: '0x19 1x19 2x19 2x60'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}'
+        values: '0x59 1x60'
+    alert_rule_test:
+      - eval_time: 63m
+        alertname: ServiceGoalBurnsFast
+        exp_alerts: []
+
+  # Eight hours with 1 % errors at login, twice what is allowed. And bookings with 0.4 %, which is within the goal.
+  - name: ServiceGoalBurnsSlowly
+    interval: 1m
+    input_series:
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="2"}'
+        values: '0+990x480'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="login",envoy_response_code_class="5"}'
+        values: '0+10x480'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="2"}'
+        values: '0+996x480'
+      - series: 'envoy_vhost_route_upstream_rq_xx{envoy_route="booking",envoy_response_code_class="5"}'
+        values: '0+4x480'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ServiceGoalBurnsSlowly
+        exp_alerts: []
+      - eval_time: 470m
+        alertname: ServiceGoalBurnsSlowly
+        exp_alerts:
+          - exp_labels: { severity: "warning", slo: "login" }
+            exp_annotations:
+              summary: 'login will miss its goal for 30 days if it goes on like this (2.0 times the allowed errors)'
+              action: "Not urgent, but no accident either: it has been going on for days. What was released last? Look for the most frequent error in the log"
+      - eval_time: 470m
+        alertname: ServiceGoalBurnsFast
+        exp_alerts: []

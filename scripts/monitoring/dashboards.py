@@ -103,9 +103,14 @@ def dashboard(uid, title, *panels):
 EDGE = 'envoy_http_conn_manager_prefix="ingress_http"'
 CORE_TIME = 'sum by (le) (rate(http_server_requests_seconds_bucket{job="core-platform"}' + RATE + '))'
 
+# The goals themselves are in infra/prometheus/alerts.yml, group service-goals.
+GOALS = [("login", "Login", "99.5 % of the calls get no error from us", 5), ("booking", "Booking", "99.5 % get no error from us and an answer within 1 s", 5),
+         ("dispatch", "Dispatch", "99 %: somebody looks for a driver within 1 s", 5),
+         ("live_position", "Live position", "99.5 % of the positions are taken and passed on", 5), ("payment", "Payment", "99 % are decided within a minute", 4)]
+
 DASHBOARDS = {
     "overview": dashboard("overview", "1. Overview: is everything all right?",
-        stat("Alerts firing", "Details: http://localhost:9093", 'count(ALERTS{alertstate="firing"}) or vector(0)', bad=1),
+        stat("Alerts firing", "Details: http://localhost:9093. What people notice of it: dashboard 11, Service goals", 'count(ALERTS{alertstate="firing"}) or vector(0)', bad=1),
         stat("Traffic", "Requests per second: all traffic through Envoy", f'sum(rate(envoy_http_downstream_rq_xx{{{EDGE}}}{RATE}))', "reqps"),
         stat("Failing (5xx)", "Share of requests that failed on our side",
              f'(sum(rate(envoy_http_downstream_rq_xx{{{EDGE},envoy_response_code_class="5"}}{RATE})) or vector(0)) / (sum(rate(envoy_http_downstream_rq_xx{{{EDGE}}}{RATE})) > 0) or vector(0)',
@@ -332,6 +337,44 @@ DASHBOARDS = {
               *[(r.replace("_", " "), f'sum(rate(replica_reads_total{{result="{r}"}}{RATE}))') for r in ("replica", "own_change", "behind", "failed", "refused")], unit="ops"),
         graph("How far the copy is behind", "Measured once a second, so about 1 s is as good as it gets; a gap means unknown", ("seconds", "max(replica_lag_seconds)"), unit="s", limit=5),
         graph("Ratings", "Per hour", ("{{stars}} stars", "sum by (stars) (increase(ratings_given_total[1h]))"))),
+
+    "goals": dashboard("goals", "11. Service goals",
+        *[stat(name, f"{goal}. Shown: how much of the errors allowed for 30 days the last 7 days alone have used up. 23 % is the same pace as the goal",
+               f'max(slo:burn:7d{{slo="{slo}"}}) * 7 / 30', "percentunit", width=width, warn=0.23, bad=1)
+          for slo, name, goal, width in GOALS],
+        graph("How fast the budget is used up: last hour", "1: exactly as fast as allowed. The alert comes at 14.4, if the last 5 minutes look the same",
+              *[(name, f'max(slo:burn:1h{{slo="{slo}"}})') for slo, name, _, _ in GOALS], limit=14.4),
+        graph("Last 6 hours", "The alert comes at 6, if the last 30 minutes look the same; above 1 for days, a mail without hurry",
+              *[(name, f'max(slo:burn:6h{{slo="{slo}"}})') for slo, name, _, _ in GOALS], limit=6),
+        graph("Share that went wrong", "Of all events of the last 5 minutes; no line: no traffic",
+              *[(name, f'max(slo:bad:rate5m{{slo="{slo}"}} / (slo:total:rate5m{{slo="{slo}"}} > 0))') for slo, name, _, _ in GOALS], unit="percentunit"),
+        graph("Events", "What the shares are made of", *[(name, f'max(slo:total:rate5m{{slo="{slo}"}})') for slo, name, _, _ in GOALS], unit="ops"),
+        graph("Time of a booking", "At core-platform. The goal is an answer within 1 s",
+              *[(f"{int(q * 100)} of 100 faster", f'histogram_quantile({q}, sum by (le) (rate(http_server_requests_seconds_bucket{{uri="/api/v1/trips",method="POST"}}{RATE})))') for q in (0.5, 0.99)],
+              unit="s", limit=1),
+        graph("Until somebody looks for a driver", "From the moment it was due: a booking, a driver who says no, or one who does not answer. The goal is 1 s",
+              *[(f"{int(q * 100)} of 100 faster", f"histogram_quantile({q}, sum by (le) (rate(dispatch_delay_seconds_bucket{RATE})))") for q in (0.5, 0.99)], unit="s", limit=1),
+        graph("Until a payment is decided", "From the order to the provider until its answer is in our books. The goal is a minute",
+              *[(f"{int(q * 100)} of 100 faster", f"histogram_quantile({q}, sum by (le) (rate(payments_decision_seconds_bucket{RATE})))") for q in (0.5, 0.99)], unit="s", limit=60),
+        stat("Time left in the tables for trips", "Until the first month without a partition: from then on nobody could book. A job keeps it above 88 days",
+             "min(trips_partitions_left_seconds)", "s", width=12)),
+
+    "safety": dashboard("safety", "12. Safety",
+        stat("Urgent cases", "Somebody may need help right now, and no person has looked yet", 'max(safety_cases_waiting{urgent="yes"})', width=6, bad=1),
+        stat("Waiting for", "The oldest urgent case", "max(safety_cases_oldest_urgent_seconds)", "s", width=6, warn=60, bad=120),
+        stat("Other cases", "Possible fraud, to be looked at in the next days. Nobody is blocked by them", 'max(safety_cases_waiting{urgent="no"})', width=6),
+        stat("Rides nobody watches", "No position of these cars has arrived yet. One or two that have just begun are normal",
+             "clamp_min(max(safety_rides_going) - sum(safety_rides_watched), 0)", width=6),
+        graph("Rides", "With a passenger; watched: their positions are checked", ("going on", "max(safety_rides_going)"), ("watched", "sum(safety_rides_watched)")),
+        graph("Positions checked", "unreadable: not in our format, left out", *[(r, f'sum(rate(safety_positions_total{{result="{r}"}}{RATE}))') for r in ("used", "unreadable")], unit="ops"),
+        graph("Riders asked or in need", "Per hour. help: the rider pressed the button; the others are what the program has noticed",
+              *[(k.replace("_", " "), f'sum(increase(safety_cases_opened_total{{kind="{k}"}}[1h]))') for k in ("help", "possible_crash", "route_left", "long_stop", "no_signal")]),
+        graph("Signs of fraud", "Per hour. same pair: the same two again and again; no movement: a trip that did not move; ended elsewhere: far from where it should; too fast: faster than a car",
+              *[(k.replace("_", " "), f'sum(increase(safety_cases_opened_total{{kind="{k}"}}[1h]))') for k in ("same_pair", "no_movement", "ended_elsewhere", "too_fast")]),
+        graph("How cases ended", "Per hour. rider ok: they said that all is well. Many false alarms mean that the limits in application.yml (uber.safety) are too strict",
+              *[(o.replace("_", " "), f'sum(increase(safety_cases_closed_total{{outcome="{o}"}}[1h]))') for o in ("rider_ok", "false_alarm", "helped", "confirmed")]),
+        graph("Calls between rider and driver", "Lines without real numbers; failed: the provider of the numbers did not answer",
+              *[(r, f'sum(rate(calls_lines_total{{result="{r}"}}{RATE}))') for r in ("ok", "failed")], unit="ops")),
 }
 
 
