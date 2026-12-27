@@ -98,6 +98,8 @@ jobs:
         run: |
           docker ps -a --format '{{.Names}} {{.Status}}'
           for c in core-migrate core-platform location-gateway envoy alertmanager; do echo "== $c"; docker logs --tail 40 "uber-$c" 2>&1 | cut -c1-1500; done
+      # Grype's database needs 4 GB, and by now the disk is full. Nobody here builds for Android or .NET.
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet && df -h /
       - run: make vuln-scan ONLY=ours
       # What has just been tested is what gets published, not a second build of it.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'

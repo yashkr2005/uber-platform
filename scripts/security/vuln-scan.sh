@@ -32,11 +32,14 @@ grype() {
     -v "$PWD":/repo:ro -v "$BUILD":/build:ro -v /var/run/docker.sock:/var/run/docker.sock --user 0 -w /repo "$GRYPE" $1
 }
 
-# scan WHAT LEVEL: one line when it is fine, the table when it is not.
+# scan WHAT LEVEL: one line when it is fine, the table when it is not, the reason when it did not work.
 scan() {
   local out what=$1 level=$2
   if out=$(grype "$what --only-fixed --fail-on $level --quiet --output table" 2>&1); then
     echo "ok   ${what#*:} ($(grep -c ' High ' <<<"$out" || true) fixable High)"
+  elif ! grep -q '^NAME' <<<"$out"; then   # no table: Grype found nothing because it could not look
+    printf 'bad  %s was not scanned:\n%s\n' "${what#*:}" "$(tail -4 <<<"$out")"
+    return 1
   else
     printf 'bad  %s\n%s\n' "${what#*:}" "$(grep -E "^NAME| Critical |$([[ $level = high ]] && echo ' High |')rror" <<<"$out")"
     return 1
