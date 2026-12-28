@@ -106,7 +106,7 @@ make images      # builds the images of both services (small, no shell, no right
 make prod-up     # the production profile: images, one open port, nothing that only pretends to work (STAND_INS=yes: with stand-ins)
 make ride        # one whole ride with two phones through the running stack: sign-up, offer, live position, PIN, payment
 make audit       # attacks the running stack, then looks for personal data and keys in what that left behind
-make load-test   # hundreds of phones that book rides and drive them; RATE=10 bookings a second, or SOCKETS=4000 phones
+make load-test   # hundreds of phones that book rides and drive them; RATE=10 bookings a second, RATE=60 OVERLOAD=yes, or SOCKETS=4000 phones
 make attacks     # floods of logins and codes and made-up IDs, all at once, while people ride: they must not notice
 make chaos       # kills and freezes one service after the other while people ride, then adds up the books; DRILL=redis: only that
 make backup      # copies the database now and proves that the copy works (it does so by itself every day)
@@ -782,7 +782,7 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 
 ## Load, attacks, outages
 
-Four drills, each against the finished images in the production profile: everything encrypted, all limits on. They run on GitHub's machines (`.github/workflows/drills.yml`), because the laptop this was written on slows down when it is hot. There it is one CPU core shown as two threads, 8 GB of memory, with the load generator on the same machine. GitHub has several kinds of processors, some half as fast again as others, so each result names its own. That is less than one small server, so the numbers show what one copy of each service does and where it ends. They do not show that anybody served a city.
+Four drills, each against the finished images in the production profile: everything encrypted, all limits on. They run on GitHub's machines (`.github/workflows/drills.yml`), because the laptop this was written on slows down when it is hot. Where nothing else is said, that is one CPU core shown as two threads and 8 GB of memory, with the load generator on the same machine. Public repositories get [twice as much](#twice-the-machine), and since 28 December 2026 this is one. GitHub has several kinds of processors, some half as fast again as others, so each result names its own. That is less than one small server, so the numbers show what one copy of each service does and where it ends. They do not show that anybody served a city.
 
 Each drill uses a database of its own, and the payment simulator an order book of its own (`tests/testbed.py`). It ends with **the books**: eleven questions to the database, to Kafka and to the simulator, among them whether a trip has two drivers, whether a driver is on two trips, whether a payment is missing or was made twice, whether the ledger adds up, and whether every event arrived. A fast answer is worth nothing if it was the wrong one.
 
@@ -836,6 +836,23 @@ Not on one machine, and nobody has tried it on many. What can be calculated from
 - **Rides:** a million a day are 12 a second on average, and several times that on a rainy evening. With 128 ms each, 60 a second keep 8 threads busy.
 - **What comes first when it grows:** Postgres takes all writes of all cities. Trips, payments and events would be split by city; the hexagon of the pickup already travels with every trip and every event. Redis and Kafka would run as clusters. Their keys and partitions are chosen for that, but it has never been tried here.
 - **What is ready:** no state in the services, limits that refuse early, partitions by driver and by trip, monthly tables, a copy of the database for reading.
+
+### Twice the machine
+
+The same drills on four threads and 16 GB:
+
+| | Two threads | Four threads |
+|---|---|---|
+| Ten bookings a second: tap to the driver's phone, 99 of 100 | 339 ms | 76 ms (AMD EPYC 7763) |
+| Twenty a second | too many | 42 ms (Intel Xeon 6975P-C) and 106 ms (AMD EPYC 9V45); no request refused |
+| More than it can do | 20 offered, 9 to 18 begun, 9 to 16 ended | 60 offered, 34 begun, 36 ended (AMD EPYC 9V45) |
+| 10,000 phones: a position is confirmed, 99 of 100 | 6 ms | 2 ms; the memory for each phone is the same |
+| Four attacks at once: 95 of 100 bookings | 110 ms | 26 ms |
+| core-platform is killed: the longest pause | 27 s | 17 s |
+
+- **Twice the machine does at least twice the work.** Nothing in the platform had to be set differently for it: how much it accepts, it finds out by itself. The processors differ, too: a ride cost 77 ms of CPU on the fastest and 149 ms on the slowest.
+- **Too much is still too much.** With 60 bookings a second offered, a third of 28,872 requests was refused, half of the riders waited longer than 15 s for a driver to be asked, and one in twenty longer than 107 s. But each of the 13,407 rides that had begun came to its end, and every finished one is paid once.
+- **The test for that had become worthless without failing.** Twenty bookings a second were twice what two threads can do, and for four they are easy: nothing was refused, and it was green. Now the rate follows the number of threads, and the test fails if hardly anything was refused (`OVERLOAD=yes`).
 
 ### Under attack (`make attacks`)
 

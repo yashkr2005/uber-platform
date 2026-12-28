@@ -44,6 +44,7 @@ On one CPU core (two threads) and 8 GB of memory, with everything encrypted and 
 | | |
 |---|---|
 | Ten rides beginning every second | from the tap on "Book" to the driver's phone in 64 ms for half of the riders and 339 ms for 99 of 100 (goal: 500 ms; one of five runs missed it with 619 ms); no request refused |
+| Twenty every second, on twice the machine | 42 and 106 ms for 99 of 100, in two runs; no request refused |
 | 10,000 phones connected at once | none cut off; 99 of 100 positions are confirmed within 6 ms; about 150 KB of memory per phone in Envoy and the gateway together |
 | Those 10,000 all arrive at the same time | every one is connected after 1 min 48 s |
 | Twice as many bookings as the machine can do | whoever has begun a ride gets to its end; the others are told to come back in a few seconds |
