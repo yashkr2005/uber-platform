@@ -85,8 +85,11 @@ public class TripHistory {
         TripStatus status = TripStatus.valueOf(r.status());
         long fare = r.finalFare() != null ? r.finalFare() : status == TripStatus.CANCELLED ? 0 : r.estimatedFare();
         boolean rider = as == Party.RIDER;
-        return new Entry(r.tripId(), status, VehicleTier.valueOf(r.vehicleTier()), new GeoPoint(r.pickupLat(), r.pickupLng()),
-                new GeoPoint(r.dropLat(), r.dropLng()), r.createdAt(), r.endedAt(), fare, r.currency(),
+        GeoPoint pickup = new GeoPoint(r.pickupLat(), r.pickupLng());
+        GeoPoint drop = new GeoPoint(r.dropLat(), r.dropLng());
+        boolean exact = rider || TripViews.mayKnowPlaces(r.endedAt());
+        return new Entry(r.tripId(), status, VehicleTier.valueOf(r.vehicleTier()), exact ? pickup : pickup.area(),
+                exact ? drop : drop.area(), r.createdAt(), r.endedAt(), fare, r.currency(),
                 rider && r.refunded() != null && r.refunded() > 0 ? r.refunded() : null, rider ? r.paymentStatus() : null, rider ? null : r.earned());
     }
 }

@@ -64,13 +64,15 @@ public class Trips {
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
     private final Timer timeToDriver;
+    private final LastPositions positions;
 
-    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, CancellationFees fees, ReadReplica replica, Tracing tracing,
+    public Trips(JdbcClient jdbc, RidePins pins, Outbox outbox, CancellationFees fees, LastPositions positions, ReadReplica replica, Tracing tracing,
                  ApplicationEventPublisher events, MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.pins = pins;
         this.outbox = outbox;
         this.fees = fees;
+        this.positions = positions;
         this.replica = replica;
         this.tracing = tracing;
         this.events = events;
@@ -150,12 +152,30 @@ public class Trips {
         });
     }
 
+    /**
+     * The driver says that they are at the pickup. Believed for the ride itself, also when the phone's GPS is wrong or its
+     * position is not known: a rider who stands beside the car wants to start. But the waiting, which can cost the rider a
+     * fee, only counts from the moment on in which the phone was really near. Whoever has tapped too early taps again.
+     */
     public Trip arrive(UUID tripId, UUID driverId) {
+        boolean near = nearPickup(tripId, driverId);
         return change(() -> {
             Locked trip = lockAs(tripId, driverId);
-            return trip.is(TripStatus.DRIVER_ARRIVED) ? trip.unchanged()
-                    : trip.done(write(trip.trip(), trip.active(), TripStatus.DRIVER_ARRIVED, trip.party(), "arrived_at = :at", Map.of(), Map.of()));
+            boolean again = trip.is(TripStatus.DRIVER_ARRIVED);
+            Trip after = again ? trip.trip()
+                    : write(trip.trip(), trip.active(), TripStatus.DRIVER_ARRIVED, trip.party(), "arrived_at = :at", Map.of(), Map.of());
+            if (near && trip.active().waitingSince() == null) {
+                jdbc.sql("UPDATE active_trips SET waiting_since = :at WHERE trip_id = :id")
+                        .param("at", Sql.time(again ? Instant.now() : after.arrivedAt())).param("id", tripId).update();
+            }
+            return again ? trip.unchanged() : trip.done(after);
         });
+    }
+
+    /** Asks Redis, so never in a transaction that holds a lock. */
+    private boolean nearPickup(UUID tripId, UUID driverId) {
+        return find(tripId).filter(trip -> driverId.equals(trip.driverId()))
+                .flatMap(trip -> positions.ifKnown(trip.cityId(), driverId).map(at -> fees.isNear(at, trip.pickup()))).orElse(false);
     }
 
     /**
@@ -213,23 +233,46 @@ public class Trips {
     public Trip complete(UUID tripId, UUID driverId) {
         return change(() -> {
             Locked trip = lockAs(tripId, driverId);
-            if (trip.is(TripStatus.COMPLETED)) {
-                return trip.unchanged();
-            }
-            Trip before = trip.trip();
-            Trip after = write(before, trip.active(), TripStatus.COMPLETED, trip.party(), "completed_at = :at, final_fare = estimated_fare", Map.of(),
-                    Map.of("fare", before.estimatedFare(), "currency", before.currency()));
-            end(after);
-            return trip.done(after);
+            return trip.is(TripStatus.COMPLETED) ? trip.unchanged() : complete(trip);
         });
+    }
+
+    private Done complete(Locked trip) {
+        Trip before = trip.trip();
+        Trip after = write(before, trip.active(), TripStatus.COMPLETED, trip.party(), "completed_at = :at, final_fare = estimated_fare", Map.of(),
+                Map.of("fare", before.estimatedFare(), "currency", before.currency()));
+        end(after);
+        return trip.done(after);
     }
 
     /** @throws ApiException 409 once the ride has started: only support can end it then */
     public Trip cancel(UUID tripId, UUID userId, CancelReason reason) {
+        // Not the one who has waited for a minute, driven on, and says "nobody there" from the next street.
+        boolean stillThere = reason == CancelReason.RIDER_NOT_THERE && nearPickup(tripId, userId);
         return change(() -> {
             Locked trip = lockAs(tripId, userId);
-            return trip.is(TripStatus.CANCELLED) ? trip.unchanged() : cancel(trip, trip.party(), reason);
+            return trip.is(TripStatus.CANCELLED) ? trip.unchanged() : cancel(trip, trip.party(), reason, stillThere);
         });
+    }
+
+    /**
+     * Support completes a ride whose driver cannot do it: the phone is broken, and the rider has arrived. Paid like any other.
+     *
+     * @param alsoSave runs in the same transaction, if this call ends the trip
+     * @return the trip, also if it had ended already; empty if there is no such trip
+     * @throws ApiException 409 if the ride has not started
+     */
+    public Optional<Trip> completeBySystem(UUID tripId, Consumer<Trip> alsoSave) {
+        return Optional.ofNullable(change(() -> {
+            Active active = lock("trip_id = :id", tripId).orElse(null);
+            Trip trip = find(tripId).orElse(null);
+            if (trip == null || trip.status().ended()) {
+                return new Done(trip, null, null);
+            }
+            Done done = complete(new Locked(trip, active, Party.SYSTEM));
+            alsoSave.accept(trip);
+            return done;
+        }));
     }
 
     /**
@@ -249,13 +292,13 @@ public class Trips {
             if (reason == CancelReason.NO_DRIVER_FOUND && trip.status() != TripStatus.REQUESTED) {
                 return new Done(trip, null, null);
             }
-            Done done = cancel(new Locked(trip, active, Party.SYSTEM), Party.SYSTEM, reason);
+            Done done = cancel(new Locked(trip, active, Party.SYSTEM), Party.SYSTEM, reason, false);
             alsoSave.accept(trip);
             return done;
         }));
     }
 
-    private Done cancel(Locked trip, Party who, CancelReason reason) {
+    private Done cancel(Locked trip, Party who, CancelReason reason, boolean stillThere) {
         if (!reason.isFor(who)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "REASON_NOT_ALLOWED", "This reason is not for you to give");
         }
@@ -263,7 +306,9 @@ public class Trips {
         if (trip.active() != null && trip.active().offerDriverId() != null) {
             details.put("offered_driver_id", trip.active().offerDriverId());   // takes the offer off that phone
         }
-        long fee = fees.fee(trip.trip(), who, reason, trip.active() == null ? null : trip.active().pickupEtaSeconds(), Instant.now());
+        Active active = trip.active();
+        long fee = fees.fee(trip.trip(), who, reason, active == null ? null : active.pickupEtaSeconds(),
+                active == null || who == Party.DRIVER && !stillThere ? null : active.waitingSince(), Instant.now());
         if (fee > 0) {
             details.put("fare", fee);   // starts the payment, see TripCharges
             details.put("currency", trip.trip().currency());
@@ -283,7 +328,7 @@ public class Trips {
 
     /** A row of active_trips. offerOpen: by the clock of the database. traceParent: see {@link Tracing}. */
     private record Active(UUID tripId, UUID driverId, UUID offerId, UUID offerDriverId, boolean offerOpen, int pinVersion, int pinAttempts,
-                          Integer pickupEtaSeconds, String traceParent) {
+                          Integer pickupEtaSeconds, Instant waitingSince, String traceParent) {
     }
 
     private record Locked(Trip trip, Active active, Party party) {
@@ -334,7 +379,7 @@ public class Trips {
     private Optional<Active> lock(String condition, UUID id) {
         return jdbc.sql("""
                         SELECT trip_id, driver_id, offer_id, offer_driver_id, coalesce(offer_expires_at > now(), false) AS offer_open,
-                               pin_version, pin_attempts, pickup_eta_seconds, trace_parent
+                               pin_version, pin_attempts, pickup_eta_seconds, waiting_since, trace_parent
                         FROM active_trips WHERE\s""" + condition + " FOR UPDATE")
                 .param("id", id).query(Active.class).optional();
     }

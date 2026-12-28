@@ -48,6 +48,7 @@ public class TripViews {
      * @param surge            1.40 = 40% more than normal, already in the fare
      * @param driver           for the rider, once there is one
      * @param pickupEtaSeconds for the rider: how long the driver needed to the pickup when they accepted
+     * @param waitingSince     while the driver waits at the pickup: since when it counts. Missing after "I am here" from too far away
      * @param ridePin          for the rider only, until the ride starts
      * @param cancellationFee  for the rider, until the ride starts: what it costs to cancel now
      * @param freeCancellationUntil for the rider: until then it costs nothing
@@ -60,7 +61,7 @@ public class TripViews {
                            long fare, String currency, BigDecimal surge,
                            Instant createdAt, Instant assignedAt, Instant arrivedAt, Instant startedAt, Instant completedAt, Instant cancelledAt,
                            Party cancelledBy, CancelReason cancellationReason,
-                           DriverCard driver, Integer pickupEtaSeconds, String ridePin, Long cancellationFee, Instant freeCancellationUntil, String rideCheck,
+                           DriverCard driver, Integer pickupEtaSeconds, Instant waitingSince, String ridePin, Long cancellationFee, Instant freeCancellationUntil, String rideCheck,
                            String riderName, BigDecimal riderRating) {
         /** Without the PIN. */
         @Override
@@ -74,32 +75,50 @@ public class TripViews {
                             int pickupEtaSeconds, long expiresInMs) {
     }
 
-    /** Everything an app needs after it was gone: a tunnel, a restart, a new phone. */
-    public record Current(TripView trip, OfferView offer) {
+    /**
+     * Everything an app needs after it was gone: a tunnel, a restart, a new phone.
+     *
+     * @param rideCheck for the rider: a question about a trip that is over already
+     */
+    public record Current(TripView trip, OfferView offer, RideQuestions.Open rideCheck) {
     }
 
-    record Pickup(Integer pickupEtaSeconds, int pinVersion) {
+    record Pickup(Integer pickupEtaSeconds, int pinVersion, Instant waitingSince) {
     }
 
     public TripView of(Trip t, UUID viewer) {
         boolean rider = t.partyOf(viewer) == Party.RIDER;
-        Pickup pickup = rider && waitingForStart(t) ? pickup(t.tripId()).orElse(null) : null;
-        return new TripView(t.tripId(), t.status(), t.version(), t.vehicleTier(), t.pickup(), t.drop(),
+        Pickup pickup = waitingForStart(t) ? pickup(t.tripId()).orElse(null) : null;
+        Pickup forRider = rider ? pickup : null;
+        boolean exact = rider || mayKnowPlaces(t.completedAt() != null ? t.completedAt() : t.cancelledAt());
+        return new TripView(t.tripId(), t.status(), t.version(), t.vehicleTier(), exact ? t.pickup() : t.pickup().area(), exact ? t.drop() : t.drop().area(),
                 t.finalFare() != null ? t.finalFare() : t.status() == TripStatus.CANCELLED ? 0 : t.estimatedFare(), t.currency(), t.surgeMultiplier(),
                 t.createdAt(), t.assignedAt(), t.arrivedAt(), t.startedAt(), t.completedAt(), t.cancelledAt(),
                 t.cancelledBy(), t.cancellationReason(),
                 rider && t.driverId() != null ? driver(t.driverId()) : null,
-                pickup == null ? null : pickup.pickupEtaSeconds(),
-                pickup == null ? null : pins.pin(t.tripId(), pickup.pinVersion()),
-                pickup == null ? null : fees.fee(t, Party.RIDER, CancelReason.CHANGED_MIND, pickup.pickupEtaSeconds(), Instant.now()),
-                pickup == null ? null : fees.freeUntil(t),
+                forRider == null ? null : forRider.pickupEtaSeconds(),
+                pickup == null ? null : pickup.waitingSince(),
+                forRider == null ? null : pins.pin(t.tripId(), forRider.pinVersion()),
+                forRider == null ? null : fees.fee(t, Party.RIDER, CancelReason.CHANGED_MIND, forRider.pickupEtaSeconds(), forRider.waitingSince(), Instant.now()),
+                forRider == null ? null : fees.freeUntil(t),
                 rider && mayBeAsked(t) ? questions.openFor(t.tripId()).orElse(null) : null,
                 rider ? null : firstName(t.riderId()), rider ? null : ratings.ofRider(t.riderId()));
     }
 
     public Current current(UUID userId) {
         Optional<Trip> trip = trips.current(userId);
-        return new Current(trip.map(t -> of(t, userId)).orElse(null), trip.isPresent() ? null : openOffer(userId).orElse(null));
+        return new Current(trip.map(t -> of(t, userId)).orElse(null), trip.isPresent() ? null : openOffer(userId).orElse(null),
+                questions.openFor(userId, trip.map(Trip::tripId).orElse(null)).orElse(null));
+    }
+
+    /**
+     * A driver has to find the door, and may have to come back for a lost phone. A day later it is nobody's business
+     * any more where their passengers live; the part of the town is enough to recognise a trip.
+     *
+     * @param ended null as long as it is going on
+     */
+    static boolean mayKnowPlaces(Instant ended) {
+        return ended == null || ended.isAfter(Instant.now().minus(Duration.ofDays(1)));
     }
 
     private Optional<OfferView> openOffer(UUID driverId) {
@@ -127,7 +146,7 @@ public class TripViews {
     }
 
     Optional<Pickup> pickup(UUID tripId) {
-        return jdbc.sql("SELECT pickup_eta_seconds, pin_version FROM active_trips WHERE trip_id = :id")
+        return jdbc.sql("SELECT pickup_eta_seconds, pin_version, waiting_since FROM active_trips WHERE trip_id = :id")
                 .param("id", tripId).query(Pickup.class).optional();
     }
 

@@ -85,6 +85,23 @@ class AdminTripIT extends IntegrationTest {
         assertThat(audit()).as("nothing happened, so nothing is written down").hasSize(1);
     }
 
+    /** The rider has arrived, and the phone that has to say so is broken. The driver has earned it all the same. */
+    @Test
+    void aRideThatWasDrivenCanBeCompleted() {
+        Map<String, Object> done = Map.of("note", "phone broke at the airport", "outcome", "COMPLETED");
+        String path = "/api/v1/admin/trips/" + trip + "/end";
+        is(api.post(path, admin.token(), done), 409, "INVALID_TRANSITION");   // nobody has got in yet
+        trips.start(trip, driver, api.get("/api/v1/trips/" + trip, road.login(rider).token()).body().path("ridePin").asString());
+        Answer ended = api.post(path, admin.token(), done);
+        assertThat(ended.body().path("status").asString()).as(ended.text()).isEqualTo("COMPLETED");
+        assertThat(ended.body().path("cancelledBy").isNull()).isTrue();
+        assertThat(audit()).containsExactly(Map.of("admin_id", admin.id(), "note", "phone broke at the airport", "was", "IN_PROGRESS"));
+        assertThat(road.status(driver)).isEqualTo("AVAILABLE");
+        await("it is paid", () -> road.count("SELECT count(*) FROM payments p JOIN trips t USING (trip_id) WHERE trip_id = ? AND p.amount = t.estimated_fare", trip) == 1);
+        assertThat(end(admin.token(), trip, "and now for free").body().path("status").asString()).as("an ended trip stays as it is").isEqualTo("COMPLETED");
+        assertThat(api.post(path, admin.token(), Map.of("note", "x", "outcome", "FREE")).status()).isEqualTo(400);
+    }
+
     @Test
     void onlyForAdminsAndOnlyWithAReason() {
         assertThat(end(road.login(rider).token(), trip, "x").status()).isEqualTo(403);

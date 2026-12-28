@@ -23,6 +23,7 @@ class TripStatusTest {
             "DRIVER_ARRIVED > CANCELLED by DRIVER",
             "DRIVER_ARRIVED > CANCELLED by SYSTEM",
             "IN_PROGRESS > COMPLETED by DRIVER",
+            "IN_PROGRESS > COMPLETED by SYSTEM",
             "IN_PROGRESS > CANCELLED by SYSTEM");
 
     @Test

@@ -14,6 +14,11 @@ public record GeoPoint(double lat, double lng) {
         }
     }
 
+    /** The part of the town: the nearest point of a grid of 0.01 degrees, about a kilometre. */
+    public GeoPoint area() {
+        return new GeoPoint(Math.round(lat * 1e2) / 1e2, Math.round(lng * 1e2) / 1e2);
+    }
+
     /**
      * The nearest point of a grid of 0.0001 degrees, at most 8 m away: closer than
      * GPS in a city. So the phones in front of one building ask for the same route.

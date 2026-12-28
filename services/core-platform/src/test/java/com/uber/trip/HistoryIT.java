@@ -25,6 +25,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -93,6 +94,21 @@ class HistoryIT extends IntegrationTest {
         assertThat(seen.stream().map(UuidV7::timestamp).toList()).as("newest first").isSortedAccordingTo(java.util.Comparator.reverseOrder());
     }
 
+    /** A driver who has brought somebody home does not have their address for ever. */
+    @Test
+    void aDayLaterADriverOnlySeesThePartOfTheTown() {
+        UUID today = ended(Instant.now().minus(Duration.ofHours(23)), "COMPLETED");
+        UUID before = ended(Instant.now().minus(Duration.ofHours(25)), "COMPLETED");
+        JsonNode list = api.get("/api/v1/me/trips", driver.token()).body().path("trips");
+        assertThat(list.get(0).path("pickup").path("lat").asDouble()).isEqualTo(Road.PICKUP.lat());
+        assertThat(list.get(1).path("pickup").path("lat").asDouble()).isEqualTo(12.97);
+        assertThat(list.get(1).path("pickup").path("lng").asDouble()).isEqualTo(77.59);
+        assertThat(api.get("/api/v1/trips/" + today, driver.token()).body().path("pickup").path("lat").asDouble()).isEqualTo(Road.PICKUP.lat());
+        assertThat(api.get("/api/v1/trips/" + before, driver.token()).body().path("pickup").path("lat").asDouble()).isEqualTo(12.97);
+        assertThat(api.get("/api/v1/trips/" + before, rider.token()).body().path("pickup").path("lat").asDouble()).as("their own trip").isEqualTo(Road.PICKUP.lat());
+        assertThat(api.get("/api/v1/me/trips", rider.token()).body().path("trips").get(1).path("pickup").path("lat").asDouble()).isEqualTo(Road.PICKUP.lat());
+    }
+
     @Test
     void eachRoleSeesTheirOwnTripsAndNumbers() {
         UUID done = ended(Instant.now().minusSeconds(5_000), "COMPLETED");
@@ -147,11 +163,13 @@ class HistoryIT extends IntegrationTest {
     void eachSideRatesOnce() {
         UUID trip = ended(Instant.now().minusSeconds(3_600), "COMPLETED");
         String path = "/api/v1/trips/" + trip + "/rating";
+        List<Integer> answers = Collections.synchronizedList(new ArrayList<>());   // an assertion in a thread of the pool would be lost with it
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             for (int i = 0; i < 10; i++) {
-                pool.execute(() -> assertThat(api.post(path, rider.token(), Map.of("stars", 1)).status()).isEqualTo(204));
+                pool.execute(() -> answers.add(api.post(path, rider.token(), Map.of("stars", 1)).status()));
             }
         }
+        assertThat(answers).hasSize(10).containsOnly(204);
         is(api.post(path, rider.token(), Map.of("stars", 5)), 409, "ALREADY_RATED");
         assertThat(api.post(path, driver.token(), Map.of("stars", 4)).status()).isEqualTo(204);
         assertThat(jdbc.queryForObject("SELECT rating_avg::text FROM drivers WHERE driver_id = ?", String.class, driver.id()))
@@ -172,14 +190,16 @@ class HistoryIT extends IntegrationTest {
     @Test
     void ratingsAtTheSameMomentAllCount() {
         List<Runnable> all = new ArrayList<>();
+        List<Integer> answers = Collections.synchronizedList(new ArrayList<>());
         for (int i = 0; i < 20; i++) {
             Account one = road.login(road.rider());
             UUID trip = road.ended(one.id(), driver.id(), Instant.now().minusSeconds(60 + i), "COMPLETED");
-            all.add(() -> assertThat(api.post("/api/v1/trips/" + trip + "/rating", one.token(), Map.of("stars", 3)).status()).isEqualTo(204));
+            all.add(() -> answers.add(api.post("/api/v1/trips/" + trip + "/rating", one.token(), Map.of("stars", 3)).status()));
         }
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
             all.forEach(pool::execute);
         }
+        assertThat(answers).hasSize(20).containsOnly(204);
         assertThat(jdbc.queryForMap("SELECT stars, ratings FROM rating_totals WHERE user_id = ?", driver.id())).containsEntry("stars", 60L).containsEntry("ratings", 20);
     }
 

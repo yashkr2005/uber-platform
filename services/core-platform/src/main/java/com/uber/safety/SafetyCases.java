@@ -192,8 +192,22 @@ public class SafetyCases implements RideQuestions {
     @Override
     public Optional<String> openFor(UUID tripId) {
         return jdbc.sql("SELECT kind FROM safety_cases WHERE trip_id = :trip AND status = 'ASKED' ORDER BY case_id DESC LIMIT 1")
-                .param("trip", tripId).query(String.class).optional()
-                .map(kind -> CaseKind.valueOf(kind).question.name().substring("RIDE_CHECK_REASON_".length()));
+                .param("trip", tripId).query(String.class).optional().map(SafetyCases::reason);
+    }
+
+    /** A driver can end the trip in the second in which we ask. An app that starts then has no trip any more, and would never show it. */
+    @Override
+    public Optional<Open> openFor(UUID riderId, UUID exceptAbout) {
+        record Asked(UUID tripId, String kind) {
+        }
+        return jdbc.sql("SELECT trip_id, kind FROM safety_cases WHERE rider_id = :rider AND status = 'ASKED' AND trip_id IS DISTINCT FROM CAST(:except AS uuid)"
+                        + " ORDER BY case_id DESC LIMIT 1")
+                .param("rider", riderId).param("except", exceptAbout).query(Asked.class).optional()
+                .map(asked -> new Open(asked.tripId(), reason(asked.kind())));
+    }
+
+    private static String reason(String kind) {
+        return CaseKind.valueOf(kind).question.name().substring("RIDE_CHECK_REASON_".length());
     }
 
     /**

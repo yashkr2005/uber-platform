@@ -1,6 +1,8 @@
 package com.uber.trip;
 
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import org.hibernate.validator.constraints.time.DurationMax;
@@ -28,8 +30,9 @@ public record TripProperties(@NotBlank String pinKey, @NotNull List<String> pinO
      * @param freeFor     so long after a driver has accepted, the rider can cancel for free
      * @param lateAfter   the driver is so much later than promised: free again
      * @param driverWaits so long a driver waits at the pickup before a rider who is not there owes the fee
+     * @param nearMeters  so near to the pickup a driver has to be for that
      */
-    public record Cancellation(@NotNull Duration freeFor, @NotNull Duration lateAfter, @NotNull Duration driverWaits) {
+    public record Cancellation(@NotNull Duration freeFor, @NotNull Duration lateAfter, @NotNull Duration driverWaits, @Min(20) @Max(5_000) int nearMeters) {
     }
 
     /** Without the key: settings end up in logs. */

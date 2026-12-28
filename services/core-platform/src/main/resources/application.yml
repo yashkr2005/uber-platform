@@ -303,6 +303,7 @@ uber:
       free-for: 3m              # after a driver has accepted
       late-after: 5m            # the driver is so much later than promised: free again
       driver-waits: 5m          # at the pickup, before "nobody there" costs the rider the fee
+      near-meters: 300          # and that near the driver's phone has to be, or the waiting does not count
 
   # --- Looking for a driver (com.uber.dispatch, Days 19-20) -------------------------
   dispatch:

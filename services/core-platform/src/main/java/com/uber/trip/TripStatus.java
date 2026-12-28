@@ -24,7 +24,8 @@ public enum TripStatus {
      * Every legal step. What is not here is refused: a rider cannot complete a trip,
      * nobody can start one before the driver has arrived, and an ended trip never
      * changes again. A ride that has started is only cancelled by us (support),
-     * because the rider sits in the car.
+     * because the rider sits in the car. We can also complete it, when the phone of a
+     * driver who has done the ride is broken.
      */
     private static final Map<TripStatus, Map<TripStatus, Set<Party>>> STEPS = Map.of(
             REQUESTED, Map.of(
@@ -37,7 +38,7 @@ public enum TripStatus {
                     IN_PROGRESS, Set.of(DRIVER),
                     CANCELLED, Set.of(RIDER, DRIVER, SYSTEM)),
             IN_PROGRESS, Map.of(
-                    COMPLETED, Set.of(DRIVER),
+                    COMPLETED, Set.of(DRIVER, SYSTEM),
                     CANCELLED, Set.of(SYSTEM)));
 
     public boolean allows(TripStatus next, Party who) {

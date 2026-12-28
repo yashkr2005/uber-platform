@@ -45,7 +45,7 @@ class TripPushes {
 
     /** After that the app has asked by itself, or the news would only confuse. */
     private static final Duration LATE = Duration.ofMinutes(2);
-    private static final Duration REMEMBERED = Duration.ofDays(1);
+    private static final Duration REMEMBERED = Duration.ofMinutes(10);   // longer than LATE: an event that comes after that is not shown in any case
 
     private enum Result { DELIVERED, NOT_REACHED, FAILED, REPEATED, LATE }
 

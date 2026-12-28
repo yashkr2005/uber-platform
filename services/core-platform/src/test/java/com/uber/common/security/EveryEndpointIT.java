@@ -107,9 +107,10 @@ class EveryEndpointIT extends IntegrationTest {
             GET    /api/v1/admin/users/{id}                     ADMIN            ANY
             POST   /api/v1/admin/users/{id}/block               ADMIN            ANY    reason
             POST   /api/v1/admin/users/{id}/unblock             ADMIN            ANY    reason
-            POST   /api/v1/admin/trips/{id}/end                 ADMIN            ANY    note
+            POST   /api/v1/admin/trips/{id}/end                 ADMIN            ANY    outcome note
             GET    /api/v1/admin/trips/{id}/payment             ADMIN            ANY
             POST   /api/v1/admin/trips/{id}/refund              ADMIN            ANY    amount alreadyRefunded driverPays note
+            POST   /api/v1/admin/trips/{id}/refund/again        ADMIN            ANY    note
             GET    /api/v1/admin/reconciliations/{day}          ADMIN            -
             GET    /api/v1/admin/safety/cases                   ADMIN            -
             GET    /api/v1/admin/safety/cases/{id}              ADMIN            ANY
@@ -118,17 +119,18 @@ class EveryEndpointIT extends IntegrationTest {
             """;
 
     /** A valid body for each call that needs one: else a foreign ID would be refused for the wrong reason. */
-    private static final Map<String, Map<String, ?>> VALID = Map.of(
-            "/api/v1/trips/{id}/cancel", Map.of("reason", "OTHER"),
-            "/api/v1/trips/{id}/rating", Map.of("stars", 1),
-            "/api/v1/trips/{id}/ride-check", Map.of("answer", "HELP"),
-            "/api/v1/trips/{id}/start", Map.of("pin", "0000"),
-            "/api/v1/admin/drivers/{id}/decisions", Map.of("action", "APPROVE", "version", 0),
-            "/api/v1/admin/users/{id}/block", Map.of("reason", "test"),
-            "/api/v1/admin/users/{id}/unblock", Map.of("reason", "test"),
-            "/api/v1/admin/trips/{id}/end", Map.of("note", "test"),
-            "/api/v1/admin/trips/{id}/refund", Map.of("amount", 100, "alreadyRefunded", 0, "driverPays", false, "note", "test"),
-            "/api/v1/admin/safety/cases/{id}/close", Map.of("outcome", "FALSE_ALARM", "note", "test"));
+    private static final Map<String, Map<String, ?>> VALID = Map.ofEntries(
+            Map.entry("/api/v1/trips/{id}/cancel", Map.of("reason", "OTHER")),
+            Map.entry("/api/v1/trips/{id}/rating", Map.of("stars", 1)),
+            Map.entry("/api/v1/trips/{id}/ride-check", Map.of("answer", "HELP")),
+            Map.entry("/api/v1/trips/{id}/start", Map.of("pin", "0000")),
+            Map.entry("/api/v1/admin/drivers/{id}/decisions", Map.of("action", "APPROVE", "version", 0)),
+            Map.entry("/api/v1/admin/users/{id}/block", Map.of("reason", "test")),
+            Map.entry("/api/v1/admin/users/{id}/unblock", Map.of("reason", "test")),
+            Map.entry("/api/v1/admin/trips/{id}/end", Map.of("note", "test")),
+            Map.entry("/api/v1/admin/trips/{id}/refund", Map.of("amount", 100, "alreadyRefunded", 0, "driverPays", false, "note", "test")),
+            Map.entry("/api/v1/admin/trips/{id}/refund/again", Map.of("note", "test")),
+            Map.entry("/api/v1/admin/safety/cases/{id}/close", Map.of("outcome", "FALSE_ALARM", "note", "test")));
 
     private enum Who {
         ANYBODY, SIGNED_IN, RIDER, DRIVER, RIDER_OR_DRIVER, ADMIN;
