@@ -256,7 +256,7 @@ class DriverApiIT extends IntegrationTest {
                 List<Future<Answer>> taps = new ArrayList<>();
                 for (int i = 0; i < 40; i++) {
                     boolean on = i % 2 == 0;
-                    taps.add(pool.submit(() -> online(driver, on)));
+                    taps.add(pool.submit(() -> tap(driver, on)));
                 }
                 for (Future<Answer> tap : taps) {
                     assertThat(tap.get().status()).isEqualTo(200);
@@ -423,6 +423,16 @@ class DriverApiIT extends IntegrationTest {
 
     private Answer online(Account driver, boolean online) {
         return api.put("/api/v1/driver/availability", driver.token(), Map.of("online", online));
+    }
+
+    /** As a phone does it: a tap that a busy pod has refused (RequestLimit) comes again. */
+    private Answer tap(Account driver, boolean online) throws InterruptedException {
+        Answer answer = online(driver, online);
+        for (int i = 0; i < 20 && answer.status() == 503 && "OVERLOADED".equals(answer.code()); i++) {
+            Thread.sleep(200);
+            answer = online(driver, online);
+        }
+        return answer;
     }
 
     private Account approve(Account driver) {
