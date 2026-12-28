@@ -37,8 +37,11 @@ def check(what, problem):
 
 
 def run(*command, stdin="", env=None, seconds=60):
-    """(exit code, what it has written)"""
-    done = subprocess.run(command, input=stdin, capture_output=True, text=True, errors="replace", timeout=seconds, env={**os.environ, "PATH": PATH, **(env or {})})
+    """(exit code, what it has written); the code is 124 for a command that did not end in time, as with `timeout`"""
+    try:
+        done = subprocess.run(command, input=stdin, capture_output=True, text=True, errors="replace", timeout=seconds, env={**os.environ, "PATH": PATH, **(env or {})})
+    except subprocess.TimeoutExpired as e:   # bytes, even with text=True
+        return 124, "".join((part or b"").decode(errors="replace") for part in (e.stdout, e.stderr)) + f"\n{' '.join(command[:2])}: no end after {seconds} s"
     return done.returncode, done.stdout + done.stderr
 
 

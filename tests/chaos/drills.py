@@ -135,7 +135,7 @@ def main():
                     since = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 7200))
                     code, text = run(str(ROOT / "scripts/ops/events-resend.sh"), env={"SINCE": since, "EVENTS_DB": DB}, seconds=240)
                     check(f"{name}: the database sends its events again", "" if code == 0 else text[-600:])
-                    print("  " + " ".join(line for line in text.split("\n") if "Sent again" in line or "All of them" in line))
+                    print("  " + " ".join(line for line in text.split("\n") if "The topics are" in line or "Sent again" in line or "All of them" in line))
                     repaired = broken
                 else:
                     broken, again = kill(service)

@@ -8,6 +8,11 @@
 # the broker itself (super.users).
 # =============================================================================
 set -e
+# Each call below starts a whole Java program, a dozen in all. After a lost disk nobody pays until the
+# last one has ended (docs/RUNBOOKS.md), so they start light: half the work for the computer. The first
+# one leaves the loaded classes in a file for all others.
+export KAFKA_JVM_PERFORMANCE_OPTS="-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+AutoCreateSharedArchive -XX:SharedArchiveFile=/tmp/kafka-tools.jsa"
+export KAFKA_JMX_OPTS=" "   # nobody watches these from outside, and with it the file would not fit
 B="--bootstrap-server ${BROKER:-kafka:29092} --command-config /client.properties"
 
 topic() { # NAME RETENTION [more settings]

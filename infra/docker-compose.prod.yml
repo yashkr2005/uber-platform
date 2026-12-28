@@ -173,7 +173,7 @@ services:
   pgbouncer: { <<: *service, cpu_shares: 4096, ports: !reset [], mem_limit: 64m, networks: !override [data] }
   redis: { <<: *service, cpu_shares: 4096, ports: !reset [], mem_limit: 640m, memswap_limit: 640m, networks: !override [data] }
   kafka: { <<: *service, ports: !reset [], mem_limit: 1g, memswap_limit: 1g, networks: !override [data] }
-  kafka-init: { networks: !override [data] }
+  kafka-init: { cpu_shares: 4096, networks: !override [data] }   # after a lost disk everybody waits for it
   db-roles: { networks: !override [data] }
   osrm: { <<: *service, networks: !override [routing] }
 

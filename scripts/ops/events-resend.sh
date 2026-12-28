@@ -18,6 +18,7 @@ since=$(python3 scripts/ops/when.py "${SINCE:-}")
 in_db() { docker exec -i -e PGOPTIONS="-c events.since=${since// /\\ }" uber-postgres psql -U "$(env_of POSTGRES_USER)" -d "$db" -XAt -v ON_ERROR_STOP=1 "$@"; }
 
 docker start -a uber-kafka-init      # the topics, and who may use them; what is there stays
+echo "The topics are there after $SECONDS s."
 now=$(in_db -c "SELECT now()")       # people go on riding: only what is older has to be sent before this ends
 echo "Sent again: $(in_db < infra/postgres/events-resend.sql | sed 's/^UPDATE //') events."
 began=$SECONDS
