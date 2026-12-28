@@ -3,6 +3,7 @@ package com.uber.payment;
 import com.uber.admin.AuditLog;
 import com.uber.common.web.ApiException;
 import com.uber.payment.Payments.Refund;
+import com.uber.payment.Payments.SentAgain;
 import com.uber.payment.Reconciliation.Difference;
 import com.uber.payment.Reconciliation.Report;
 import jakarta.validation.Valid;
@@ -44,16 +45,19 @@ public class AdminPaymentController {
         this.audit = audit;
     }
 
-    /** @param tax platformFee driverShare: the parts of the amount */
+    /**
+     * @param tax            platformFee driverShare: the parts of the amount
+     * @param refundNotSent  of what was refunded: the bank has refused it so often that we have stopped; see {@link #refundAgain}
+     */
     public record PaymentView(UUID tripId, UUID paymentId, String kind, String status, String failure, long amount, long tax, long platformFee,
-                              long driverShare, long refunded, String currency, UUID riderId, UUID driverId, Instant createdAt, Instant paidAt) {
+                              long driverShare, long refunded, long refundNotSent, String currency, UUID riderId, UUID driverId, Instant createdAt, Instant paidAt) {
     }
 
     @GetMapping("/api/v1/admin/trips/{id}/payment")
     public PaymentView payment(@PathVariable UUID id) {
         Payment p = payments.find(id).orElseThrow(Payments::notFound);
         return new PaymentView(p.tripId(), p.paymentId(), p.kind().name(), p.status().name(), p.failureCode(), p.amount(), p.tax(), p.platformFee(),
-                p.driverShare(), p.refunded(), p.currency(), p.riderId(), p.driverId(), p.createdAt(), p.paidAt());
+                p.driverShare(), p.refunded(), payments.refundGivenUp(p.paymentId()), p.currency(), p.riderId(), p.driverId(), p.createdAt(), p.paidAt());
     }
 
     /**
@@ -79,6 +83,20 @@ public class AdminPaymentController {
         });
     }
 
+    public record AgainRequest(@NotBlank @Size(max = 500) @Pattern(regexp = "[^\\p{Cntrl}]*", message = "must not contain control characters") String note) {
+    }
+
+    /**
+     * For a refund that failed so often that it does not go out by itself any more. Nothing is decided again: the same money.
+     *
+     * @throws ApiException 409 NO_FAILED_REFUND
+     */
+    @PostMapping("/api/v1/admin/trips/{id}/refund/again")
+    public SentAgain refundAgain(@AuthenticationPrincipal Jwt token, @PathVariable UUID id, @Valid @RequestBody AgainRequest request) {
+        return payments.refundAgain(id, again -> audit.record(UUID.fromString(token.getSubject()), "REFUND_SENT_AGAIN", "TRIP", id,
+                Map.of("amount", again.amount(), "currency", again.currency(), "orders", again.orders(), "note", request.note().strip())));
+    }
+
     /** @param list the first 200 */
     public record ReconciliationView(Report report, List<Difference> list) {
     }
@@ -86,8 +104,14 @@ public class AdminPaymentController {
     /** @throws ApiException 404 if nobody has compared this day */
     @GetMapping("/api/v1/admin/reconciliations/{day}")
     public ReconciliationView reconciliation(@PathVariable LocalDate day) {
-        Report report = reconciliation.report(day).orElseThrow(() ->
-                new ApiException(HttpStatus.NOT_FOUND, "NOT_RECONCILED", "This day has not been compared"));
+        if (day.isBefore(Receipts.FIRST_DAY) || day.isAfter(LocalDate.now().plusYears(1))) {
+            throw notReconciled();
+        }
+        Report report = reconciliation.report(day).orElseThrow(AdminPaymentController::notReconciled);
         return new ReconciliationView(report, reconciliation.differences(day, DIFFERENCES));
+    }
+
+    private static ApiException notReconciled() {
+        return new ApiException(HttpStatus.NOT_FOUND, "NOT_RECONCILED", "This day has not been compared");
     }
 }

@@ -76,6 +76,12 @@ spring:
         # Shows up in pg_stat_activity, so DBAs can see who runs a query.
         ApplicationName: core-platform
 
+  jackson:
+    deserialization:
+      # 1.9 for a whole number is a mistake of the caller, and not 1. An amount of money that is
+      # quietly cut off is the worst place to find out.
+      accept-float-as-int: false
+
   jpa:
     # Release the DB connection as soon as the transaction ends, not at the end
     # of the HTTP request (default "true" holds it during slow OSRM calls and
@@ -321,6 +327,7 @@ uber:
     platform-fee-percent: 20
     time-zone: Asia/Kolkata     # a day of the books begins and ends here
     reconcile-at: "04:00"       # the day before is compared, while few people drive
+    look-for-missed-trips: 10m  # ended, and no payment: the event in Kafka was lost (MissedTrips)
     provider:
       # No real provider yet: it needs a registered business. This one says "paid" and moves no
       # money, so the app refuses to start with it unless development integrations are allowed.

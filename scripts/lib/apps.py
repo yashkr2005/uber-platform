@@ -208,6 +208,11 @@ class Person:
                 return ""
             self.login()
             answer = edge("POST", "/api/v1/me/deletion", self.token, {"password": self.password})
+        # The last ride is still being paid: some seconds, or a minute when the first try failed.
+        until = time.time() + 90
+        while answer.status == 409 and answer.json.get("code") == "PAYMENT_DUE" and time.time() < until:
+            time.sleep(2)
+            answer = edge("POST", "/api/v1/me/deletion", self.token, {"password": self.password})
         return "" if answer.status in (200, 202, 204) else f"{self.name}: {answer}"
 
 

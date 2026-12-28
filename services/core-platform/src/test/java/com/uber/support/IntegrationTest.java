@@ -102,6 +102,7 @@ import java.util.stream.Stream;
                 "uber.trips.cancellation.free-for=2s", "uber.trips.cancellation.driver-waits=2s",
                 "uber.payments.provider.poll=100ms", "uber.payments.provider.timeout=500ms", "uber.payments.provider.answer-within=500ms",
                 "uber.payments.provider.circuit-breaker.wait-in-open-state=1s",
+                "uber.payments.look-for-missed-trips=2h",   // tests have ended trips without a payment; PaymentsIT looks itself
                 "uber.safety.ops-mail=it-safety@uber-platform.test",
                 "uber.routing.osrm-url=http://127.0.0.1:1",   // nobody there: OsrmIT tests the real one
         })

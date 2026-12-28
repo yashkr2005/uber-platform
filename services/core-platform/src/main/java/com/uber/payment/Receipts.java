@@ -20,6 +20,8 @@ import java.util.UUID;
 public class Receipts {
 
     static final int MAX_DAYS = 62;
+    /** There was nothing before it. */
+    static final LocalDate FIRST_DAY = LocalDate.of(2020, 1, 1);
 
     private final Trips trips;
     private final ReadReplica replica;
@@ -67,6 +69,10 @@ public class Receipts {
      * it was decided. Days without any movement are left out.
      */
     public List<Day> earnings(UUID driverId, LocalDate from, LocalDate to) {
+        LocalDate today = LocalDate.now(zone);
+        if (from.isBefore(FIRST_DAY) || to.isAfter(today.plusYears(1))) {   // a year with nine digits is a date for Java and none for Postgres
+            throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_PERIOD", "Not before " + FIRST_DAY + ", and at most a year from now");
+        }
         if (to.isBefore(from) || ChronoUnit.DAYS.between(from, to) >= MAX_DAYS) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "INVALID_PERIOD", "At most " + MAX_DAYS + " days, and from not after to");
         }

@@ -48,7 +48,10 @@ public class Reconciliation {
 
     /**
      * Each query finds one kind of difference: subject_id, expected, found.
-     * :from and :to are IDs (the first of the day and of the next one), :day is the day.
+     * :from and :to are IDs, the first of an hour and of the next one, :start and :end the same as times, :day is the day.
+     *
+     * <p>Hour by hour, because the app gives up a statement after ten seconds. A check of the whole day in one statement
+     * needs those for some 100,000 trips, and then it would fail every night from the day on which there are that many.
      */
     private static final Map<String, String> CHECKS = checks();
 
@@ -65,11 +68,11 @@ public class Reconciliation {
                 SELECT t.trip_id, coalesce(t.final_fare, 0) || ' ' || t.currency, p.amount || ' ' || p.currency FROM""" + endedTrips + """
                  JOIN payments p ON p.trip_id = t.trip_id
                 WHERE (p.amount, p.currency) IS DISTINCT FROM (t.final_fare, t.currency)""");
-        // The trip may be from the evening before.
+        // The trip may be from the evening before, or from last week if the payment had to wait. Its ID says when it was booked.
         checks.put("PAYMENT_WITHOUT_TRIP", """
                 SELECT p.trip_id, NULL, p.amount || ' ' || p.currency FROM payments p
                 WHERE p.payment_id >= :from AND p.payment_id < :to
-                  AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.trip_id = p.trip_id AND t.created_at >= :dayBefore AND t.created_at < :end)""");
+                  AND NOT EXISTS (SELECT 1 FROM trips t WHERE t.trip_id = p.trip_id AND t.created_at = uuid_v7_to_timestamptz(p.trip_id))""");
         // The night after its day, no trip should still be going on.
         checks.put("TRIP_NOT_ENDED", "SELECT t.trip_id, NULL, t.status FROM" + endedTrips + " WHERE t.status NOT IN ('COMPLETED', 'CANCELLED')");
         checks.put("PAYMENT_NOT_DECIDED", """
@@ -85,6 +88,18 @@ public class Reconciliation {
                                      FROM ledger_transactions l JOIN ledger_entries e ON e.transaction_id = l.transaction_id
                                      WHERE l.trip_id = p.trip_id AND e.account_type = 'RIDER'), 0) AS found
                     FROM payments p WHERE p.payment_id >= :from AND p.payment_id < :to) x
+                WHERE x.expected <> x.found""");
+        // What the riders got back, or will get, is what was decided, and every charge that came too often. The books alone do not
+        // show it: money that goes out twice is written down twice. Compared on the day on which a refund was ordered.
+        checks.put("REFUND_DIFFERS", """
+                SELECT x.trip_id, x.expected::text, x.found::text FROM (
+                    SELECT p.trip_id,
+                           p.refunded + coalesce((SELECT sum(o.amount) FROM payment_orders o WHERE o.payment_id = p.payment_id AND o.kind = 'CHARGE'
+                                                  AND o.status = 'SUCCEEDED' AND o.order_id IS DISTINCT FROM p.paid_by), 0) AS expected,
+                           coalesce((SELECT sum(o.amount) FROM payment_orders o WHERE o.payment_id = p.payment_id AND o.kind <> 'CHARGE'
+                                     AND o.status IN ('OPEN', 'SUCCEEDED')), 0) AS found
+                    FROM payments p WHERE p.payment_id IN (SELECT payment_id FROM payment_orders
+                                                           WHERE created_at >= :start AND created_at < :end AND kind <> 'CHARGE')) x
                 WHERE x.expected <> x.found""");
         checks.put("LEDGER_NOT_BALANCED", """
                 SELECT transaction_id, '0', sum(CASE WHEN direction = 'DEBIT' THEN amount_minor_units ELSE -amount_minor_units END)::text
@@ -103,10 +118,10 @@ public class Reconciliation {
                 WHERE s.day = :day AND (s.amount <> o.amount OR s.currency <> o.currency
                     OR s.kind <> CASE WHEN o.kind = 'CHARGE' THEN 'charge' ELSE 'refund' END
                     OR s.status <> CASE o.status WHEN 'OPEN' THEN 'PROCESSING' ELSE o.status END)""");
-        // An order may reach the provider a day or two after it was made, if the provider was down.
+        // By the provider's clock: an order may reach it days after it was made, if it was down.
         checks.put("UNKNOWN_TO_PROVIDER", """
                 SELECT o.order_id, o.kind || ' ' || o.status || ' ' || o.amount || ' ' || o.currency, NULL FROM payment_orders o
-                WHERE o.order_id >= :fromEarlier AND o.order_id < :to AND o.provider_created_at >= :start AND o.provider_created_at < :end
+                WHERE o.provider_created_at >= :start AND o.provider_created_at < :end
                   AND NOT EXISTS (SELECT 1 FROM payment_statements s WHERE s.day = :day AND s.order_id = o.order_id)""");
         return checks;
     }
@@ -202,8 +217,7 @@ public class Reconciliation {
     }
 
     private Report compare(LocalDate day, Instant start, Instant end) {
-        Map<String, Object> params = Map.of("day", day, "start", Sql.time(start), "end", Sql.time(end), "dayBefore", Sql.time(start.minus(Duration.ofDays(1))),
-                "from", UuidV7.lowerBound(start), "to", UuidV7.lowerBound(end), "fromEarlier", UuidV7.lowerBound(start.minus(Duration.ofDays(3))));
+        Map<String, Object> params = between(day, start, end);
         jdbc.sql("DELETE FROM reconciliations WHERE day = :day").param("day", day).update();   // and its differences with it
         jdbc.sql("""
                         INSERT INTO reconciliations (day, trips, payments, statement, differences) SELECT :day,
@@ -213,11 +227,28 @@ public class Reconciliation {
                 .params(params).update();
         int found = 0;
         for (Map.Entry<String, String> check : CHECKS.entrySet()) {
-            found += jdbc.sql("INSERT INTO reconciliation_differences (day, kind, subject_id, expected, found) SELECT :day, '" + check.getKey()
-                    + "', d.* FROM (" + check.getValue() + ") d").params(params).update();
+            if (check.getValue().contains("s.day = :day")) {   // the statement of the provider has a day and no hours; two lists of IDs, which is quick
+                found += save(check, params);
+                continue;
+            }
+            Instant next;
+            for (Instant hour = start; hour.isBefore(end); hour = next) {
+                next = hour.plus(Duration.ofHours(1)).isBefore(end) ? hour.plus(Duration.ofHours(1)) : end;
+                found += save(check, between(day, hour, next));
+            }
         }
         return jdbc.sql("UPDATE reconciliations SET differences = :found WHERE day = :day RETURNING day, trips, payments, statement, differences, finished_at")
                 .param("found", found).param("day", day).query(Report.class).single();
+    }
+
+    private static Map<String, Object> between(LocalDate day, Instant start, Instant end) {
+        return Map.of("day", day, "start", Sql.time(start), "end", Sql.time(end), "from", UuidV7.lowerBound(start), "to", UuidV7.lowerBound(end));
+    }
+
+    /** A trip can be in the lists of two hours, if there was a refund in both. It is one difference. */
+    private int save(Map.Entry<String, String> check, Map<String, Object> params) {
+        return jdbc.sql("INSERT INTO reconciliation_differences (day, kind, subject_id, expected, found) SELECT :day, '" + check.getKey()
+                + "', d.* FROM (" + check.getValue() + ") d ON CONFLICT DO NOTHING").params(params).update();
     }
 
     public Optional<Report> report(LocalDate day) {

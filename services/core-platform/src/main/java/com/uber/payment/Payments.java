@@ -20,6 +20,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -79,6 +80,7 @@ public class Payments {
     private final ApplicationEventPublisher events;
     private final MeterRegistry meters;
     private final Timer decision;
+    private final Counter refundedTwice;
     private final TransactionTemplate transaction;
 
     public Payments(JdbcClient jdbc, Ledger ledger, PaymentProperties properties, ReadReplica replica, Tracing tracing, ApplicationEventPublisher events,
@@ -93,6 +95,8 @@ public class Payments {
         this.transaction = new TransactionTemplate(transactions);
         this.decision = Timer.builder("payments.decision").description("From the order to charge a rider until the provider's answer was in the books")
                 .serviceLevelObjectives(Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofMinutes(1), Duration.ofMinutes(5), Duration.ofMinutes(15))
+                .register(meters);
+        this.refundedTwice = Counter.builder("payments.refunds.twice").description("Refunds that went out twice: somebody has to get the money back")
                 .register(meters);
         for (Payment.Status status : Payment.Status.values()) {   // all from the start: a graph shows 0, not a gap
             changes(status);
@@ -122,7 +126,7 @@ public class Payments {
             ledger.post("charge:" + tripId, kind == Payment.Kind.FARE ? Type.TRIP_CHARGE : Type.CANCELLATION_FEE, tripId, currency,
                     debit(Account.RIDER, riderId, amount), credit(Account.DRIVER, driverId, split.driverShare()),
                     credit(Account.PLATFORM_REVENUE, null, split.platformFee()), credit(Account.TAX_PAYABLE, null, split.tax()));
-            order(id, PaymentOrder.Kind.CHARGE, null, amount, currency, Duration.ZERO);
+            order(tripId, id, PaymentOrder.Kind.CHARGE, null, null, amount, currency, Duration.ZERO);
             return true;
         }));
         if (opened) {
@@ -134,6 +138,11 @@ public class Payments {
     }
 
     // --- The provider has answered -------------------------------------------------------------
+
+    /** The provider has the order and works on it: the usual answer to a new one. Nothing changes, so nothing is locked. */
+    void stillProcessing() {
+        answers(Result.PROCESSING).increment();
+    }
 
     /** Takes over what the provider says about an order: by webhook, or because we have asked. */
     Result settle(OrderState state) {
@@ -168,7 +177,7 @@ public class Payments {
         }
         PaymentOrder order = jdbc.sql("SELECT " + PaymentOrder.COLUMNS + " FROM payment_orders WHERE order_id = :id")
                 .param("id", state.orderId()).query(PaymentOrder.class).single();
-        if (state.amount() != order.amount() || !state.currency().equals(order.currency()) || !state.kind().equals(order.kind().atProvider())) {
+        if (!order.matches(state)) {
             return Result.MISMATCH;
         }
         if (state.status() == PaymentProvider.Status.PROCESSING) {
@@ -209,7 +218,7 @@ public class Payments {
                 debit(Account.PAYMENT_GATEWAY_CLEARING, null, order.amount()), credit(Account.RIDER, payment.riderId(), order.amount()));
         if (payment.status() == Payment.Status.PAID || payment.status() == Payment.Status.WAIVED) {
             // An order that was "declined" went through after all, and the rider has paid with another one, or did not have to.
-            order(payment.paymentId(), PaymentOrder.Kind.RETURN, order.orderId(), order.amount(), order.currency(), Duration.ZERO);
+            order(payment.tripId(), payment.paymentId(), PaymentOrder.Kind.RETURN, order.orderId(), null, order.amount(), order.currency(), Duration.ZERO);
             log.atWarn().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId()).log("paid_twice_returning_it");
             return;
         }
@@ -227,20 +236,64 @@ public class Payments {
         afterwards[0] = () -> decided(payment, Payment.Status.FAILED, tookMs);
     }
 
+    /** How the orders of one debt stand, see {@link PaymentOrder#refundOf}. */
+    private record Debt(long open, long succeeded, long failed) {
+    }
+
     private void refundEnded(Payment payment, PaymentOrder order, PaymentOrder.Status now) {
+        UUID first = order.refundOf() == null ? order.orderId() : order.refundOf();
         if (now == PaymentOrder.Status.SUCCEEDED) {
             ledger.post("refunded:" + order.orderId(), Type.REFUND_PAID, payment.tripId(), order.currency(),
                     debit(Account.RIDER, payment.riderId(), order.amount()), credit(Account.PAYMENT_GATEWAY_CLEARING, null, order.amount()));
+            // It may have been "failed" before, and another one waits to go out in its place. That one is not needed any more.
+            // One that has been sent already cannot be taken back here: PaymentOrders asks about this one before it sends that one.
+            jdbc.sql("UPDATE payment_orders SET status = 'CANCELLED', ended_at = now() WHERE payment_id = :id AND refund_of = :first AND status = 'OPEN' AND tries = 0")
+                    .param("id", payment.paymentId()).param("first", first).update();
+            if (debt(payment, first).succeeded() > 1) {
+                refundedTwice.increment();
+                log.atError().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId()).log("refund_paid_twice");
+            }
             return;
         }
-        // The books say that we owe it, so it goes out again, as a new order: the old one is over for the provider.
-        long failed = jdbc.sql("SELECT count(*) FROM payment_orders WHERE payment_id = :id AND kind <> 'CHARGE' AND status = 'FAILED'")
-                .param("id", payment.paymentId()).query(Long.class).single();
-        if (failed < MAX_ORDERS) {
-            order(payment.paymentId(), PaymentOrder.Kind.RETURN, order.chargeId(), order.amount(), order.currency(), REFUND_AGAIN_AFTER);
+        Debt debt = debt(payment, first);
+        if (debt.open() + debt.succeeded() > 0) {
+            return;   // the money has arrived with another one, or another one is on its way
         }
-        log.atError().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId())
-                .addKeyValue("again", failed < MAX_ORDERS).log("refund_failed");
+        // The books say that we owe it, so it goes out again, as a new order: the old one is over for the provider.
+        boolean again = debt.failed() < MAX_ORDERS;
+        if (again) {
+            order(payment.tripId(), payment.paymentId(), PaymentOrder.Kind.RETURN, order.chargeId(), first, order.amount(), order.currency(), REFUND_AGAIN_AFTER);
+        }
+        log.atError().addKeyValue("payment_id", payment.paymentId()).addKeyValue("order_id", order.orderId()).addKeyValue("again", again).log("refund_failed");
+    }
+
+    private Debt debt(Payment payment, UUID first) {
+        return jdbc.sql("""
+                        SELECT count(*) FILTER (WHERE status = 'OPEN') AS open, count(*) FILTER (WHERE status = 'SUCCEEDED') AS succeeded,
+                               count(*) FILTER (WHERE status = 'FAILED') AS failed
+                        FROM payment_orders WHERE payment_id = :id AND (order_id = :first OR refund_of = :first)""")
+                .param("id", payment.paymentId()).param("first", first).query(Debt.class).single();
+    }
+
+    /** The refunds this one is to replace: they have failed, as far as we know. */
+    List<UUID> failedBefore(PaymentOrder order) {
+        return order.refundOf() == null ? List.of()
+                : jdbc.sql("SELECT order_id FROM payment_orders WHERE payment_id = :id AND (order_id = :first OR refund_of = :first) AND status = 'FAILED' ORDER BY order_id")
+                .param("id", order.paymentId()).param("first", order.refundOf()).query(UUID.class).list();
+    }
+
+    /** The refund that this one is to replace, or another replacement, went through after all. */
+    boolean arrivedWithAnother(PaymentOrder order) {
+        return jdbc.sql("""
+                        SELECT EXISTS (SELECT 1 FROM payment_orders WHERE payment_id = :payment AND (order_id = :first OR refund_of = :first)
+                                       AND status = 'SUCCEEDED')""")
+                .param("payment", order.paymentId()).param("first", order.refundOf()).query(Boolean.class).single();
+    }
+
+    /** Only for an order that the provider does not know, and only by whoever has taken it to send it. */
+    boolean withdraw(PaymentOrder order) {
+        return jdbc.sql("UPDATE payment_orders SET status = 'CANCELLED', ended_at = now() WHERE order_id = :id AND status = 'OPEN'")
+                .param("id", order.orderId()).update() == 1;
     }
 
     private void decided(Payment payment, Payment.Status status, long tookMs) {
@@ -259,8 +312,12 @@ public class Payments {
 
     // --- The rider pays again ----------------------------------------------------------------------
 
-    /** For a payment that was declined. A second tap finds it PENDING, and nothing more happens. */
-    void payAgain(UUID tripId, UUID riderId) {
+    /**
+     * For a payment that was declined. A second tap finds it PENDING, and nothing more happens.
+     *
+     * @return what this call has found: FAILED if it has started a new try
+     */
+    Payment.Status payAgain(UUID tripId, UUID riderId) {
         Payment.Status before = transaction.execute(status -> {
             Payment payment = lock(tripId).filter(p -> p.riderId().equals(riderId)).orElseThrow(Payments::notFound);
             if (payment.status() != Payment.Status.FAILED) {
@@ -272,18 +329,26 @@ public class Payments {
                 throw new ApiException(HttpStatus.CONFLICT, "TOO_MANY_TRIES", "This payment was declined too often; please contact support");
             }
             jdbc.sql("UPDATE payments SET status = 'PENDING', failure_code = NULL WHERE payment_id = :id").param("id", payment.paymentId()).update();
-            order(payment.paymentId(), PaymentOrder.Kind.CHARGE, null, payment.amount(), payment.currency(), Duration.ZERO);
+            order(tripId, payment.paymentId(), PaymentOrder.Kind.CHARGE, null, null, payment.amount(), payment.currency(), Duration.ZERO);
             return payment.status();
         });
         if (before == Payment.Status.FAILED) {
             changes(Payment.Status.PENDING).increment();
             replica.changed(riderId);
         }
+        return before;
     }
 
-    /** The trip this rider has not paid for: nobody drives on with a card that does not work. */
+    /**
+     * The trip this rider has not paid for: nobody drives on with a card that does not work. A payment that was declined
+     * and is being tried again counts too: "pay again" is quickly tapped, and says nothing about the card.
+     */
     public Optional<UUID> owedBy(UUID riderId) {
-        return jdbc.sql("SELECT trip_id FROM payments WHERE rider_id = :id AND status = 'FAILED' LIMIT 1")
+        return jdbc.sql("""
+                        SELECT p.trip_id FROM payments p WHERE p.rider_id = :id AND p.status IN ('PENDING', 'FAILED')
+                            AND (p.status = 'FAILED' OR EXISTS (SELECT 1 FROM payment_orders o
+                                WHERE o.payment_id = p.payment_id AND o.kind = 'CHARGE' AND o.status = 'FAILED'))
+                        LIMIT 1""")
                 .param("id", riderId).query(UUID.class).optional();
     }
 
@@ -320,7 +385,8 @@ public class Payments {
                         : "The provider has not decided yet; try again later");
             }
             Split parts = payment.split().ofRefund(payment.refunded(), now);
-            UUID orderId = waived ? null : order(payment.paymentId(), PaymentOrder.Kind.REFUND, payment.paidBy(), now, payment.currency(), Duration.ZERO);
+            UUID orderId = waived ? null
+                    : order(tripId, payment.paymentId(), PaymentOrder.Kind.REFUND, payment.paidBy(), null, now, payment.currency(), Duration.ZERO);
             ledger.post("refund:" + (waived ? "waived:" + tripId : orderId), Type.TRIP_REFUND, tripId, payment.currency(),
                     credit(Account.RIDER, payment.riderId(), now), debit(Account.TAX_PAYABLE, null, parts.tax()),
                     debit(Account.PLATFORM_REVENUE, null, parts.platformFee() + (driverPays ? 0 : parts.driverShare())),
@@ -340,6 +406,49 @@ public class Payments {
         return refund;
     }
 
+    /** @param orders how many refunds go out again */
+    record SentAgain(UUID paymentId, int orders, long amount, String currency) {
+    }
+
+    /** The last order of a refund that has failed so often that nobody sends it any more. The rider has seen "refunded", and has no money. */
+    private static final String GIVEN_UP = """
+            FROM payment_orders o WHERE o.kind <> 'CHARGE' AND o.status = 'FAILED'
+                AND NOT EXISTS (SELECT 1 FROM payment_orders l WHERE l.payment_id = o.payment_id
+                    AND coalesce(l.refund_of, l.order_id) = coalesce(o.refund_of, o.order_id) AND (l.status IN ('OPEN', 'SUCCEEDED') OR l.order_id > o.order_id))""";
+
+    /** How many of them there are: an alert watches this. */
+    long refundsGivenUp() {
+        return jdbc.sql("SELECT count(*) " + GIVEN_UP).query(Long.class).single();
+    }
+
+    /** What the rider of this payment still waits for because of that. */
+    long refundGivenUp(UUID paymentId) {
+        return jdbc.sql("SELECT coalesce(sum(o.amount), 0) " + GIVEN_UP + " AND o.payment_id = :id").param("id", paymentId).query(Long.class).single();
+    }
+
+    /**
+     * Sends those of this trip once more, after somebody has found out why the bank says no.
+     *
+     * @param alsoSave runs in the same transaction
+     */
+    SentAgain refundAgain(UUID tripId, Consumer<SentAgain> alsoSave) {
+        SentAgain again = transaction.execute(status -> {
+            Payment payment = lock(tripId).orElseThrow(Payments::notFound);
+            List<PaymentOrder> last = jdbc.sql("SELECT " + PaymentOrder.COLUMNS + " " + GIVEN_UP + " AND o.payment_id = :id ORDER BY o.order_id")
+                    .param("id", payment.paymentId()).query(PaymentOrder.class).list();
+            if (last.isEmpty()) {
+                throw new ApiException(HttpStatus.CONFLICT, "NO_FAILED_REFUND", "No refund of this trip has to be sent again");
+            }
+            last.forEach(o -> order(tripId, payment.paymentId(), PaymentOrder.Kind.RETURN, o.chargeId(), o.refundOf() == null ? o.orderId() : o.refundOf(),
+                    o.amount(), o.currency(), Duration.ZERO));
+            SentAgain s = new SentAgain(payment.paymentId(), last.size(), last.stream().mapToLong(PaymentOrder::amount).sum(), payment.currency());
+            alsoSave.accept(s);
+            return s;
+        });
+        log.atInfo().addKeyValue("trip_id", tripId).addKeyValue("payment_id", again.paymentId()).addKeyValue("orders", again.orders()).log("refund_sent_again");
+        return again;
+    }
+
     // --- What they share --------------------------------------------------------------------------------------
 
     private Optional<Payment> lock(UUID tripId) {
@@ -352,13 +461,15 @@ public class Payments {
                 .param("trip", tripId).query(Payment.class).optional();
     }
 
-    private UUID order(UUID paymentId, PaymentOrder.Kind kind, UUID chargeId, long amount, String currency, Duration later) {
-        UUID id = UuidV7.next();
+    /** For whoever holds the lock of the payment: two orders with the same number would have the same ID. */
+    private UUID order(UUID tripId, UUID paymentId, PaymentOrder.Kind kind, UUID chargeId, UUID refundOf, long amount, String currency, Duration later) {
+        int number = 1 + jdbc.sql("SELECT count(*) FROM payment_orders WHERE payment_id = :id").param("id", paymentId).query(Integer.class).single();
+        UUID id = PaymentOrder.id(tripId, kind, number);
         jdbc.sql("""
-                        INSERT INTO payment_orders (order_id, payment_id, kind, charge_id, currency, amount, next_step_at, trace_parent)
-                        VALUES (:id, :payment, :kind, :charge, :currency, :amount, now() + :later * interval '1 millisecond',
+                        INSERT INTO payment_orders (order_id, payment_id, kind, charge_id, refund_of, currency, amount, next_step_at, trace_parent)
+                        VALUES (:id, :payment, :kind, :charge, :refundOf, :currency, :amount, now() + :later * interval '1 millisecond',
                                 coalesce((SELECT o.trace_parent FROM payment_orders o WHERE o.payment_id = :payment ORDER BY o.order_id LIMIT 1), :here))""")
-                .param("id", id).param("payment", paymentId).param("kind", kind.name()).param("charge", chargeId)
+                .param("id", id).param("payment", paymentId).param("kind", kind.name()).param("charge", chargeId).param("refundOf", refundOf)
                 .param("currency", currency).param("amount", amount).param("later", later.toMillis()).param("here", Tracing.here()).update();   // a second try belongs to the ride too
         return id;
     }

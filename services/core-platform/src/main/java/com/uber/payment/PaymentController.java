@@ -2,14 +2,13 @@ package com.uber.payment;
 
 import com.uber.payment.Receipts.Day;
 import com.uber.payment.Receipts.Receipt;
-import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDate;
@@ -34,11 +33,16 @@ public class PaymentController {
         return receipts.of(id, id(token));
     }
 
-    /** Tries a declined payment again. 202: the result comes to the phone, or with the receipt. */
+    /** @param status PENDING: the provider is asked now, and the result comes to the phone, or with the receipt. PAID, WAIVED: there is nothing to pay */
+    public record Paying(String status) {
+    }
+
+    /** Tries a declined payment again. 202: this call has started it. 200: nothing to do, also because an earlier tap has started it. */
     @PostMapping("/api/v1/trips/{id}/pay")
-    @ResponseStatus(HttpStatus.ACCEPTED)
-    public void payAgain(@AuthenticationPrincipal Jwt token, @PathVariable UUID id) {
-        payments.payAgain(id, id(token));
+    public ResponseEntity<Paying> payAgain(@AuthenticationPrincipal Jwt token, @PathVariable UUID id) {
+        Payment.Status found = payments.payAgain(id, id(token));
+        return found == Payment.Status.FAILED ? ResponseEntity.accepted().body(new Paying(Payment.Status.PENDING.name()))
+                : ResponseEntity.ok(new Paying(found.name()));
     }
 
     /** @param days newest first; days without a trip are left out */
