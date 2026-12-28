@@ -35,7 +35,7 @@ flowchart LR
 | Stolen data must be worth nothing | Phone numbers and mail addresses are encrypted, tokens are only kept as hashes, every connection that carries personal data is encrypted, the services prove to each other who they are, and every login may do only its own job. [Security](docs/DESIGN.md#security) |
 | Keys have to be changed some day | `make key-change` replaces each one in three steps, without logging anybody out. [Keys](docs/KEYS.md) |
 | A backup that nobody has ever restored is only a hope | Every daily copy is restored into an empty database, and the ledger is added up there. [Backups](docs/DESIGN.md#backups-infrapostgresbackupsh-make-backup) |
-| An alert at night helps only if somebody knows what to do | 69 tested alerts, each with a chapter in the [runbooks](docs/RUNBOOKS.md); goals with error budgets; one ride is one trace through Envoy, Java, Go and Kafka |
+| An alert at night helps only if somebody knows what to do | 74 tested alerts, each with a chapter in the [runbooks](docs/RUNBOOKS.md); goals with error budgets; one ride is one trace through Envoy, Java, Go and Kafka |
 
 ## Measured
 

@@ -31,6 +31,7 @@ All 25 days are done (see [Progress](#progress)). The rest was planned up to Day
 | 23 | Safety: crashes, long stops, wrong ways and silent phones noticed from the driver's positions, the rider asked, then a person; signs of fraud; calls without real numbers; one ride is one trace through Envoy, Java, Go and Kafka; service goals; five alerts | Done |
 | 24 | Hardening: images, mTLS and TLS, least rights for every login, keys changed without logging anybody out, a production profile that refuses development shortcuts, access tests for every endpoint, attacks on the running stack; five alerts | Done |
 | 25 | Load, attacks, chaos: its own limit found by each pod, running rides first, botnets turned away before a password is checked, 16 outages with nothing lost; backups restored every day; a runbook for each of 69 alerts; tested images published; six alerts | Done |
+| after | Repairs from an audit of the finished platform: calls for help that were dropped, debts that a new account wiped out, refunds and restores that could pay twice, logins lost in an outage, a disk that fills up unseen; five alerts, a second copy of each service, 29 tests ([what proves it](PROOF.md#repairs-of-december-2026)) | Done |
 
 ## The order, and why
 
@@ -266,7 +267,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 - **Attacks** (`make attacks`): random IDs, login flood, code flood, one key hit by everyone, all at once while people ride. Logged-in riders must not notice.
 - **Chaos** (`make chaos`): core-platform, gateway, Envoy, Postgres, PgBouncer, Redis and Kafka killed during rides; Kafka replaced by a new container, and by one with an empty disk; Postgres, its copy, Redis, Kafka, OSRM, the payment provider and the gateway frozen, one after the other.
 - **Backups** of Postgres: every change as it happens and a copy each day that only counts after it was restored; `make restore` to any second.
-- **Runbooks** for all 69 alerts: what it means, what to check, what to do. `make monitoring-verify` fails if one is missing.
+- **Runbooks** for all alerts (74 by now): what it means, what to check, what to do. `make monitoring-verify` fails if one is missing.
 - **On GitHub:** backups and attacks with every push, all drills every Monday, the tested images published.
 
 **Protects against:** more people than the platform can serve; a flood that costs riders their places; a broken disk; an alert at night that nobody understands.

@@ -135,6 +135,32 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | A backup is restored into an empty database, every row is the same, and damage is noticed | `make backup-test` |
 | A backup that has quietly stopped is noticed | `BackupAgeIT.withoutAnyBackupTheAgeGrowsFromTheFirstDay`, `BackupAgeIT.theNewestCountsAndOneThatWasNeverRestoredIsNotProven` |
 
+## Repairs of December 2026
+
+An audit of the finished platform looked for what the tests did not. Each thing it found has a test now.
+
+| Promise | Proven by |
+|---|---|
+| Whoever calls for help is heard, also after their first case was closed, and when the other side has called before | `SafetyIT.whoCallsAgainAfterTheCaseWasClosedGetsSomebodyAgain` |
+| Nobody deletes their account while a case about their ride is open, or while a trip is unpaid | `SafetyIT.nobodyDeletesTheirAccountWhileSomebodyMayBeInDanger`, `PaymentsIT.whoOwesATripDoesNotDeleteTheirAccount` |
+| "Pay again" alone opens no new booking | `PaymentsIT.aDeclinedPaymentIsPaidBeforeTheNextTrip` |
+| A refund that the bank called failed and paid after all does not go out twice; if it does, somebody hears of it | `PaymentsIT.aRefundThatWasOnlySlowIsNotPaidTwice`, `PaymentsIT.beforeARefundGoesOutAgainTheProviderIsAskedAboutTheFirst`, `PaymentsIT.aRefundThatWentOutTwiceIsReported` |
+| A refund that the bank keeps refusing is seen, and can be sent again | `PaymentsIT.aRefundThatNobodySendsAnyMoreIsSeenAndSentAgain` |
+| After a restore nobody pays a second time for the same ride | `PaymentsIT.afterARestoreNobodyPaysASecondTime`, `PaymentOrderTest.theSameOrderHasTheSameIdForEver` |
+| A ride whose news was lost is paid all the same | `PaymentsIT.aTripWithoutAPaymentIsFound` |
+| One call to the provider that hangs holds up no other payment | `PaymentsIT.aCallThatHangsHoldsNobodyUp` |
+| "I am here" from somewhere else earns no fee | `PaymentsIT.waitingSomewhereElseEarnsNothing`, `CancellationFeesTest.nearIsAcrossTheCrossingAndNotInTheNextStreet` |
+| A day after the ride a driver no longer knows the door | `HistoryIT.aDayLaterADriverOnlySeesThePartOfTheTown` |
+| Support can complete a ride that was driven, and it is paid | `AdminTripIT.aRideThatWasDrivenCanBeCompleted` |
+| An outage of the database logs nobody out | `AuthApiIT.anOutageOfTheDatabaseUsesNoTokenUp` |
+| A dead connection to Redis is replaced, and a Redis that is full or cut off means "try again", not "our mistake" | `RedisConfigIT.afterTheBreakerHasOpenedThereIsANewConnection`, `RedisConfigIT.whatWasOnItsWayFailsLikeInAnyOutage`, `OutagesTest.whatIsDifferentInAMomentIsAnOutage` |
+| A gateway that is back after a while is used at once | `GatewayClientIT.aPodThatWasAwayIsUsedAgainAtOnce` |
+| When one gateway has stopped, another one shows the rider where the car is | `GatewayClientIT.thePositionIsSwitchedOnByAnyPodThatIsThere` |
+| Whoever signed up while Redis was away is found | `UserIdBloomFilterTest.whoSignedUpWhileRedisWasAwayIsAddedLater` |
+| No name with invisible characters, and no sign-up for a city without service | `NameTest.nothingInvisible`, `AuthApiIT.thereIsNoSignUpForACityWeDoNotServe` |
+| A driver who goes offline gives an open offer back at once | `DispatchIT.whoGoesOfflineGivesTheOfferBack` |
+| Refreshing a login has a limit of its own, so that thousands of phones behind one address do not throw each other out | `make edge-verify` |
+
 ## Not proven here, and why
 
 - **Real text messages, payments and masked calls:** they cost money and need a registered company. Each is behind an interface with a stand-in, and production does not start with a stand-in unless told to.
