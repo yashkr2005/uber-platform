@@ -14,7 +14,7 @@ export PATH := $(PATH):$(HOME)/.docker/bin
 -include infra/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore events-resend load-test chaos attacks psql redis-cli sms-code reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check scripts-check audit dashboards grafana-password secrets-scan vuln-scan
+.PHONY: help env up images prod-up prod-refuses certs-renew key-change ide-certs osrm-map admin-create admin-password down ps logs check ride db-verify replica-rebuild backup backup-list backup-test restore events-resend load-test chaos attacks psql redis-cli sms-code telegram-chat reset core-test core-run dlt-replay proto-lint proto-breaking proto-gen gateway-test gateway-it gateway-vuln gateway-run gateway-call edge-verify monitoring-verify docs-check scripts-check audit dashboards grafana-password secrets-scan vuln-scan
 
 # core-platform is built and run inside the official Maven image (Maven 3.9.16
 # on Java 25, the same versions ./mvnw pins), so only Docker is needed on this
@@ -179,7 +179,10 @@ sms-code: ## Show the last SMS the local app "sent" to PHONE (dev outbox), e.g. 
 	@# read as $$PHONE (never pasted into the command) and checked first.
 	@printf '%s' "$$PHONE" | grep -Eq '^\+[1-9][0-9]{7,14}$$' || { echo "Usage: make sms-code PHONE=+919876543210 (E.164, no spaces)"; exit 1; }
 	@msg=$$(scripts/dev/redis.sh --raw GET "dev:sms:$$PHONE" </dev/null); \
-	  [ -n "$$msg" ] && echo "$$msg" || echo "No SMS for $$PHONE: none was requested, or it expired (5 min)."
+	  [ -n "$$msg" ] && echo "$$msg" || echo "No SMS for $$PHONE: none was requested, it expired (5 min), or the Telegram bot has sent it."
+
+telegram-chat: ## Find your chat with the bot of TELEGRAM_BOT_TOKEN and write it into infra/.env (send the bot "hi" first)
+	@python3 scripts/dev/telegram-chat.py
 
 core-test: ## Build core-platform and run its unit + integration tests
 	@# Integration tests start their own Postgres + PgBouncer through the Docker socket.

@@ -220,7 +220,7 @@ public class MessageWorkers {
     }
 
     private boolean trySend(Channel channel, String to, Message message, Ticket ticket) {
-        for (Provider provider : of(channel)) {
+        for (Provider provider : channel == Channel.SMS ? providers.smsTo(to) : providers.emailTo(to)) {
             try {
                 long left = ticket.expiresAt() - System.currentTimeMillis();
                 provider.send(to, message.kind().subject, message.text(Math.round(left / 60_000.0)));

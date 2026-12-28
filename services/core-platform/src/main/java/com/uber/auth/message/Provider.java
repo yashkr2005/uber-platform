@@ -5,6 +5,11 @@ public interface Provider {
 
     String name();
 
+    /** @return true for a stand-in: whatever it takes never leaves this machine */
+    default boolean staysHere() {
+        return false;
+    }
+
     /**
      * Returns when the service has taken the message.
      *

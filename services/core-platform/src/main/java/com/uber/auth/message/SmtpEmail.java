@@ -14,11 +14,13 @@ class SmtpEmail implements Provider {
 
     private final String name;
     private final String from;
+    private final boolean encrypted;
     private final JavaMailSenderImpl sender = new JavaMailSenderImpl();
 
     SmtpEmail(MessageProperties.Smtp config, String from, Duration timeout) {
         this.name = config.name();
         this.from = from;
+        this.encrypted = config.tls();
         sender.setHost(config.host());
         sender.setPort(config.port());
         sender.setDefaultEncoding("UTF-8");
@@ -41,6 +43,12 @@ class SmtpEmail implements Provider {
     @Override
     public String name() {
         return name;
+    }
+
+    /** Without encryption only Mailpit, on this machine or beside it ({@link Providers} lets no other in). */
+    @Override
+    public boolean staysHere() {
+        return !encrypted;
     }
 
     @Override

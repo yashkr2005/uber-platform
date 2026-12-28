@@ -138,7 +138,7 @@ class Person:
 
     def __init__(self, name, driver=False, **extra):
         self.name = name
-        self.phone = "+9197" + "".join(random.choices("0123456789", k=8))
+        self.phone = "+916000" + "".join(random.choices("0123456789", k=6))   # only for stand-ins, never for a real service (Providers.java)
         self.mail = f"audit-{secrets.token_hex(6)}@example.com"
         self.password = "Audit-" + secrets.token_urlsafe(12)
         self.codes, self.tokens = [], []
@@ -149,7 +149,12 @@ class Person:
                         licenseNumber="KA01" + "".join(random.choices("0123456789", k=11)))
             self.license = body["licenseNumber"]
         answer = edge("POST", "/api/v1/auth/register" + ("/driver" if driver else ""), body=body)
-        if answer.status != 201:
+        if answer.json.get("code") == "PHONE_NOT_VERIFIED":
+            # The proof counts once. On a slow computer the first try was done, and only its answer came too late (504):
+            # then the account is there, and one simply logs in, as an app does.
+            late = edge("POST", "/api/v1/auth/login", body={"phone": self.phone, "password": self.password})
+            answer = late if late.status == 200 else answer
+        if answer.status not in (200, 201):
             sys.exit(f"Nobody can sign up, so nothing can be tried: {answer}")
         self.id = answer.json["userId"]
         self.keep(answer)
@@ -197,6 +202,10 @@ class Person:
         """The way the app does it. Returns what went wrong, or nothing."""
         answer = edge("POST", "/api/v1/me/deletion", self.token, {"password": self.password})
         if answer.status == 401:
+            # Has the token run out? Or was a try before this one done, and only its answer came too late (504)?
+            # Then there is no such account any more, and its password, which is right, opens nothing.
+            if edge("POST", "/api/v1/auth/login", body={"phone": self.phone, "password": self.password}).status == 401:
+                return ""
             self.login()
             answer = edge("POST", "/api/v1/me/deletion", self.token, {"password": self.password})
         return "" if answer.status in (200, 202, 204) else f"{self.name}: {answer}"

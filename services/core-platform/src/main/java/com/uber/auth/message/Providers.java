@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Who delivers messages, in the order in which they are tried.
@@ -22,6 +23,13 @@ import java.util.List;
 public class Providers {
 
     private static final Logger log = LoggerFactory.getLogger(Providers.class);
+
+    /**
+     * People who exist only in a test: the numbers our scripts make up (scripts/lib/apps.py), and
+     * addresses in domains that nobody can own (RFC 2606).
+     */
+    private static final Pattern MADE_UP = Pattern.compile("\\+916000\\d{6}|.*@(.+\\.)?(example\\.(com|net|org)|example|test|invalid|localhost)",
+            Pattern.CASE_INSENSITIVE);
 
     private final List<Provider> sms;
     private final List<Provider> email;
@@ -45,6 +53,27 @@ public class Providers {
 
     List<Provider> email() {
         return email;
+    }
+
+    List<Provider> smsTo(String phone) {
+        return fitting(sms, phone);
+    }
+
+    List<Provider> emailTo(String address) {
+        return fitting(email, address);
+    }
+
+    /**
+     * With the login of a real service on a developer's machine, a test would send its codes there and
+     * wait for them here. And mails to addresses that do not exist cost the sender their good name.
+     * So where there is a stand-in, it alone gets what is for people who are made up.
+     */
+    private static List<Provider> fitting(List<Provider> all, String to) {
+        if (!MADE_UP.matcher(to).matches()) {
+            return all;
+        }
+        List<Provider> here = all.stream().filter(Provider::staysHere).toList();
+        return here.isEmpty() ? all : here;
     }
 
     private static List<Provider> sms(MessageProperties config, boolean devAllowed, StringRedisTemplate redis) {

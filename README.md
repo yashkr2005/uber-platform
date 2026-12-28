@@ -69,7 +69,7 @@ make help                      # the rest
 
 ## How it is tested
 
-- **560 Java and 202 Go tests,** the important ones against real Postgres, Redis, Kafka and Envoy in containers, not against fakes.
+- **561 Java and 202 Go tests,** the important ones against real Postgres, Redis, Kafka and Envoy in containers, not against fakes.
 - **Every protection was broken once on purpose.** If no test noticed, the test was missing, and was written.
 - **The whole system under stress:** load, attacks and outages run while simulated people ride. Afterwards the books are checked: every ride has ended, is paid exactly once, nobody had two at a time, and every event is in Kafka.
 - **Every push** builds both images, starts the production profile, attacks it, restores a backup, and looks for secrets and known vulnerabilities. Only images that passed all of it are published.

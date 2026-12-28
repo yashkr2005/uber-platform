@@ -281,7 +281,7 @@ A day is finished only when all of this is true. If something does not fit, it i
 - Attacks: 9,600 requests from thousands of addresses in a minute, and 95 of 100 bookings still took at most 110 ms. No attacker had a login, a trip or an account afterwards.
 - Outages: 16 cases while people ride. 15 recover by themselves; a Kafka that has lost its disk needs `make events-resend`. In the books no ride has two drivers, no event is missing, and every rupee is there.
 - Backups: on every push a copy is restored into an empty database, every row of every table is compared, and four kinds of damage are noticed. The running system was given back as it was a minute before rides were deleted (87 s), and after all files of the database were gone (93 s).
-- 560 Java and 202 Go tests, and the 100 checks and 82 attacks of `make check` and `make audit`, on every push. Each protection of this day was taken out once; a test noticed each.
+- 561 Java and 202 Go tests, and the 100 checks and 82 attacks of `make check` and `make audit`, on every push. Each protection of this day was taken out once; a test noticed each.
 
 **Found on the way** (the drills found more than all tests before them)
 - **Overload fed itself.** Envoy gave up after 2.5 s, the service went on working for nobody, the phones asked again, the memory was full after a minute, Java ended and started cold. Now each pod finds out how much it can answer in time and refuses the rest at once.

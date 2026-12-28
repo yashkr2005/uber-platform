@@ -52,6 +52,24 @@ class ProvidersTest {
         assertThat(names(withoutKeys.email())).containsExactly("mailpit");
     }
 
+    /** A test would wait here for a code that is in somebody's chat, and a real mail service would lose its trust in us. */
+    @Test
+    void peopleWhoAreMadeUpGetNothingFromARealService() {
+        Providers all = new Providers(config(List.of("telegram", "dev-outbox"), BOT, BREVO, MAILPIT), DEVELOPMENT, null);
+        assertThat(names(all.smsTo("+916000123456"))).containsExactly("dev-outbox");
+        for (String address : List.of("audit-1@example.com", "a@mail.example.org", "ops@uber-platform.test", "A@EXAMPLE.COM", "x@y.invalid")) {
+            assertThat(names(all.emailTo(address))).as(address).containsExactly("mailpit");
+        }
+
+        assertThat(names(all.smsTo("+919876543210"))).as("somebody real").containsExactly("telegram", "dev-outbox");
+        for (String address : List.of("asha@gmail.com", "a@myexample.com", "a@example.com.in", "test@latest.in")) {
+            assertThat(names(all.emailTo(address))).as(address).containsExactly("brevo", "mailpit");
+        }
+
+        Providers production = new Providers(List.of(), List.of(new SmtpEmail(BREVO, "a@b.example", Duration.ofMillis(500))));
+        assertThat(names(production.emailTo("a@example.com"))).as("without a stand-in there is no other way").containsExactly("brevo");
+    }
+
     /** Everything would look fine, and the codes of real people would go into a test chat, or readable over the network. */
     @Test
     void whatIsForDevelopmentStopsTheStartInProduction() {

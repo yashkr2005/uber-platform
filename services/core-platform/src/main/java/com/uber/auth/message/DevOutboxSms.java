@@ -26,6 +26,11 @@ class DevOutboxSms implements Provider {
     }
 
     @Override
+    public boolean staysHere() {
+        return true;
+    }
+
+    @Override
     public void send(String phone, String subject, String text) throws Failed {
         try {
             redis.opsForValue().set("dev:sms:" + phone, text, KEEP);

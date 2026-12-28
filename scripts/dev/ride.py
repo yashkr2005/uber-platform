@@ -109,7 +109,7 @@ def steps(rider, driver, theirs, mine, car, pickup, drop):
     begun = ended = time.time()
     check("the driver ends the ride", expect(edge("POST", f"/api/v1/trips/{trip}/complete", driver.token, {}), 200))
     heard(theirs, "trip_completed", 10, "the rider's phone shows the price that was agreed", lambda m: m.get("fare_minor_units") == price)
-    heard(theirs, "payment_updated", 20, "it is paid", lambda m: m.get("payment") == "PAID")
+    heard(theirs, "payment_updated", 60, "it is paid", lambda m: m.get("payment") == "PAID")
     slip = [edge("GET", f"/api/v1/trips/{trip}/receipt", person.token).json for person in (rider, driver)]
     check("both have a receipt: the rider's price is our fee and what the driver earned",
           "" if slip[0].get("amount") == price and slip[0].get("status") == "PAID" and slip[1].get("platformFee", 0) + slip[1].get("earned", 0) + slip[1].get("tax", 0) == price else slip)

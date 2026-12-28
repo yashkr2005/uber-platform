@@ -14,6 +14,9 @@ services:
     environment:
       DB_REPLICA_URL: ${TESTBED_REPLICA-jdbc:postgresql://pgbouncer:5432/uber_core_replica}
       JAVA_TOOL_OPTIONS: ${TESTBED_JAVA-}
+      # An attack asks for hundreds of codes for any number: they must not go to anybody's chat.
+      TELEGRAM_BOT_TOKEN: ""
+      BREVO_SMTP_LOGIN: ""
       UBER_AUTH_CAPTCHA_VERIFYURL: ${TESTBED_CAPTCHA-https://challenges.cloudflare.com/turnstile/v0/siteverify}
   payment-simulator:
     environment: {ORDERS_FILE: /orders/orders.jsonl}
