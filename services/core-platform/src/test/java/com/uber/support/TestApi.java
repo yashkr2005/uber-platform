@@ -147,7 +147,7 @@ public final class TestApi {
         request.uri(URI.create(base + path)).timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json").header("X-Captcha-Token", captchaToken)
                 // A new client address every time: the login risk counters never add up.
-                .header("X-Forwarded-For", "198.51." + random.nextInt(256) + "." + random.nextInt(1, 255));
+                .header("x-envoy-external-address", "198.51." + random.nextInt(256) + "." + random.nextInt(1, 255));
         if (token != null) {
             request.header("Authorization", "Bearer " + token);
         }

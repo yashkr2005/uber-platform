@@ -1,5 +1,6 @@
 package com.uber.driver.api;
 
+import com.uber.auth.api.AuthDtos;
 import com.uber.driver.Driver;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -23,8 +24,8 @@ public final class DriverDtos {
     private static final String PLATE_MESSAGE = "must be a number plate such as KA 01 AB 1234";
     private static final String LICENSE = "[\\s./-]*([A-Za-z0-9][\\s./-]*){5,20}";
     private static final String LICENSE_MESSAGE = "must be a licence number such as KA01 20110012345";
-    private static final String TEXT = "[^\\p{Cntrl}]+";
-    private static final String TEXT_MESSAGE = "must not contain control characters";
+    private static final String TEXT = "[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+";
+    private static final String TEXT_MESSAGE = "must not contain control characters or invisible ones";
 
     private DriverDtos() {
     }
@@ -32,7 +33,7 @@ public final class DriverDtos {
     /** Sign-up: the account as for riders (AuthDtos.RegisterRequest), plus vehicle and licence. */
     public record DriverRegisterRequest(
             @NotBlank @Size(max = 32) String phone,
-            @NotBlank @Size(max = 120) @Pattern(regexp = TEXT, message = TEXT_MESSAGE) String fullName,
+            @NotBlank @Size(max = 120) @Pattern(regexp = AuthDtos.NAME, message = AuthDtos.NAME_MESSAGE) String fullName,
             @NotBlank @Size(min = 8, max = 128) String password,
             @NotBlank @Pattern(regexp = "[A-Za-z][A-Za-z0-9_]{1,31}", message = "must be a city code such as BLR") String cityId,
             @NotBlank @Size(max = 128) String verificationToken,

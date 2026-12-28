@@ -20,6 +20,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.IllegalTransactionStateException;
 import tools.jackson.databind.JsonNode;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -240,8 +242,12 @@ class AdminApiIT extends IntegrationTest {
         String phone = newPhone();
         String mailbox = "ops-" + UUID.randomUUID() + "@example.com";
         UUID id = admins.create(phone, mailbox, "Ops", ADMIN_PASSWORD, "BLR");
+        long minute = Instant.now().getEpochSecond() / 60;   // bots have used up the codes of this minute
+        List<String> budget = List.of("otp:budget:" + minute, "otp:budget:" + (minute + 1));
+        budget.forEach(key -> redis.opsForValue().set(key, "300", Duration.ofMinutes(2)));
         Answer first = api.post("/api/v1/auth/login", null, Map.of("phone", phone, "password", ADMIN_PASSWORD));
-        assertThat(first.status()).isEqualTo(202);
+        redis.delete(budget);
+        assertThat(first.status()).as("the admins can still get in").isEqualTo(202);
         assertThat(first.body().path("accessToken").isMissingNode()).isTrue();
         String challenge = first.body().path("challengeToken").asString();
         String code = api.smsCode(phone);

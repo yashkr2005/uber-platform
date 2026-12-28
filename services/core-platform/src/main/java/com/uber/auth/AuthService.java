@@ -33,11 +33,13 @@ import com.uber.auth.user.Role;
 import com.uber.auth.user.UserEntity;
 import com.uber.auth.user.UserRepository;
 import com.uber.common.web.ApiException;
+import com.uber.pricing.PricingProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -70,11 +72,12 @@ public class AuthService {
     private final Codes codes;
     private final LoginChallenges challenges;
     private final MessageQueue messages;
+    private final PricingProperties pricing;
     private final AuthProperties.Otp config;
 
     public AuthService(UserRepository users, Accounts accounts, PhoneNumbers phones, EmailAddresses emails, ThrowawayMail throwawayMail,
                        PasswordHasher passwords, PasswordCheck passwordCheck, AccessTokens accessTokens, RefreshTokens refreshTokens, Sessions sessions, LoginRisk risk,
-                       CaptchaVerifier captcha, Codes codes, LoginChallenges challenges, MessageQueue messages, AuthProperties properties) {
+                       CaptchaVerifier captcha, Codes codes, LoginChallenges challenges, MessageQueue messages, PricingProperties pricing, AuthProperties properties) {
         this.users = users;
         this.accounts = accounts;
         this.phones = phones;
@@ -90,6 +93,7 @@ public class AuthService {
         this.codes = codes;
         this.challenges = challenges;
         this.messages = messages;
+        this.pricing = pricing;
         this.config = properties.otp();
     }
 
@@ -140,6 +144,9 @@ public class AuthService {
      * @param profile what else belongs to the account; saved in the same transaction
      */
     public AuthResponse register(NewAccount request, String phoneToken, String emailToken, Role role, Consumer<UserEntity> profile) {
+        if (!pricing.cities().containsKey(request.cityId().toUpperCase(Locale.ROOT))) {   // with a typing mistake, a driver would be approved and never get a ride
+            throw new ApiException(HttpStatus.BAD_REQUEST, "UNKNOWN_CITY", "We are not in this city yet");
+        }
         Subject phone = ofPhone(Accounts.normalizedPhone(request.phone()));
         Subject email = request.email() == null ? null : ofEmail(EmailAddresses.normalized(request.email()));
         // Ownership first: only someone who received the code learns whether the
@@ -231,14 +238,26 @@ public class AuthService {
      * Swaps the refresh token for a new one. A Redis outage surfaces as 503
      * (ApiExceptionHandler), never as 401: an app that got 401 would throw its
      * token away and log the user out over a short blip.
+     *
+     * <p>Everything that can say "try again" comes before the swap. With Postgres read after it, an
+     * outage of half a minute used the token up, the answer with the new one was a 503, and the app's
+     * next try looked like a thief's.
      */
     public AuthResponse refresh(String refreshToken) {
+        RefreshTokens.Session session = refreshTokens.session(refreshToken).orElseThrow(AuthService::invalidRefreshToken);
+        Optional<UserEntity> found = users.findByIdAndDeletedAtIsNull(session.userId())
+                .filter(u -> u.isActive() && u.getSessionGeneration() == session.generation());
+        if (found.isEmpty()) {   // deleted, blocked, or a login that was ended
+            refreshTokens.revoke(refreshToken);
+            throw invalidRefreshToken();
+        }
+        UserEntity user = found.get();
         return switch (refreshTokens.rotate(refreshToken)) {
-            case Rotation.Rotated(UUID userId, long generation, String newToken) -> refreshed(userId, generation, newToken);
+            case Rotation.Rotated(UUID userId, long generation, String newToken) -> response(user, newToken);
             case Rotation.Concurrent(UUID userId, long generation, String newToken) -> {
                 // Another request from the same app swapped this token moments ago.
                 log.atInfo().addKeyValue("user_id", userId).log("refresh_token_shared_within_grace");
-                yield refreshed(userId, generation, newToken);
+                yield response(user, newToken);
             }
             case Rotation.Reused(UUID userId) -> {
                 log.atWarn().addKeyValue("user_id", userId).log("refresh_token_reused");
@@ -256,17 +275,6 @@ public class AuthService {
     /** For an account that has just logged in or changed its password. */
     public AuthResponse startSession(UserEntity user) {
         return response(user, refreshTokens.start(user.getId(), user.getSessionGeneration()));
-    }
-
-    /** A new access token for a still-active user. A deleted or disabled account, or a login that was ended, ends the session. */
-    private AuthResponse refreshed(UUID userId, long generation, String refreshToken) {
-        Optional<UserEntity> user = users.findByIdAndDeletedAtIsNull(userId)
-                .filter(u -> u.isActive() && u.getSessionGeneration() == generation);
-        if (user.isEmpty()) {
-            refreshTokens.revoke(refreshToken);
-            throw invalidRefreshToken();
-        }
-        return response(user.get(), refreshToken);
     }
 
     private AuthResponse response(UserEntity user, String refreshToken) {

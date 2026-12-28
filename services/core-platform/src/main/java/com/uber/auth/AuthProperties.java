@@ -100,6 +100,7 @@ public record AuthProperties(
             @NotNull Duration sendWindow,
             @Positive int sendsPerAddressPerDay,
             @Positive int sendsPerMinute,
+            @Positive int adminSendsPerMinute,
             @NotNull @DurationMax(minutes = 30) Duration verificationTtl,
             @NotEmpty List<Pattern> allowedNumbers) {
     }

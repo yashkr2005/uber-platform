@@ -44,7 +44,7 @@ import java.util.regex.Pattern;
  * <p><b>Grace window.</b> An app waking up often sends two or three requests at
  * once; all get 401 (access token expired) and all refresh with the same token.
  * Without a grace window the second refresh looks like theft and logs the user
- * out. So for {@code refresh-reuse-grace} (10 s) after a swap, the previous
+ * out. So for {@code refresh-reuse-grace} (a minute) after a swap, the previous
  * token gets <em>the same</em> new token instead: the app ends up with one valid
  * token whichever answer it keeps. The swap and the grace data are written by
  * one Lua script, so a parallel refresh sees either the old state or the
@@ -55,7 +55,7 @@ import java.util.regex.Pattern;
  * itself</em>. Only someone who presents that token can open it, and Redis
  * holds only its SHA-256, from which the key cannot be computed.
  *
- * <p>The price: for 10 s a copied previous token works too. It does not hide a
+ * <p>The price: for a minute a copied previous token works too. It does not hide a
  * theft for long: the thief and the app then share one token, and whichever
  * swaps it first makes the other's next refresh a reuse, which ends the session.
  *
@@ -143,6 +143,21 @@ public class RefreshTokens {
         redis.execute(START, List.of(key(sessionId)), userId.toString(), sha256(token), String.valueOf(ttl.toMillis()),
                 String.valueOf(generation));
         return token;
+    }
+
+    /** Whose session this is, before anything is changed. */
+    public record Session(UUID userId, long generation) {
+    }
+
+    /** Says nothing about whether the token is still good: that is {@link #rotate}'s decision. Empty: there is no such session. */
+    public Optional<Session> session(String presented) {
+        Matcher matcher = FORMAT.matcher(presented);
+        if (!matcher.matches()) {
+            return Optional.empty();
+        }
+        List<Object> found = redis.opsForHash().multiGet(key(matcher.group(1)), List.of("user", "gen"));
+        return found.getFirst() == null ? Optional.empty()
+                : Optional.of(new Session(UUID.fromString(found.getFirst().toString()), found.get(1) == null ? 0 : Long.parseLong(found.get(1).toString())));
     }
 
     public Rotation rotate(String presented) {

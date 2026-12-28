@@ -227,6 +227,16 @@ class AuthApiIT extends IntegrationTest {
         }
     }
 
+    /** With a typing mistake here, a driver would be approved and wait for a ride for ever. */
+    @Test
+    void thereIsNoSignUpForACityWeDoNotServe() throws Exception {
+        Map<String, String> signUp = new java.util.HashMap<>(signUp(newPhone(), "x"));
+        signUp.put("cityId", "BLT");
+        HttpResponse<String> response = post("/api/v1/auth/register", signUp, newAddress());
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(code(response)).isEqualTo("UNKNOWN_CITY");
+    }
+
     @Test
     void redisKeepsNoReadableCodeAndNoToken() throws Exception {
         String phone = newPhone();
@@ -514,6 +524,29 @@ class AuthApiIT extends IntegrationTest {
         assertThat(code(refresh("not-a-token"))).isEqualTo("INVALID_REFRESH_TOKEN");
     }
 
+    /** Postgres is away for a moment. The app hears "try again", and the token it has must still be good then. */
+    @Test
+    void anOutageOfTheDatabaseUsesNoTokenUp() throws Exception {
+        String phone = newPhone();
+        register(phone);
+        String token = json.readTree(login(phone, PASSWORD, newAddress(), null).body()).path("refreshToken").asString();
+        String sessionKey = "auth:session:" + token.substring(0, 36);
+        POSTGRES.getDockerClient().pauseContainerCmd(POSTGRES.getContainerId()).exec();
+        try {
+            assertThat(refresh(token).statusCode()).isEqualTo(503);
+        } finally {
+            POSTGRES.getDockerClient().unpauseContainerCmd(POSTGRES.getContainerId()).exec();
+        }
+        assertThat(redis.opsForHash().get(sessionKey, "current")).as("nothing was swapped").isEqualTo(sha256(token));
+        Road.await("logged in still", () -> {
+            try {
+                return refresh(token).statusCode() == 200;
+            } catch (Exception e) {
+                return false;
+            }
+        });
+    }
+
     /**
      * An app waking up sends several requests at once; all find the access token
      * expired and refresh with the same token. None of them may look like theft.
@@ -717,7 +750,7 @@ class AuthApiIT extends IntegrationTest {
         return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    /** As if 10 s had passed since the last swap. */
+    /** As if minutes had passed since the last swap. */
     private void endGraceWindow(String sessionKey) {
         redis.opsForHash().put(sessionKey, "rotated_at", "0");
     }
@@ -730,12 +763,12 @@ class AuthApiIT extends IntegrationTest {
         return http.send(jsonPost(path, body, clientAddress).build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    /** X-Forwarded-For as Envoy sends it; the app trusts it from a private-network proxy (here: localhost). */
+    /** The client's address as Envoy sends it; the app trusts it from a private-network proxy (here: localhost). */
     private HttpRequest.Builder jsonPost(String path, Map<String, String> body, String clientAddress) {
         return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
                 .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/json")
-                .header("X-Forwarded-For", clientAddress)
+                .header("x-envoy-external-address", clientAddress)
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
     }
 

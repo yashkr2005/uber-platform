@@ -66,8 +66,8 @@ public class AuthController {
     }
 
     /**
-     * The client address is the real caller's: Envoy appends it to X-Forwarded-For
-     * and server.forward-headers-strategy=native makes getRemoteAddr() return it.
+     * The client address is the real caller's: Envoy writes it into x-envoy-external-address,
+     * whatever the caller has sent, and Tomcat makes getRemoteAddr() return it (server.tomcat.remoteip).
      * Without that, every request would seem to come from Envoy, and 10 failed
      * logins anywhere would put a CAPTCHA in front of everyone.
      *

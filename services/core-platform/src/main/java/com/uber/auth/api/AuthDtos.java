@@ -15,13 +15,20 @@ import java.util.UUID;
  */
 public final class AuthDtos {
 
+    /**
+     * At least one letter, and nothing invisible: a character that turns the direction of the text around makes one name look
+     * like another on the driver's screen. Two joiners are allowed: Hindi, Kannada and others need them inside of words.
+     */
+    public static final String NAME = "(?=.*\\p{L})(?:[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]|[\\x{200C}\\x{200D}])+";
+    public static final String NAME_MESSAGE = "must be a name, without control characters or invisible ones";
+
     private AuthDtos() {
     }
 
     public record RegisterRequest(
             /* International format with a leading +; spaces and dashes are removed. */
             @NotBlank @Size(max = 32) String phone,
-            @NotBlank @Size(max = 120) @Pattern(regexp = "[^\\p{Cntrl}]+", message = "must not contain control characters")
+            @NotBlank @Size(max = 120) @Pattern(regexp = NAME, message = NAME_MESSAGE)
             String fullName,
             /* Length only (NIST SP 800-63B): long passphrases are welcome. */
             @NotBlank @Size(min = 8, max = 128) String password,

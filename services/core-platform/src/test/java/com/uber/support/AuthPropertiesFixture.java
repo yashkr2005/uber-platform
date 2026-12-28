@@ -40,7 +40,7 @@ public final class AuthPropertiesFixture {
                 new AuthProperties.Captcha(captchaSecret, URI.create("http://127.0.0.1:1/siteverify"), Duration.ofMillis(500),
                         3, Duration.ofMinutes(15), 10, Duration.ofMinutes(10), 120, Duration.ofMinutes(1)),
                 new AuthProperties.UserBloomFilter(1_000, 0.001),
-                new AuthProperties.Otp(Duration.ofMinutes(5), 5, Duration.ofSeconds(30), 3, Duration.ofMinutes(10), 10, 300,
+                new AuthProperties.Otp(Duration.ofMinutes(5), 5, Duration.ofSeconds(30), 3, Duration.ofMinutes(10), 10, 300, 30,
                         Duration.ofMinutes(10), List.of(Pattern.compile("\\+91[6-9]\\d{9}"))),
                 devIntegrationsAllowed);
     }

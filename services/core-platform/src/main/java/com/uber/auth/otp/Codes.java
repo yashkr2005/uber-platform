@@ -35,7 +35,7 @@ import java.util.function.Function;
  *
  * <ol>
  *   <li>{@link #send} makes a code and hands it to {@link MessageQueue}. Limits: 3 per
- *       address in 10 minutes, 10 a day, and a budget per minute for all together, which caps
+ *       address in 10 minutes, 10 a day, and a budget per minute for all together (admins have their own), which caps
  *       the bill if bots get through (every SMS costs money, and calling expensive numbers by
  *       the thousand, "SMS pumping", is the main abuse).</li>
  *   <li>{@link #check} counts wrong tries; the fifth deletes the code. {@link #use} also
@@ -242,8 +242,11 @@ public class Codes {
         String stamp = String.valueOf(answer.get(3));
         String before = String.valueOf(answer.get(4));
         long minute = Instant.now().getEpochSecond() / 60;
-        Long sent = redis.execute(COUNT, List.of("otp:budget:" + minute), millis(Duration.ofMinutes(2)));
-        if (sent != null && sent > config.sendsPerMinute()) {
+        // Admins have a budget of their own, and it takes their password to touch it: when bots have used up the other one,
+        // the people who could do something against them still get in.
+        boolean admin = purpose == Purpose.ADMIN_LOGIN;
+        Long sent = redis.execute(COUNT, List.of((admin ? "otp:budget:admin:" : "otp:budget:") + minute), millis(Duration.ofMinutes(2)));
+        if (sent != null && sent > (admin ? config.adminSendsPerMinute() : config.sendsPerMinute())) {
             undo(keys, stamp, before);
             count(purpose, Request.BUDGET_EMPTY).increment();
             log.atWarn().log("otp_global_budget_exhausted");

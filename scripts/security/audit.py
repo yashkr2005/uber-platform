@@ -24,7 +24,6 @@ import pathlib
 import re
 import subprocess
 import sys
-import time
 import uuid
 
 sys.dont_write_bytecode = True
@@ -159,10 +158,10 @@ def outside():
     check("health, metrics and the tools are not reachable", "; ".join(open_paths))
 
     print("Limits")
-    refresh = edge("POST", "/api/v1/auth/refresh", body={"refreshToken": thief.refresh})
-    stolen, thief.refresh = thief.refresh, refresh.json.get("refreshToken", "")
-    thief.tokens.append(thief.refresh)
-    time.sleep(11)   # within 10 s an old one is what an app sends that has just woken up
+    stolen = thief.refresh
+    for _ in range(2):   # the one before the last may come again for a minute: an app that has just woken up, or a lost answer
+        thief.refresh = edge("POST", "/api/v1/auth/refresh", body={"refreshToken": thief.refresh}).json.get("refreshToken", "")
+        thief.tokens.append(thief.refresh)
     check("a refresh token that was used before is refused", expect(edge("POST", "/api/v1/auth/refresh", body={"refreshToken": stolen}), 401))
     check("... and ends the whole login: one of the two is a thief", expect(edge("POST", "/api/v1/auth/refresh", body={"refreshToken": thief.refresh}), 401))
     tries = [edge.once("POST", "/api/v1/auth/login", body={}).status for _ in range(70)]   # 30 a minute; two of them can meet a new minute

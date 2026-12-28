@@ -172,9 +172,10 @@ uber:
     access-token-ttl: 15m       # short: a stolen access token is useless soon
     refresh-token-ttl: 7d       # a session ends after 7 days without use
     # An app waking up often sends 2-3 refreshes with the same token at once.
-    # For 10 s after a refresh, the old token gets the same new token instead of
-    # counting as theft (see RefreshTokens).
-    refresh-reuse-grace: 10s
+    # And an answer can be lost: a timeout, a tunnel. For a minute after a refresh, the old
+    # token gets the same new token instead of counting as theft (see RefreshTokens). Longer
+    # would forgive more tunnels, and notice a thief who comes right after the owner less often.
+    refresh-reuse-grace: 1m
     jwt-private-key: ${AUTH_JWT_PRIVATE_KEY}
     jwt-other-keys: ${AUTH_JWT_OTHER_KEYS:}
     phone-pepper: ${AUTH_PHONE_PEPPER}      # the one that cannot be changed
@@ -209,6 +210,7 @@ uber:
       send-window: 10m          # ... in 10 minutes
       sends-per-address-per-day: 10
       sends-per-minute: 300     # all together: caps the SMS bill if bots get through
+      admin-sends-per-minute: 30   # apart from the others, so that bots cannot lock the admins out
       verification-ttl: 10m     # time to finish sign-up after entering the code
       # SMS pumping (toll fraud) goes to expensive foreign and special numbers: only
       # Indian mobile numbers get codes. They start with 6 to 9.
@@ -404,11 +406,15 @@ server:
   ssl:
     bundle: internal
     client-auth: need
-  # Envoy appends the real client address to X-Forwarded-For. "native" makes
-  # Tomcat read it from there (trusting only private-network proxies such as
-  # Envoy), so request.getRemoteAddr() is the client, not Envoy.
+  # Envoy writes the address of the client into x-envoy-external-address, over whatever was
+  # there. "native" makes Tomcat read it (from private-network proxies such as Envoy only), so
+  # request.getRemoteAddr() is the client, not Envoy. Not X-Forwarded-For, which is the usual one:
+  # Envoy only adds to that, and Tomcat skips private addresses in it. Behind a load balancer
+  # with a private address, it would believe what the client itself has written there.
   forward-headers-strategy: native
   tomcat:
+    remoteip:
+      remote-ip-header: x-envoy-external-address
     # Keep an idle connection from Envoy open for 75 s. Envoy closes idle
     # connections after 60 s (infra/envoy/envoy.yaml); the side that closes
     # must be Envoy, or a request can race a closing connection and fail.

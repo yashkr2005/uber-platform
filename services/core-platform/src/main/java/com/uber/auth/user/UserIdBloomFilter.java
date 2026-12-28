@@ -2,6 +2,7 @@ package com.uber.auth.user;
 
 import com.uber.auth.AuthProperties;
 import com.uber.common.id.UuidV7;
+import com.uber.common.resilience.Outages;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -10,12 +11,15 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Queue;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -35,6 +39,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>New users are added with BF.INSERT NOCREATE, which never creates a small
  *       default filter by accident; if the filter is missing, the rebuild picks
  *       the user up from PostgreSQL.</li>
+ *   <li>An addition that got no answer (Redis was busy, or the connection broke) is made
+ *       again until it works. A filter that has lost one user says "no" about them for
+ *       ever. A pod that stops before that is covered by the next one: it adds the users
+ *       of the last hour when it starts.</li>
  *   <li>One rebuild at a time across all pods (a Redis lock).</li>
  * </ul>
  */
@@ -83,6 +91,7 @@ public class UserIdBloomFilter {
     private final JdbcTemplate jdbc;
     private final AuthProperties.UserBloomFilter config;
     private final AtomicBoolean rebuilding = new AtomicBoolean();
+    private final Queue<UUID> missed = new ConcurrentLinkedQueue<>();
 
     public UserIdBloomFilter(StringRedisTemplate redis, JdbcTemplate jdbc, AuthProperties properties) {
         this.redis = redis;
@@ -108,7 +117,19 @@ public class UserIdBloomFilter {
         try {
             redis.execute(ADD, List.of(KEY), id.toString());
         } catch (DataAccessException e) {
-            // Filter missing or Redis down: the next rebuild reads this user from PostgreSQL.
+            if (Outages.isOutage(e)) {
+                missed.add(id);
+            }   // else the filter is missing, and the next rebuild reads this user from PostgreSQL
+        }
+    }
+
+    @Scheduled(fixedDelay = 2_000)
+    void addMissed() {
+        for (int waiting = missed.size(); waiting > 0; waiting--) {   // each once: what fails again is at the end of the queue
+            UUID id = missed.poll();
+            if (id != null) {
+                add(id);
+            }
         }
     }
 
@@ -122,6 +143,9 @@ public class UserIdBloomFilter {
             try {
                 if (!Boolean.TRUE.equals(redis.hasKey(KEY))) {
                     rebuildInBackground();
+                } else {
+                    addAll(KEY, jdbc.queryForList("SELECT id FROM users WHERE deleted_at IS NULL AND id >= ?", UUID.class,
+                            UuidV7.lowerBound(Instant.now().minus(Duration.ofHours(1)))));
                 }
                 return;
             } catch (DataAccessException e) {
