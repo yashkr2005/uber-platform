@@ -1,5 +1,6 @@
 package com.uber.common.web;
 
+import com.uber.common.resilience.Outages;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -78,6 +79,9 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     ResponseEntity<ProblemDetail> unexpected(Exception e) throws Exception {
         if (e instanceof AccessDeniedException || e instanceof AuthenticationException) {
             throw e;
+        }
+        if (Outages.isOutage(e)) {   // the same, inside of another exception, or in the words of Redis
+            return dependencyUnavailable(e);
         }
         log.atError().setCause(e).log("unhandled_exception");
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(ProblemResponses.problem(

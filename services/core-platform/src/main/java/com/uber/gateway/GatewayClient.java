@@ -32,6 +32,7 @@ import org.springframework.boot.ssl.SslManagerBundle;
 import org.springframework.context.event.EventListener;
 import org.springframework.dao.DataAccessException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -42,6 +43,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Talks to location-gateway, which holds the phones' WebSockets: shows a driver an
@@ -105,6 +107,16 @@ public class GatewayClient {
         channels.get(properties.address(), this::connect).getState(true);
     }
 
+    /**
+     * gRPC waits longer after each try to connect that failed, up to two minutes, also when it only did not know the name.
+     * So a gateway that had been away for a while was back, and nobody's phone heard anything for another minute.
+     */
+    @Scheduled(fixedDelay = 1, timeUnit = TimeUnit.SECONDS)
+    void tryAgainSoon() {
+        channels.asMap().values().stream().filter(channel -> channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE)
+                .forEach(ManagedChannel::resetConnectBackoff);
+    }
+
     public Delivery offer(PushRideOfferRequest offer) {
         return push("offer", offer.getDriverId(), gateway -> gateway.pushRideOffer(offer).getStatus());
     }
@@ -122,10 +134,21 @@ public class GatewayClient {
     public boolean track(UUID tripId, UUID driverId, UUID riderId, boolean active) {
         SyncTripTrackingRequest request = SyncTripTrackingRequest.newBuilder().setTripId(tripId.toString())
                 .setDriverId(driverId.toString()).setRiderId(riderId == null ? "" : riderId.toString()).setActive(active).build();
-        return call("tracking", properties.address(), gateway -> {
-            gateway.syncTripTracking(request);
-            return Delivery.DELIVERED;
-        }) == Delivery.DELIVERED;
+        // The gateway writes it into Redis, so every pod can do it. The one with the driver's phone on it is certainly there;
+        // the fixed address may be that of a pod that has just stopped, and the rider saw no car until the next check.
+        return Stream.concat(phoneOf(driverId), Stream.of(properties.address())).distinct()
+                .anyMatch(address -> call("tracking", address, gateway -> {
+                    gateway.syncTripTracking(request);
+                    return Delivery.DELIVERED;
+                }) == Delivery.DELIVERED);
+    }
+
+    private Stream<String> phoneOf(UUID userId) {
+        try {
+            return podOf(userId.toString()).stream();
+        } catch (DataAccessException e) {
+            return Stream.empty();
+        }
     }
 
     /**

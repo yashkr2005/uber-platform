@@ -19,6 +19,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
@@ -173,7 +174,10 @@ public class ReadReplica {
                 T result = query.apply(replica);
                 count("replica").increment();
                 return result;
-            } catch (DataAccessException e) {   // gone since the last look, or the query stood in the way of the copying
+            } catch (DataAccessException e) {
+                if (!isGone(e)) {   // the query itself is wrong, and would be on the main database too: the copy stays in use for the others
+                    throw e;
+                }
                 completeUntilMs = 0;
                 why = "failed";
             }
@@ -182,6 +186,12 @@ public class ReadReplica {
             return query.apply(main);
         }
         return onMain(query, why);
+    }
+
+    /** Gone since the last look, or the query stood in the way of the copying ("conflict with recovery"). */
+    private static boolean isGone(DataAccessException e) {
+        String state = e.getMostSpecificCause() instanceof SQLException sql ? sql.getSQLState() : null;
+        return Outages.isOutage(e) || state != null && (state.startsWith("40") || state.startsWith("57") || state.startsWith("08") || state.startsWith("53"));
     }
 
     private <T> T onMain(Function<JdbcClient, T> query, String why) {

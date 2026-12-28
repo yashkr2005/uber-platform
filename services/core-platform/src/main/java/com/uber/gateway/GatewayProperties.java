@@ -12,7 +12,7 @@ import java.time.Duration;
 /**
  * Settings under {@code uber.gateway} (application.yml).
  *
- * @param address        any location-gateway pod, host:port: for calls that every pod can answer
+ * @param address        any location-gateway pod, host:port: for calls that every pod can answer, if the driver's own does not
  * @param grpcToken      what the gateway wants to see with every call
  * @param timeout        for one whole call to a pod we are connected to
  * @param connectTimeout for one whole call to a pod we have to connect to first

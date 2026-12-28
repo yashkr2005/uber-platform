@@ -98,6 +98,39 @@ class GatewayClientIT extends IntegrationTest {
         }
     }
 
+    /** Found with two copies of everything: the gateway had been up for 26 s, and riders still heard nothing. */
+    @Test
+    void aPodThatWasAwayIsUsedAgainAtOnce() throws Exception {
+        int port;
+        try (ServerSocket free = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            port = free.getLocalPort();
+        }
+        connectedTo("127.0.0.1:" + port + " c1 1790000000000");
+        for (long until = System.currentTimeMillis() + 8_000; System.currentTimeMillis() < until; Thread.sleep(200)) {
+            assertThat(client.offer(offer())).isEqualTo(Delivery.FAILED);
+        }
+        try (ServerSocket door = new ServerSocket(port, 5, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> letInSlowly(door));
+            long back = System.nanoTime();
+            client.tryAgainSoon();   // in the app: every second
+            while (client.offer(offer()) != Delivery.DELIVERED) {
+                assertThat(Duration.ofNanos(System.nanoTime() - back)).as("by itself gRPC would wait for seven seconds by now").isLessThan(Duration.ofSeconds(3));
+                Thread.sleep(50);
+            }
+        }
+    }
+
+    /** Found with two copies of everything: the one at the fixed address had stopped, and the rider did not see the car. */
+    @Test
+    void thePositionIsSwitchedOnByAnyPodThatIsThere() {
+        GatewayClient fixedOneIsGone = client("127.0.0.1:1", FakeGateway.TOKEN);
+        assertThat(fixedOneIsGone.track(UUID.randomUUID(), driver, driver, true)).as("nobody there at all").isFalse();
+        connectedTo(GATEWAY.address() + " c1 1790000000000");
+        assertThat(fixedOneIsGone.track(UUID.randomUUID(), driver, driver, true)).as("the driver's own pod").isTrue();
+        connectedTo("127.0.0.1:1 c1 1790000000000");
+        assertThat(client.track(UUID.randomUUID(), driver, driver, true)).as("the driver's pod has just stopped").isTrue();
+    }
+
     /** The way to the gateway, but the first half second nothing gets through. */
     private static void letInSlowly(ServerSocket door) {
         try {
