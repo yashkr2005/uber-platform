@@ -72,8 +72,9 @@ jobs:
           {
             echo '```'
             case $WHICH in
-              load)    make load-test RATE=10 WARM=600 ;;   # Java compiles itself for the first ten minutes
-              overload) make load-test RATE=20 ;;           # twice what this machine can do: rides that have begun must still end
+              # GitHub gives public repositories twice as many CPUs as private ones, so the rates follow the machine.
+              load)    make load-test RATE=$((5 * $(nproc))) WARM=600 ;;           # Java compiles itself for the first ten minutes
+              overload) make load-test RATE=$((15 * $(nproc))) OVERLOAD=yes ;;     # too much for it: rides that have begun must still end
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
               attacks) make attacks ;;
               outages) make chaos ;;

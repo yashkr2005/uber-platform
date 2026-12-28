@@ -3,6 +3,7 @@
 
   make load-test                               5 bookings a second with 200 drivers and 400 riders
   make load-test RATE=20 DRIVERS=600 RIDERS=1200
+  make load-test RATE=60 OVERLOAD=yes          more than the computer can do: rides that have begun must still end
   make load-test RATE=10 WARM=600              ten minutes of rides before measuring: a program that has been running for a while
   make load-test SOCKETS=4000                  so many phones are connected; what does each one cost?
   make load-test PROFILE=yes                   what does core-platform use its CPU time for?
@@ -58,10 +59,15 @@ def table(used):
         print(f"  {name:20} {cpus:12.2f} {memory / 2**20:7.0f} MB")
 
 
+def room(phones):
+    """More phones than production allows for one gateway: it and Envoy get the memory for them."""
+    return {} if phones <= 4000 else {"sockets": phones, "gateway": f"{(48 + phones * 52 // 1024) * 5 // 4}m", "envoy": f"{(200 + phones * 100 // 1024) * 5 // 4}m"}
+
+
 def rides(o):
     drivers, riders = o.drivers or round(o.rate * 40), o.riders or round(o.rate * 80)
     services = [s for s in SERVICES if s == "load-phones" or inspect(f"uber-{s}", "{{.State.Running}}") == "true"]   # GitHub has no road map
-    with Testbed(drivers, riders, stop=[m for m in MONITORING if not (o.traces and m == "jaeger")]) as bed, Pace() as pace:
+    with Testbed(drivers, riders, stop=[m for m in MONITORING if not (o.traces and m == "jaeger")], **room(drivers + riders)) as bed, Pace() as pace:
         results, used, waits = measured(bed, services, "rides", "-drivers", str(drivers), "-riders", str(riders), "-open", str(min(200, drivers)),
                                  "-rate", str(o.rate), "-warm", f"{o.warm}s", "-for", f"{o.seconds}s")
         table(used)
@@ -85,6 +91,9 @@ def rides(o):
         for goal, met in goals.items() if valid(share) else ():
             print(f"  {'reached' if met else 'MISSED ':8} {goal}")
         print()
+        if o.overload:   # on a bigger computer the same rate is no overload any more, and the test would be green for nothing
+            check(f"{o.rate:g} bookings a second really were too many for this computer", "" if sum(bad.values()) > asked / 100 else "hardly anything was refused: take a higher RATE")
+            check("as many rides end as begin, nearly", "" if done >= 0.7 * booked else f"{booked:.1f} begun and {done:.1f} ended a second")
         bed.books(results)
         return {"kind": "rides", "rate": o.rate, "drivers": drivers, "riders": riders, "speed_kept": share, "booked": booked, "done": done, "times": times, "problems": bad, "goals": goals, "disk_waits": syncs, "disk_wait_ms": waited / max(1, syncs),
                 "cpus": {n: c for n, (c, _) in used.items()}, "memory_mb": {n: m / 2**20 for n, (_, m) in used.items()}}
@@ -93,10 +102,8 @@ def rides(o):
 def sockets(o):
     """Half are drivers, who say every 4 seconds where they are; the others only have the app open."""
     many = o.sockets
-    names, room = ["location-gateway", "envoy", "redis"], {}
-    if many > 4000:   # more than production allows for one gateway: give it what it asks for
-        room = {"gateway": f"{(48 + many * 52 // 1024) * 5 // 4}m", "envoy": f"{(200 + many * 100 // 1024) * 5 // 4}m"}
-    with Testbed(many // 2, many - many // 2, stop=MONITORING, sockets=many, **room) as bed, Pace() as pace:
+    names = ["location-gateway", "envoy", "redis"]
+    with Testbed(many // 2, many - many // 2, stop=MONITORING, **room(many)) as bed, Pace() as pace:
         empty = Usage(*names).start().stop()
         results, used, _ = measured(bed, [*names, "load-phones"], "sockets", "-drivers", str(many // 2), "-riders", str(many - many // 2),
                                  "-open", str(o.open), "-warm", "10s", "-for", f"{o.seconds}s")
@@ -125,6 +132,7 @@ def main():
     options.add_argument("--open", type=int, default=100, help="phones that connect per second, with --sockets")
     options.add_argument("--warm", type=int, default=240, help="seconds before measuring, with more and more bookings: a Java program that has just started spends almost half of its CPU time on compiling itself")
     options.add_argument("--seconds", type=int, default=45)
+    options.add_argument("--overload", action="store_true", help="the rate is meant to be too much; fails if it was not")
     options.add_argument("--traces", action="store_true", help="Jaeger stays on")
     options.add_argument("--json", help="file for the numbers")
     o = options.parse_args()

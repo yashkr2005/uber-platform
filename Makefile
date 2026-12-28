@@ -160,7 +160,7 @@ events-resend: ## Kafka has lost its disk: send the events of the rides again, e
 	@SINCE="$(SINCE)" scripts/ops/events-resend.sh
 
 load-test: ## Measure rides with hundreds of phones, e.g. RATE=10 WARM=600, or SOCKETS=4000 (make prod-up STAND_INS=yes first)
-	@tests/load/run.py $(if $(SOCKETS),--sockets $(SOCKETS),$(if $(RATE),--rate $(RATE)) $(if $(DRIVERS),--drivers $(DRIVERS)) $(if $(RIDERS),--riders $(RIDERS)) $(if $(WARM),--warm $(WARM)) $(if $(TRACES),--traces))
+	@tests/load/run.py $(if $(SOCKETS),--sockets $(SOCKETS),$(if $(RATE),--rate $(RATE)) $(if $(DRIVERS),--drivers $(DRIVERS)) $(if $(RIDERS),--riders $(RIDERS)) $(if $(WARM),--warm $(WARM)) $(if $(OVERLOAD),--overload) $(if $(TRACES),--traces))
 
 chaos: ## Kill and freeze one service after the other while people ride; afterwards the books must add up. One of them: DRILL=redis
 	@tests/chaos/drills.py --only "$(DRILL)"
