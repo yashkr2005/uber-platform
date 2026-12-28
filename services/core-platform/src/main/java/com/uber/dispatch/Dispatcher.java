@@ -7,6 +7,7 @@ import com.uber.common.tracing.Tracing;
 import com.uber.dispatch.DriverSearch.Candidate;
 import com.uber.driver.DriverPresence;
 import com.uber.trip.CancelReason;
+import com.uber.driver.DriverOffRoad;
 import com.uber.trip.TripChanged;
 import com.uber.trip.TripStatus;
 import com.uber.trip.Trips;
@@ -106,6 +107,16 @@ public class Dispatcher {
     /** A driver does not want this trip. The next one is asked at once. */
     public void decline(UUID offerId, UUID driverId) {
         offers.decline(offerId, driverId).ifPresent(this::lookNow);
+    }
+
+    /** The rider does not wait for the answer of somebody who has gone. */
+    @EventListener
+    void on(DriverOffRoad gone) {
+        try {
+            offers.decline(gone.driverId()).ifPresent(this::lookNow);
+        } catch (DataAccessException e) {
+            log.atWarn().addKeyValue("driver_id", gone.driverId()).addKeyValue("error", e.getClass().getSimpleName()).log("offer_not_taken_back");   // it expires
+        }
     }
 
     /** What a change of a trip means here. All of it would also happen by itself, only later. */

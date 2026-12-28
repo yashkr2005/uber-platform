@@ -211,6 +211,21 @@ class DispatchIT extends IntegrationTest {
     }
 
     /** Nobody at first; then a driver comes online. Nobody at all: the rider is told, and can book again. */
+    /** A driver who has had enough for today does not answer the last offer either. The rider must not wait for that. */
+    @Test
+    void whoGoesOfflineGivesTheOfferBack() {
+        UUID first = road.driver(VehicleTier.MINI, north(PICKUP, 100));
+        UUID second = road.driver(VehicleTier.MINI, north(PICKUP, 200));
+        UUID trip = road.book(rider).tripId();
+        assertThat(offeredTo(1)).isEqualTo(first);
+        long gone = System.nanoTime();
+        assertThat(new TestApi(port, redis).put("/api/v1/driver/availability", road.login(first).token(), Map.of("online", false)).status()).isEqualTo(200);
+        assertThat(offeredTo(2)).isEqualTo(second);
+        assertThat((System.nanoTime() - gone) / 1_000_000).as("at once, not when the offer runs out").isLessThan(1_500);
+        assertThat(jdbc.queryForObject("SELECT asked_driver_ids[1] FROM active_trips WHERE trip_id = ?", UUID.class, trip)).isEqualTo(first);
+        assertThat(redis.hasKey("driver:lock:{BLR}:" + first)).isFalse();
+    }
+
     @Test
     void theSearchGoesOnAndEndsByItself() {
         UUID trip = road.book(rider).tripId();

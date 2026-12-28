@@ -5,7 +5,6 @@ import com.uber.auth.token.Sessions;
 import com.uber.common.web.ApiException;
 import com.uber.driver.Application;
 import com.uber.driver.Driver;
-import com.uber.driver.DriverPresence;
 import com.uber.driver.Drivers;
 import com.uber.driver.KycStatus;
 import io.micrometer.core.instrument.Counter;
@@ -72,18 +71,16 @@ public class DriverReviews {
 
     private final JdbcClient jdbc;
     private final Drivers drivers;
-    private final DriverPresence presence;
     private final AuditLog audit;
     private final Sessions sessions;
     private final PhoneNumbers hasher;
     private final MeterRegistry meters;
     private final TransactionTemplate transaction;
 
-    public DriverReviews(JdbcClient jdbc, Drivers drivers, DriverPresence presence, AuditLog audit, Sessions sessions,
+    public DriverReviews(JdbcClient jdbc, Drivers drivers, AuditLog audit, Sessions sessions,
                          PhoneNumbers hasher, MeterRegistry meters, PlatformTransactionManager transactions) {
         this.jdbc = jdbc;
         this.drivers = drivers;
-        this.presence = presence;
         this.audit = audit;
         this.sessions = sessions;
         this.hasher = hasher;
@@ -112,7 +109,7 @@ public class DriverReviews {
             return changed;
         });
         if (action == Action.SUSPEND) {
-            presence.sync(driverId);   // off the map now, not at the next renewal
+            drivers.offTheRoad(driverId);   // now, not at the next renewal
             sessions.announce(ended.get());   // and off every phone; after logging in again, the app shows why
         }
         decisions(action).increment();

@@ -71,6 +71,8 @@ class Offers {
 
     private Result tryToMake(Search trip, Candidate driver) {
         UUID offerId = UuidV7.next();
+        // From before it is saved: if that takes a second, the phone must not show a second that is over for us.
+        long expiresAt = System.currentTimeMillis() + properties.offerTime().toMillis();
         if (!locks.take(trip.cityId(), driver.driverId(), offerId, properties.offerValid().plusSeconds(1))) {
             return Result.TAKEN;
         }
@@ -84,7 +86,7 @@ class Offers {
                     .setOfferId(offerId.toString()).setTripId(trip.tripId().toString()).setDriverId(driver.driverId().toString())
                     .setPickupLat(trip.pickupLat()).setPickupLng(trip.pickupLng()).setDropLat(trip.dropLat()).setDropLng(trip.dropLng())
                     .setEstimatedFareMinorUnits(trip.estimatedFare()).setCurrency(trip.currency()).setPickupEtaSeconds(driver.etaSeconds())
-                    .setExpiresAt(GatewayClient.time(System.currentTimeMillis() + properties.offerTime().toMillis()))
+                    .setExpiresAt(GatewayClient.time(expiresAt))
                     .build());
             // Taking it back fails when the driver was faster than the gateway's answer, or the rider has cancelled.
             result = delivery == Delivery.DELIVERED ? Result.MADE : takeBack(trip, offerId) ? Result.NOT_REACHED : Result.TRIP_GONE;
@@ -170,6 +172,12 @@ class Offers {
             log.atInfo().addKeyValue("trip_id", d.tripId()).addKeyValue("driver_id", driverId).log("offer_declined");
         });
         return declined.map(Declined::tripId);
+    }
+
+    /** For a driver who takes no rides any more: whatever is on their screen goes to somebody else. */
+    Optional<UUID> decline(UUID driverId) {
+        return jdbc.sql("SELECT offer_id FROM active_trips WHERE offer_driver_id = :driver").param("driver", driverId).query(UUID.class).optional()
+                .flatMap(offer -> decline(offer, driverId));
     }
 
     /** Never fails: a lock that stays is gone after a few seconds. */

@@ -5,6 +5,7 @@ import com.uber.auth.user.Role;
 import com.uber.auth.user.UserEntity;
 import com.uber.common.web.ApiException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -28,10 +29,12 @@ public class Drivers implements AccountEnd {
 
     private final JdbcClient jdbc;
     private final DriverPresence presence;
+    private final ApplicationEventPublisher events;
 
-    public Drivers(JdbcClient jdbc, DriverPresence presence) {
+    public Drivers(JdbcClient jdbc, DriverPresence presence, ApplicationEventPublisher events) {
         this.jdbc = jdbc;
         this.presence = presence;
+        this.events = events;
     }
 
     public Optional<Driver> find(UUID id) {
@@ -65,7 +68,8 @@ public class Drivers implements AccountEnd {
     }
 
     /**
-     * Corrects an application that waits or was refused; it then waits (again).
+     * Corrects an application that waits or was refused; it then waits (again). Or tells us of a new car or a renewed licence:
+     * then an approved driver waits for a review like the first time, because the plate is what a rider checks before getting in.
      * Not while somebody is reviewing it: the papers must not change under their eyes.
      */
     public Driver correct(UUID id, Application application) {
@@ -73,7 +77,7 @@ public class Drivers implements AccountEnd {
                         UPDATE drivers
                         SET vehicle_tier = :tier, vehicle_plate = :plate, vehicle_model = :model, license_number_hash = :license,
                             kyc_status = 'PENDING', kyc_reason = NULL, version = version + 1
-                        WHERE driver_id = :id AND kyc_status IN ('PENDING', 'REJECTED')""")
+                        WHERE driver_id = :id AND (kyc_status IN ('PENDING', 'REJECTED') OR kyc_status = 'APPROVED' AND current_status = 'OFFLINE')""")
                 .param("id", id)
                 .param("tier", application.tier()).param("plate", application.plate())
                 .param("model", application.model()).param("license", application.licenseHash())
@@ -81,7 +85,7 @@ public class Drivers implements AccountEnd {
         Driver driver = get(id);
         if (changed == 0) {
             throw new ApiException(HttpStatus.CONFLICT, "APPLICATION_NOT_EDITABLE",
-                    "The application can only be changed while it waits for a review or after it was refused");
+                    "The application can be changed while it waits for a review, after it was refused, and by an approved driver who is offline");
         }
         return driver;
     }
@@ -129,8 +133,14 @@ public class Drivers implements AccountEnd {
         if (driver.onTrip()) {
             throw new ApiException(HttpStatus.CONFLICT, "DRIVER_ON_TRIP", "Finish the trip first");
         }
-        presence.sync(id);
+        offTheRoad(id);
         return driver;
+    }
+
+    /** After the change was saved: no new offers, and nobody waits for the answer to the one that is open. */
+    public void offTheRoad(UUID id) {
+        presence.sync(id);
+        events.publishEvent(new DriverOffRoad(id));
     }
 
     /**
@@ -158,7 +168,7 @@ public class Drivers implements AccountEnd {
     @Override
     public void accountEnded(UserEntity user) {
         if (user.getRole() == Role.DRIVER) {
-            presence.sync(user.getId());
+            offTheRoad(user.getId());
         }
     }
 

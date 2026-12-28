@@ -151,7 +151,17 @@ class DriverApiIT extends IntegrationTest {
         assertThat(refused.body().path("kycStatus").asString()).as("back in the queue").isEqualTo("PENDING");
         assertThat(refused.body().path("kycReason").isNull()).isTrue();
 
-        for (String status : List.of("UNDER_REVIEW", "APPROVED", "SUSPENDED")) {
+        // A new car: the rider reads the plate before getting in, so it has to be the right one, and somebody has to have looked at it.
+        jdbc.update("UPDATE drivers SET kyc_status = 'APPROVED', current_status = 'AVAILABLE' WHERE driver_id = ?", driver.id());
+        assertThat(api.put("/api/v1/driver/application", driver.token(), corrected).code()).as("on the road").isEqualTo("APPLICATION_NOT_EDITABLE");
+        jdbc.update("UPDATE drivers SET current_status = 'OFFLINE' WHERE driver_id = ?", driver.id());
+        String plate = newPlate();
+        Answer newCar = api.put("/api/v1/driver/application", driver.token(), Map.of("vehicleTier", "XL", "vehiclePlate", plate, "vehicleModel", "Innova", "licenseNumber", newLicense()));
+        assertThat(newCar.body().path("kycStatus").asString()).as(newCar.text()).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject("SELECT vehicle_plate FROM drivers WHERE driver_id = ?", String.class, driver.id())).isEqualTo(plate);
+        assertThat(api.put("/api/v1/driver/availability", driver.token(), Map.of("online", true)).status()).as("no rides before the review").isEqualTo(403);
+
+        for (String status : List.of("UNDER_REVIEW", "SUSPENDED")) {
             jdbc.update("UPDATE drivers SET kyc_status = ?, kyc_reason = ? WHERE driver_id = ?", status,
                     status.equals("SUSPENDED") ? "complaints" : null, driver.id());
             assertThat(api.put("/api/v1/driver/application", driver.token(), corrected).code()).as(status).isEqualTo("APPLICATION_NOT_EDITABLE");
