@@ -126,7 +126,8 @@ public class SafetyCases implements RideQuestions {
 
     /**
      * @param at where it was; null if nobody knows
-     * @return false if this trip has such a case already, or had one a moment ago
+     * @return false if this trip has such a case already, or had one a moment ago. A call for help is never "a moment ago":
+     *         a program may repeat itself, but whoever calls again needs somebody again
      */
     boolean open(CaseKind kind, Ride ride, GeoPoint at, Map<String, ?> details) {
         String trace = jdbc.sql("SELECT trace_parent FROM active_trips WHERE trip_id = :id").param("id", ride.tripId())
@@ -143,14 +144,15 @@ public class SafetyCases implements RideQuestions {
                             INSERT INTO safety_cases (case_id, kind, urgent, trip_id, rider_id, driver_id, status, answer_by, lat, lng, details)
                             SELECT :id, :kind, :urgent, :trip, :rider, :driver, :status,
                                    CASE WHEN :ask THEN now() + :answerWithin * interval '1 millisecond' END, :lat, :lng, CAST(:details AS jsonb)
-                            WHERE NOT EXISTS (SELECT 1 FROM safety_cases WHERE trip_id = :trip AND kind = :kind
-                                              AND closed_at > now() - :pause * interval '1 millisecond')
+                            WHERE :again OR NOT EXISTS (SELECT 1 FROM safety_cases WHERE trip_id = :trip AND kind = :kind
+                                                        AND closed_at > now() - :pause * interval '1 millisecond')
                             ON CONFLICT (trip_id, kind) WHERE status <> 'CLOSED' DO NOTHING""")
                     .param("id", id).param("kind", kind.name()).param("urgent", kind.urgent)
                     .param("trip", ride.tripId()).param("rider", ride.riderId()).param("driver", ride.driverId())
                     .param("status", ask ? "ASKED" : "WAITING").param("ask", ask).param("answerWithin", answerWithin.toMillis())
                     .param("lat", at == null ? null : at.lat(), java.sql.Types.DOUBLE).param("lng", at == null ? null : at.lng(), java.sql.Types.DOUBLE)
-                    .param("details", json.writeValueAsString(details)).param("pause", properties.pause().toMillis()).update();
+                    .param("details", json.writeValueAsString(details))
+                    .param("again", kind == CaseKind.HELP).param("pause", properties.pause().toMillis()).update();
             if (added == 1) {
                 event(id, ride.tripId(), kind, ask ? "ASKED" : "WAITING");
             }
@@ -232,7 +234,7 @@ public class SafetyCases implements RideQuestions {
 
     /**
      * A call for help, from either side, at any time from the moment a driver was found until an hour after the end.
-     * A second tap is the same call.
+     * A second tap is the same call. The other side's call is not: the one who answers has to know of both.
      *
      * @param at where the phone is; null if it does not say
      */
@@ -242,7 +244,41 @@ public class SafetyCases implements RideQuestions {
         if (trip.driverId() == null || ended != null && ended.isBefore(Instant.now().minus(Duration.ofHours(1)))) {
             throw new ApiException(HttpStatus.CONFLICT, "NO_RIDE", "There is no ride to help with; in an emergency call 112");
         }
-        open(CaseKind.HELP, Ride.of(trip), at, Map.of("by", trip.partyOf(userId), "trip_status", trip.status()));
+        Party by = trip.partyOf(userId);
+        // Whoever closes the case between the two steps makes both of them do nothing. Then this is a new call.
+        for (int tries = 0; tries < 3; tries++) {
+            if (open(CaseKind.HELP, Ride.of(trip), at, Map.of("by", by, "trip_status", trip.status())) || calledAgain(tripId, by, trip, at)) {
+                return;
+            }
+        }
+        throw new IllegalStateException("a call for help was not saved");
+    }
+
+    /** @return false if there is no open call for help any more */
+    private boolean calledAgain(UUID tripId, Party by, Trip trip, GeoPoint at) {
+        Map<String, Object> call = new LinkedHashMap<>();
+        call.put("at_ms", System.currentTimeMillis());
+        call.put("trip_status", trip.status());
+        if (at != null) {
+            call.put("lat", at.lat());
+            call.put("lng", at.lng());
+        }
+        // One entry for each side, the latest: a finger that does not stop tapping writes no long list.
+        Optional<Boolean> known = jdbc.sql("""
+                        UPDATE safety_cases AS c
+                        SET lat = coalesce(c.lat, :lat), lng = coalesce(c.lng, :lng), details = c.details || jsonb_build_object('calls',
+                                coalesce(c.details -> 'calls', '{}'::jsonb) || jsonb_build_object(CAST(:by AS text), CAST(:call AS jsonb)))
+                        FROM (SELECT case_id, coalesce(details ->> 'by' = :by, false) OR details -> 'calls' -> CAST(:by AS text) IS NOT NULL AS known
+                              FROM safety_cases WHERE trip_id = :trip AND kind = 'HELP' AND status <> 'CLOSED' FOR UPDATE) before
+                        WHERE c.case_id = before.case_id RETURNING before.known""")
+                .param("lat", at == null ? null : at.lat(), java.sql.Types.DOUBLE).param("lng", at == null ? null : at.lng(), java.sql.Types.DOUBLE)
+                .param("by", by.name()).param("call", json.writeValueAsString(call)).param("trip", tripId)
+                .query(Boolean.class).optional();
+        if (known.isPresent() && !known.get()) {
+            log.atWarn().addKeyValue("trip_id", tripId).addKeyValue("by", by).log("safety_case_called_by_the_other_side_too");
+            callSomebody();
+        }
+        return known.isPresent();
     }
 
     // --- What our people do ----------------------------------------------------------------------------------
@@ -327,7 +363,8 @@ public class SafetyCases implements RideQuestions {
     @Scheduled(initialDelay = 25, fixedDelay = 24 * 60, timeUnit = TimeUnit.MINUTES)
     int forgetPlaces() {
         try {
-            return jdbc.sql("UPDATE safety_cases SET lat = NULL, lng = NULL WHERE lat IS NOT NULL AND status = 'CLOSED'"
+            return jdbc.sql("UPDATE safety_cases SET lat = NULL, lng = NULL, details = details - 'calls'"
+                    + " WHERE (lat IS NOT NULL OR details -> 'calls' IS NOT NULL) AND status = 'CLOSED'"
                     + " AND closed_at < now() - interval '90 days'").update();
         } catch (DataAccessException | TransactionException e) {
             log.atWarn().addKeyValue("error", e.getClass().getSimpleName()).log("safety_places_not_forgotten");

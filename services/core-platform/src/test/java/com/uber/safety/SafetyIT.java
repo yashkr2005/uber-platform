@@ -429,6 +429,8 @@ class SafetyIT extends IntegrationTest {
         assertThat(say(driver, "HELP").status()).isEqualTo(204);
         assertThat(say(rider, "HELP", 12.95, 77.61).status()).as("the second call for the same ride").isEqualTo(204);
         assertThat(status(CaseKind.HELP)).as("at once, nobody is asked first").isEqualTo("WAITING");
+        assertThat(jdbc.queryForObject("SELECT details->>'by' || ' ' || (details->'calls'->'RIDER'->>'lat') || ' ' || lat FROM safety_cases WHERE trip_id = ?",
+                String.class, trip)).as("both have called, and the place is the first that anybody has told").isEqualTo("DRIVER 12.95 12.95");
         assertThat(say(rider, "OK").status()).isEqualTo(204);
         assertThat(status(CaseKind.HELP)).as("whoever holds the phone now may not be the one who has called").isEqualTo("WAITING");
         assertThat(questions()).isEmpty();
@@ -442,6 +444,42 @@ class SafetyIT extends IntegrationTest {
         assertThat(road.count("SELECT count(*) FROM safety_cases")).isZero();
     }
 
+    /** An app that repeats itself has to wait; a person who calls again after we have looked does not. */
+    @Test
+    void whoCallsAgainAfterTheCaseWasClosedGetsSomebodyAgain() {
+        assertThat(say(rider, "HELP").status()).isEqualTo(204);
+        UUID first = jdbc.queryForObject("SELECT case_id FROM safety_cases WHERE trip_id = ?", UUID.class, trip);
+        Account admin = road.login(road.admin());
+        assertThat(api.post("/api/v1/admin/safety/cases/" + first + "/close", admin.token(), Map.of("outcome", "FALSE_ALARM", "note", "x")).status()).isEqualTo(200);
+        cases.mailedAt.set(0);
+        int mails = MAILPIT.mailsTo(OPS);
+        assertThat(say(rider, "HELP", 12.95, 77.61).status()).isEqualTo(204);
+        assertThat(road.count("SELECT count(*) FROM safety_cases WHERE trip_id = ? AND status = 'WAITING' AND lat = 12.95", trip)).isEqualTo(1);
+        await("a mail", () -> MAILPIT.mailsTo(OPS) == mails + 1);
+        cases.mailedAt.set(0);
+        assertThat(say(rider, "HELP").status()).as("the same finger").isEqualTo(204);
+        assertThat(say(driver, "HELP").status()).isEqualTo(204);
+        await("a mail for the other side", () -> MAILPIT.mailsTo(OPS) == mails + 2);
+        assertThat(road.count("SELECT count(*) FROM safety_cases WHERE trip_id = ?", trip)).isEqualTo(2);
+    }
+
+    /** With the account would go the plate that the police ask for. */
+    @Test
+    void nobodyDeletesTheirAccountWhileSomebodyMayBeInDanger() {
+        trips.complete(trip, driver.id());
+        road.clear(GATEWAY);
+        rider = api.rider();
+        driver = api.driver();
+        road.ready(driver.id(), Road.PICKUP);
+        trip = road.started(rider.id(), driver.id());
+        assertThat(say(rider, "HELP").status()).isEqualTo(204);
+        trips.complete(trip, driver.id());
+        is(api.post("/api/v1/me/deletion", driver.token(), Map.of("password", TestApi.PASSWORD)), 409, "CASE_OPEN");
+        is(api.post("/api/v1/me/deletion", rider.token(), Map.of("password", TestApi.PASSWORD)), 409, "CASE_OPEN");
+        jdbc.update("UPDATE safety_cases SET status = 'CLOSED', closed_at = now(), outcome = 'FALSE_ALARM' WHERE trip_id = ?", trip);
+        assertThat(api.post("/api/v1/me/deletion", driver.token(), Map.of("password", TestApi.PASSWORD)).status()).isEqualTo(204);
+    }
+
     /** A driver who ends the trip does not end the question. */
     @Test
     void theQuestionOutlivesTheTrip() {
@@ -450,6 +488,11 @@ class SafetyIT extends IntegrationTest {
         assertThat(status(CaseKind.ROUTE_LEFT)).isEqualTo("ASKED");
         assertThat(api.get("/api/v1/trips/" + trip, rider.token()).body().path("rideCheck").asString()).isEqualTo("ROUTE_DEVIATION");
         assertThat(api.get("/api/v1/trips/" + trip, driver.token()).body().has("rideCheck")).isFalse();
+        Answer started = api.get("/api/v1/me/trip", rider.token());   // an app that was closed has no trip any more, and still has to ask
+        assertThat(started.body().path("trip").isNull()).isTrue();
+        assertThat(started.body().path("rideCheck").path("tripId").asString()).isEqualTo(trip.toString());
+        assertThat(started.body().path("rideCheck").path("reason").asString()).isEqualTo("ROUTE_DEVIATION");
+        assertThat(api.get("/api/v1/me/trip", driver.token()).body().path("rideCheck").isNull()).as("it may be the driver who is the danger").isTrue();
         assertThat(say(rider, "OK").status()).isEqualTo(204);
     }
 

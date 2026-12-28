@@ -8,6 +8,7 @@ import com.uber.routing.GeoPoint;
 import com.uber.routing.Routes;
 import com.uber.safety.SafetyCases.Ride;
 import com.uber.safety.SafetyProperties.Signals;
+import com.uber.trip.LastPositions;
 import com.uber.trip.Trip;
 import com.uber.trip.TripStatus;
 import com.uber.trip.Trips;
@@ -45,11 +46,13 @@ class TripSignals {
     private final Trips trips;
     private final SafetyCases cases;
     private final Signals limits;
+    private final LastPositions positions;
     private final JdbcClient jdbc;
     private final StringRedisTemplate redis;
     private final JsonMapper json;
 
-    TripSignals(Trips trips, SafetyCases cases, SafetyProperties properties, JdbcClient jdbc, StringRedisTemplate redis, JsonMapper json) {
+    TripSignals(Trips trips, SafetyCases cases, SafetyProperties properties, LastPositions positions, JdbcClient jdbc, StringRedisTemplate redis, JsonMapper json) {
+        this.positions = positions;
         this.trips = trips;
         this.cases = cases;
         this.limits = properties.signals();
@@ -71,6 +74,7 @@ class TripSignals {
             position(event).ifPresent(at -> redis.opsForValue().set(key(event.trip_id()), at.lat() + " " + at.lng(), Duration.ofDays(1)));
         } else if (event.type().equals("TripCompleted")) {
             trips.find(event.trip_id()).filter(trip -> trip.status() == TripStatus.COMPLETED).ifPresent(trip -> look(trip, position(event)));
+            redis.expire(key(event.trip_id()), LATE.multipliedBy(2));   // the event may come once more; a million rides a day would fill the memory
         }
     }
 
@@ -133,9 +137,7 @@ class TripSignals {
         if (event.at_ms() < System.currentTimeMillis() - LATE.toMillis()) {
             return Optional.empty();
         }
-        List<Object> at = redis.opsForHash().multiGet("driver:loc:{" + event.city_id() + "}:" + event.driver_id(), List.of("lat", "lng"));
-        return at.get(0) == null || at.get(1) == null ? Optional.empty()
-                : Optional.of(new GeoPoint(Double.parseDouble(at.get(0).toString()), Double.parseDouble(at.get(1).toString())));
+        return positions.of(event.city_id(), event.driver_id());
     }
 
     private static GeoPoint point(String saved) {
