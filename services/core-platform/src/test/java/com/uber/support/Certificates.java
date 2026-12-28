@@ -90,8 +90,10 @@ public final class Certificates {
         var docker = DockerClientFactory.instance();
         String kafka = StackImages.of("apache/kafka");   // brings openssl; the stack takes it too
         try (var certs = new GenericContainer<>(kafka)) {
-            // With these labels, Testcontainers removes the volumes at the end of the run.
-            OWNERS.keySet().forEach(name -> docker.client().createVolumeCmd().withName(volume(name)).withLabels(DockerClientFactory.DEFAULT_LABELS).exec());
+            // Testcontainers removes what carries the labels of this run at its end. The default ones alone do not say which run.
+            Map<String, String> labels = new HashMap<>(DockerClientFactory.DEFAULT_LABELS);
+            labels.put(DockerClientFactory.TESTCONTAINERS_SESSION_ID_LABEL, DockerClientFactory.SESSION_ID);
+            OWNERS.keySet().forEach(name -> docker.client().createVolumeCmd().withName(volume(name)).withLabels(labels).exec());
             certs.withCopyFileToContainer(MountableFile.forHostPath("../../infra/tls/issue.sh"), "/issue.sh")
                     .withEnv("SERVICES", OWNERS.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue()).collect(Collectors.joining(" ")))
                     .withEnv("CERT_EXTRA_NAME", docker.dockerHostIpAddress().matches("[0-9.]+") ? "" : docker.dockerHostIpAddress())
