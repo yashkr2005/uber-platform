@@ -49,7 +49,9 @@ spring:
     hikari:
       pool-name: core-hikari
       # Fixed-size pool (no minimum-idle), as HikariCP recommends. Connections
-      # to PgBouncer are cheap; PgBouncer caps the real Postgres connections.
+      # to PgBouncer are cheap; PgBouncer caps the real Postgres connections. More than
+      # 20, or a third copy of this service: raise default_pool_size there too
+      # (infra/pgbouncer.ini has the rule and the reason).
       maximum-pool-size: 20
       # Fail fast (2 s) when no DB connection is free or the database is
       # unreachable, instead of piling up waiting requests. Must stay below

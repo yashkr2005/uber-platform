@@ -30,7 +30,7 @@ USER 65532:65532
 # Many small arenas of the C library waste memory with so many threads.
 ENV MALLOC_ARENA_MAX=2
 EXPOSE 8080 8081
-HEALTHCHECK --interval=10s --timeout=5s --start-period=120s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --start-interval=3s --retries=3 \
   CMD ["java", "-Xmx16m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", "core-platform.jar", "com.uber.HealthCheck"]
 # Java is process 1 and gets the stop signal itself: it finishes running requests first (30 s,
 # so give it 45). Out of memory, it ends and is started again, instead of going on half dead.
