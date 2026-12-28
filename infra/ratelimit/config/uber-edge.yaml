@@ -9,7 +9,7 @@
 # =============================================================================
 domain: uber-edge
 descriptors:
-  # Sign-up, login, refresh, logout: per client address. Caps password
+  # Sign-up and login: per client address. Caps password
   # guessing from one machine at 30 tries a minute across all Envoy pods (the
   # app adds per-phone CAPTCHA on top). Per address, never one shared bucket:
   # a shared one would let a single attacker lock every rider out of login.
@@ -20,6 +20,17 @@ descriptors:
         rate_limit:
           unit: minute
           requests_per_unit: 30
+
+  # Refresh and logout: per client address too, but many more. A phone comes every 15
+  # minutes, and a mobile network has thousands of phones behind one address: 600 a
+  # minute are 9,000 of them. A refresh token cannot be guessed (256 random bits).
+  - key: route_group
+    value: session
+    descriptors:
+      - key: remote_address
+        rate_limit:
+          unit: minute
+          requests_per_unit: 600
 
   # Messages of the payment provider: per address it sends from. A provider sends
   # those about all trips from a handful of addresses, so this has to be high: with

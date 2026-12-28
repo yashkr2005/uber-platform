@@ -187,6 +187,7 @@ echo "Global rate limit service"
 rules=$(inside uber-envoy ratelimit 6070 /rlconfig)
 check "answers its health check" has OK "$(inside uber-envoy ratelimit 8080 /healthcheck)"
 check "loaded the rules (30 logins/min per address ...)" has 'route_group_auth.remote_address: unit=MINUTE requests_per_unit=30' "$rules"
+check "... 600 refreshes/min per address" has 'route_group_session.remote_address: unit=MINUTE requests_per_unit=600' "$rules"
 check "... 60 calls/min per user" has 'route_group_api.user_id: unit=MINUTE requests_per_unit=60' "$rules"
 asked() { inside uber-envoy 127.0.0.1 9901 '/stats?filter=core_platform.ratelimit.ok' | awk '{ n += $NF } END { print n + 0 }'; }
 before=$(asked); code -X POST -H 'Content-Type: application/json' -d '{}' "$EDGE/api/v1/auth/login" >/dev/null

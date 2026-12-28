@@ -467,7 +467,26 @@ static_resources:
                             - append_action: OVERWRITE_IF_EXISTS_OR_ADD
                               header: { key: x-edge-rejected, value: invalid-id }
 
-                        # Sign-up, login, refresh, logout: no token yet. DEFAULT
+                        # Everybody who is logged in comes here every quarter of an
+                        # hour (refresh), and thousands of phones can stand behind one
+                        # address of a mobile network. With the 30 a minute of a login
+                        # they would throw each other out. Nothing can be guessed here
+                        # (a refresh token has 256 random bits), so 600 a minute.
+                        - name: session
+                          match:
+                            safe_regex: { regex: "^/api/v1/auth/(refresh|logout)$" }
+                          stat_prefix: session
+                          route:
+                            cluster: core_platform
+                            priority: DEFAULT
+                            timeout: 2.5s
+                            retry_policy: *safe_retries
+                            rate_limits:
+                              - actions:
+                                  - generic_key: { descriptor_key: route_group, descriptor_value: session }
+                                  - remote_address: {}
+
+                        # Sign-up and login: no token yet. DEFAULT
                         # priority: in overload, logins share a small slice of
                         # core-platform's capacity, so a login flood cannot crowd
                         # out riders who are already logged in (HIGH). Global limit:

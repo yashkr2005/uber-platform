@@ -235,12 +235,13 @@ func checkTraffic() {
 		"X-Envoy-Retry-On":               {"5xx"},
 		"X-Envoy-Upstream-Rq-Timeout-Ms": {"9000"},
 		"X-Forwarded-For":                {"1.2.3.4"},
+		"X-Envoy-External-Address":       {"1.2.3.4"},   // core-platform counts failed logins by this one
 	})
 	expect(r.upstream("X-Envoy-Internal") == "" && r.upstream("X-Envoy-Expected-Rq-Timeout-Ms") == "2500",
 		"the client is treated as external: its x-envoy-* headers are ignored", "backend saw internal=%q timeout=%q",
 		r.upstream("X-Envoy-Internal"), r.upstream("X-Envoy-Expected-Rq-Timeout-Ms"))
 	ext := r.upstream("X-Envoy-External-Address")
-	expect(ext != "" && ext != "1.2.3.4", "a faked X-Forwarded-For does not change the client address",
+	expect(ext != "" && ext != "1.2.3.4", "a faked X-Forwarded-For or X-Envoy-External-Address does not change the client address",
 		"backend saw external address %q", ext)
 	r = get(edge+"/api/slow?ms=3500", http.Header{"X-Envoy-Upstream-Rq-Timeout-Ms": {"10000"}})
 	expect(r.status == 504, "a client cannot raise its own timeout", "status %d after %v", r.status, r.elapsed)
@@ -459,6 +460,9 @@ func checkGlobalRateLimits() {
 		"30 logins a minute per address pass, the 31st gets 429", "%d of 30 passed, then %d", ok, r.status)
 	r = post(edgeB+"/api/v1/auth/login", nil)
 	expect(r.status == 200, "logins from another address are not affected", "status %d", r.status)
+	r = post(edge+"/api/v1/auth/refresh", nil)
+	expect(r.status == 200 && strings.HasPrefix(r.header.Get("X-Ratelimit-Limit"), "600,"),
+		"who is already logged in at that address stays so: a refresh has a limit of its own, 600", "status %d, limit %q", r.status, r.header.Get("X-Ratelimit-Limit"))
 	r = post(edge+"/api/v1/webhooks/payments", nil)
 	expect(r.status == 200 && strings.HasPrefix(r.header.Get("X-Ratelimit-Limit"), "6000"),
 		"the payment provider has a limit of its own, 6,000 a minute per address", "status %d, limit %q", r.status, r.header.Get("X-Ratelimit-Limit"))
