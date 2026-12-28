@@ -1,6 +1,6 @@
 # Roadmap: Days 17–25
 
-Days 1–24 are done (see [Progress](#progress)). The rest was planned up to Day 47 and now ends on Day 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
+All 25 days are done (see [Progress](#progress)). The rest was planned up to Day 47 and was moved into Days 17 to 25. Nothing was dropped to get there: related topics share a day, and [the table below](#where-every-topic-of-the-47-day-plan-went) shows where each one went.
 
 ## Progress
 
@@ -30,7 +30,7 @@ Days 1–24 are done (see [Progress](#progress)). The rest was planned up to Day
 | 22 | Payments: one charge per trip whatever is repeated, signed webhooks, ledger with tax and platform fee, refunds, cancellation fees, nightly reconciliation, a simulated provider; trip history, receipts and earnings from a read replica, ratings; nine alerts | Done |
 | 23 | Safety: crashes, long stops, wrong ways and silent phones noticed from the driver's positions, the rider asked, then a person; signs of fraud; calls without real numbers; one ride is one trace through Envoy, Java, Go and Kafka; service goals; five alerts | Done |
 | 24 | Hardening: images, mTLS and TLS, least rights for every login, keys changed without logging anybody out, a production profile that refuses development shortcuts, access tests for every endpoint, attacks on the running stack; five alerts | Done |
-| 25 | Load, attacks, chaos, backups with a tested restore, runbooks | Planned |
+| 25 | Load, attacks, chaos: its own limit found by each pod, running rides first, botnets turned away before a password is checked, 16 outages with nothing lost; backups restored every day; a runbook for each of 69 alerts; tested images published; six alerts | Done |
 
 ## The order, and why
 
@@ -44,7 +44,7 @@ Days 1–24 are done (see [Progress](#progress)). The rest was planned up to Day
 | [22](#day-22-payments-ledger-history) | Payments, ledger, history (done) | trip events (19) |
 | [23](#day-23-safety-tracing-service-goals) | Safety, tracing, service goals (done) | the whole trip (19–22) |
 | [24](#day-24-hardening-and-security-tests) | Hardening and security tests (done) | every endpoint (17–23) |
-| [25](#day-25-load-attacks-chaos-release) | Load, attacks, chaos, release | the hardened system (24) |
+| [25](#day-25-load-attacks-chaos-release) | Load, attacks, chaos, release (done) | the hardened system (24) |
 
 Hardening comes before the load tests on purpose: encryption between services costs time, so numbers measured without it would describe a system that is never deployed.
 
@@ -259,17 +259,49 @@ A day is finished only when all of this is true. If something does not fit, it i
 
 ## Day 25: Load, attacks, chaos, release
 
+**Done** on 28 December 2026. All numbers, also the missed ones, are in the design notes: [load, attacks, outages](DESIGN.md#load-attacks-outages), [backups](DESIGN.md#backups-infrapostgresbackupsh-make-backup). What to do when an alert comes: [RUNBOOKS.md](RUNBOOKS.md). Which test proves what: [PROOF.md](PROOF.md).
+
 **Built**
-- **Load tests** in the repository (`make load-test`): k6 for the API; our own Go client for 10,000 sockets, because k6 needs one to a few megabytes for each. Goal: 500 bookings a second and an offer to the driver within 500 ms (p99).
-- **Attacks:** random IDs, login flood, code flood, one key hit by everyone. Logged-in riders must not notice.
-- **Chaos:** kill gateway and core-platform pods during rides; pause Redis, Postgres, Kafka, OSRM, the replica and the payment provider, one after the other.
-- **Backups** of Postgres with a tested restore.
-- **Runbooks** for every alert: what it means, what to check, what to do. A final review of the code, the dependencies and this page.
+- **Load tests** in the repository (`make load-test`): phones of our own, written in Go, that log in, hold a socket, book, drive and pay; up to 10,000 sockets. k6 was planned for the API; it makes the attacks now, because a ride needs two phones that listen to each other. Goal: 500 bookings a second and an offer to the driver within 500 ms (p99).
+- **Attacks** (`make attacks`): random IDs, login flood, code flood, one key hit by everyone, all at once while people ride. Logged-in riders must not notice.
+- **Chaos** (`make chaos`): core-platform, gateway, Envoy, Postgres, PgBouncer, Redis and Kafka killed during rides; Kafka replaced by a new container, and by one with an empty disk; Postgres, its copy, Redis, Kafka, OSRM, the payment provider and the gateway frozen, one after the other.
+- **Backups** of Postgres: every change as it happens and a copy each day that only counts after it was restored; `make restore` to any second.
+- **Runbooks** for all 69 alerts: what it means, what to check, what to do. `make monitoring-verify` fails if one is missing.
+- **On GitHub:** backups and attacks with every push, all drills every Monday, the tested images published.
+
+**Protects against:** more people than the platform can serve; a flood that costs riders their places; a broken disk; an alert at night that nobody understands.
 
 **Done when**
 - After every drill: no trip assigned twice, no event lost, no money missing, and the system recovers by itself.
 - A backup is restored into an empty database and the ledger still adds up.
-- Every measured number is in the README, including those that miss the goal.
+- Every measured number is in the design notes, including those that miss the goal.
+
+**Shown by**
+- Load: with ten bookings a second a driver's phone knows of the ride after 64 ms for half of the riders and 339 ms for 99 of 100, and no request was refused (after a shorter warm-up 423 to 619 ms in four runs). With twenty, as many rides end as begin. 10,000 phones held a socket at once, also when all of them came within 40 seconds.
+- Attacks: 9,600 requests from thousands of addresses in a minute, and 95 of 100 bookings still took at most 110 ms. No attacker had a login, a trip or an account afterwards.
+- Outages: 16 cases while people ride. 15 recover by themselves; a Kafka that has lost its disk needs `make events-resend`. In the books no ride has two drivers, no event is missing, and every rupee is there.
+- Backups: on every push a copy is restored into an empty database, every row of every table is compared, and four kinds of damage are noticed. The running system was given back as it was a minute before rides were deleted (87 s), and after all files of the database were gone (93 s).
+- 560 Java and 202 Go tests, and the 100 checks and 82 attacks of `make check` and `make audit`, on every push. Each protection of this day was taken out once; a test noticed each.
+
+**Found on the way** (the drills found more than all tests before them)
+- **Overload fed itself.** Envoy gave up after 2.5 s, the service went on working for nobody, the phones asked again, the memory was full after a minute, Java ended and started cold. Now each pod finds out how much it can answer in time and refuses the rest at once.
+- **Then nearly everybody got a booking and one ride in four got to its end,** because the later requests of a ride were refused as often as new bookings. Now whoever is on a ride comes first.
+- **Everybody waited for the log.** 268 threads stood in line to write one line each to the console, some for two minutes. Now one thread writes, and nobody waits.
+- **After an outage everything that had waited came at once,** failed together and came again together; riders waited two minutes for a search that takes 40 ms. Now it begins with a few and doubles while that goes well.
+- **Circuit breakers counted calls, not time.** At a thousand calls a second, a pause of half a second in our own program looked like a broken Redis.
+- **A login flood with a new address and phone for every try** never reached the limits per phone and per address, and kept the CPU busy with checking passwords. Now all failures together count too, and so do the tries nobody had time for.
+- **When the signing keys could not be fetched, phones were told "you are not logged in".** They would have thrown a good login away. Now the answer is "try again in a moment", in Envoy and in the gateway, and a gateway without any key asks again after 1 s instead of 30.
+- **Requests that never end:** 64 of them, sent slowly, took every place there is for logins. Now Envoy waits for the whole request first, for 10 s at most.
+- **After a crash of Redis nobody found a driver for a minute,** and the drill was green, because it allowed 90 s. The gateway found its dead connections one at a time, core-platform's Redis client waited longer after each failed try, and the circuit breaker tried only every 5 s. Now the drill measures the longest pause and allows two to three times what was measured.
+- **An update of Kafka would have lost events and with them payments.** Since the first day its data was in the container, and the volume beside it was empty. Killing Kafka did not show it, because a killed container comes back with its files. Now a drill gives it a new container while people ride, and `make check` looks into the volume.
+- **A ride waited 25 times for the disk.** More than half of it was for notes like "I am looking at this trip now". Now only what somebody was promised waits: bookings, the steps of a ride, money.
+- **Memory:** an open phone costs Envoy about 97 KB, so its container was full long before its limit of connections; Linux would have ended it, and every connection with it. Now it takes no new ones when memory runs short. And no container that answers people may be moved to disk: Java looked through its memory there, and everybody waited 12 s.
+- **The test for damaged backups proved less than it said:** the packing program noticed the damage first, so Postgres' own checksums were never tried. Taking them out went unnoticed. Now a copy is also damaged before it is packed.
+- **Ten thousand phones at once were never all connected.** Envoy began 4,096 encrypted connections at a time and gave each one second; a busy gateway finished hardly any of them, and the phones came again. Now it begins 256 and gives them three, and phones wait longer before they try again.
+- **A Kafka with an empty disk would have stopped payments for good:** the listeners ended for ever at the first "you may not", and the gateway sent positions to a topic that was gone. The first two drills were green and wrong, because the new container had got the old disk.
+- **And the first cure stopped the whole service, but only on a machine with two CPUs.** Spring lets a refused listener try again, but Kafka's own client never waits for anything after that. Two such listeners on virtual threads took both CPUs away from all requests. The laptop has eight, so only GitHub's machine showed it. Now a refused listener is replaced by a new one, each has a real thread of its own, and every drill ends with the question whether core-platform is at rest.
+
+**Missed:** 500 bookings a second, on one CPU core. What it would take is [calculated from the measurements](DESIGN.md#would-it-hold-millions).
 
 ## Where every topic of the 47-day plan went
 
@@ -314,6 +346,6 @@ Comments in the migrations `V1` and `V2` still name days of the old plan. They s
 
 - **Real SMS** costs money and in India needs a registered sender (DLT). Telegram stands in.
 - **Real payments and masked calls** need a business account. Both are simulated behind an interface.
-- **Large numbers:** everything runs on one laptop, with 4 GB of memory for Docker, load generator included. Parts are measured one by one; the results show what one copy of each service can do, not that millions of users were served.
+- **Large numbers:** everything runs on one computer, load generator included. The results show what one copy of each service can do, not that millions of users were served. [What that would take](DESIGN.md#would-it-hold-millions).
 - **Failover of the data stores:** Redis and Kafka run as one node each. The tests show how the services behave without them, not how a cluster changes its leader.
 - **An independent audit:** the security tests are our own. Before real users, someone else must try to break in.

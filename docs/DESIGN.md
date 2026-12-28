@@ -28,6 +28,7 @@ measured. The short version is the [README](../README.md).
 - [Backups (`infra/postgres/backup.sh`, `make backup`)](#backups-infrapostgresbackupsh-make-backup)
 - [Database tests](#database-tests)
 - [Checks on every push (`.github/workflows`)](#checks-on-every-push-githubworkflows)
+- [Load, attacks, outages](#load-attacks-outages)
 - [Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)](#monitoring-infraprometheus-infragrafana-infraalertmanager)
 - [Repository layout](#repository-layout)
 
@@ -229,7 +230,7 @@ Plain on purpose, inside the network: OSRM (public road data, asked with coordin
 - **A new pod warms up first:** before it reports ready it opens its connections to Redis, OSRM and Cloudflare, each with up to three tries, and rehearses one sign-up that is rolled back. The first call of a new JVM is slow (over 1.5 s to Cloudflare in one of two starts measured here), and the first sign-up took 3.4 s, which is longer than Envoy waits; now 0.7 s. To Kafka it sends one ticket for nobody, because the first encrypted connection can take longer than a request for a code may wait.
 - **Partition upkeep:** at startup and daily at 00:05 UTC, `TripPartitionMaintenance` calls `ensure_monthly_partitions('trips')`, keeping 3 months of `trips` partitions ahead. The database function locks and is idempotent, so every pod may run it.
 - **It starts without Redis, Kafka and OSRM.** Each feature that needs one says so when it is asked. Kafka needed help: Spring starts the listeners with the app, and a Kafka whose name cannot be found (a stopped container, a Kubernetes service without ready pods) then ends the whole start. `ListenerStarter` starts them in the background instead and tries again every 5 s.
-- **Only what somebody was promised waits for the disk.** A commit normally waits until it is written there. On GitHub's machines requests with a commit took 90 to 140 ms (median), and one without took 10. At one ride a second there were 25 such waits per ride, but more than half were for notes that can simply be made again: who looks at this trip now, that an event has been sent, when to ask the payment provider next, who is on duty. Those are visible at once and on the disk within half a second (`Sql.WITHOUT_WAITING_FOR_THE_DISK`); a crash of Postgres in that moment repeats the work, which every one of them has to stand anyway. Now there are 11 per ride, five of them the background's own rhythm, for which nobody waits. Bookings, each step of a ride, payments and the ledger wait. In the integration tests a trigger on every table refuses the shortcut for anything else.
+- **Only what somebody was promised waits for the disk.** A commit normally waits until it is written there. How long that takes depends on the disk: 1 to 2 ms on most of GitHub's machines, but on some a request with a commit took 90 to 140 ms (median) and one without 10. At one ride a second there were 25 such waits per ride, but more than half were for notes that can simply be made again: who looks at this trip now, that an event has been sent, when to ask the payment provider next, who is on duty. Those are visible at once and on the disk within half a second (`Sql.WITHOUT_WAITING_FOR_THE_DISK`); a crash of Postgres in that moment repeats the work, which every one of them has to stand anyway. Now there are 11 per ride, five of them the background's own rhythm, for which nobody waits; with ten rides a second it is 7. Bookings, each step of a ride, payments and the ledger wait. In the integration tests a trigger on every table refuses the shortcut for anything else.
 - **A pod may die at any moment.** Work that must not stop is written down in Postgres with a time at which it is due again, not kept in memory. After a crash (`kill -9`, tested under load) its searches for drivers go on after 10 s, its events after 15 s, and its share of Kafka after 10 s; the rides themselves do not stop.
 - **In a rush it refuses early what it cannot answer in time** (`RequestLimit`): 503 `OVERLOADED` with `Retry-After`. Envoy waits 2.5 s for an answer and then gives up, but a service does not notice and goes on working on requests nobody waits for any more, while the phones send them again. In a load test that filled the memory within a minute, Java ended, started cold, and it began again. How much a pod can take depends on what is slow at the moment, so the limit finds itself: every answer within a second allows one more request at the same time, every later one takes a tenth away. **Whoever is on a ride comes first:** prices and bookings may take half of the places at most, and an eighth as soon as somebody on a ride has to wait or the search for drivers is 2 s late (`Rush`). A ride is a dozen requests, and one that is refused in the middle has wasted all before it. With twice as many bookings as the computer could handle, nearly everybody got a booking, and only one in four got to the end. Forty taps in the same moment are no overload: whoever finds no place waits a quarter of a second for one first. Logins have a limit of their own, so a flood of them takes no place from riders.
 - **Nobody waits for the log** (`LogQueue`): lines go into a queue of 4,096, and one thread writes them. Before, every request wrote its own line through one lock, and in a rush 268 threads stood in that line. If the queue is full, lines below WARN are lost first; that is counted and has an alert.
@@ -422,7 +423,7 @@ key 01a2b30e-…   {"type":"DriverAssigned","event_id":"…","trip_id":"01a2b30e
 - **In order for each trip.** One pod sends at a time (a lease of 15 s), and of each trip only the oldest waiting event. An event that cannot be sent holds up its own trip and no other.
 - **Kafka keeps them in its volume** (`KAFKA_LOG_DIRS`), so an update of Kafka loses nothing. From the first day until the last one it did not: the image's own place is `/tmp`, inside the container, and the volume beside it was empty. Killing Kafka did not show that, because a killed container comes back with its files. Giving it a new one during rides did: the topics were gone, and rides that had just ended were never paid. `make chaos` does that now, and `make check` looks into the volume.
 - **After an outage of Kafka** both sides are back within seconds: every connection tries once a second, and a Kafka that crashed waits 3 s and not 9 until its old self counts as gone.
-- **A Kafka that has lost its disk** needs one command: `make events-resend SINCE="…"` makes its topics again and sends every event since then once more; the database keeps them for 7 days. `make chaos` tries it while people ride. The first time, all events were back and still nobody paid. An empty Kafka first says "you may not read this", because nobody has told it yet who may, and every listener took that as final until the app was restarted. Now they ask again every 3 s and look for the topic every 10 s, not every 5 minutes. The gateway had the same problem in another form: its library never takes a new topic for the old one, even with the same name, until it is told to forget the old one.
+- **A Kafka that has lost its disk** needs one command: `make events-resend SINCE="…"` makes its topics again and sends every event since then once more; the database keeps them for 7 days. `make chaos` tries it while people ride. The first time, all events were back and still nobody paid. An empty Kafka first says "you may not read this", because nobody has told it yet who may, and every listener took that as final until the app was restarted. Now `ListenerStarter` looks every 5 s and replaces those that have ended. Letting the old ones try again looked simpler and was worse: after such an answer Kafka's own client never waits again ([KAFKA-20253](https://issues.apache.org/jira/browse/KAFKA-20253)), and two of them kept both CPUs of a small machine so busy that no request was answered. For the same reason each consumer has a real thread of its own and not a virtual one (`ListenerThreads`): whatever a library does there, the requests go on. The gateway had the same problem in another form: its library never takes a new topic for the old one, even with the same name, until it is told to forget the old one.
 - **Repeated is normal.** Whoever reads must ignore an `event_id`, or a `version` of a trip, it has already seen.
 - **No names, places or PINs** are in the events, only IDs, status, price and reason.
 - **A record nobody can process does not stop the others.** It is tried again after 1, 2 and 4 s and then moved to `trip.events.DLT`, an unreadable one at once; the alert `DeadLetters` mails. Once the cause is fixed, `make dlt-replay TOPIC=trip.events` sends them back, and only to the reader that had failed: the header `only-for` names it, and the others skip the record. (Without that, each replay of a record that still fails for one reader would come back once for every reader.) During an outage of Postgres or Redis the reader waits instead: then no record works, and moving them all would only make a second queue.
@@ -717,7 +718,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Routing:** `/api/*` → core-platform :8080 (REST), `/ws/*` → location-gateway :8090 (WebSockets only there). Anything else, including `/actuator`, gets 404 from Envoy itself.
 - **Access tokens at the edge:** every `/api/*` and `/ws/*` request except `/api/v1/auth/*` and `/api/v1/webhooks/*` (whose senders sign their messages) needs a valid access token. Envoy checks the RS256 signature against core-platform's public key (fetched from `/.well-known/jwks.json` at startup and every 5 minutes), the issuer, the audience and expiry, and answers 401 itself for a missing, forged, expired or unsigned token, so nothing reaches the app. The token is read from the `Authorization: Bearer` header only; one in the URL (`?access_token=`) is ignored, because URLs end up in logs, browser history and proxies. The token is still forwarded and core-platform checks it again. Envoy adds no identity headers (a client could fake those); the verified claims stay in Envoy's request metadata.
 - **Only complete requests go on:** headers and body must be there within 10 s, and Envoy keeps them until the last byte (64 KB at most, except WebSockets). A phone in a tunnel sends slowly, an attacker does so on purpose; passed on at once, 64 such requests held all places for logins.
-- **Memory:** a phone with an open socket costs Envoy 80 to 88 KB, because it is encrypted on both sides. At 93% of its container's memory Envoy takes no new connections, and whoever is in stays in. Without that Linux would end it, and with it every connection.
+- **Memory:** a phone with an open socket costs Envoy about 97 KB, because it is encrypted on both sides. At 93% of its container's memory Envoy takes no new connections, and whoever is in stays in. Without that Linux would end it, and with it every connection.
 - **HTTP/2 to core-platform:** a few connections carry all requests side by side. With HTTP/1.1 a request that took too long ended by closing its connection, and the next one had to open an encrypted one, just when the service was slow already. In the same load test 17 connections did for 9,611 requests.
 - **Local rate limit (per Envoy pod, per client address):** a token bucket of 200 requests refilled with 100 per second turns floods away first. Over it: 429 with `Retry-After: 1`. Generous on purpose, because many phones share one carrier address.
 - **Global rate limits (all Envoy pods, counters in Redis):** the `envoyproxy/ratelimit` service (`infra/ratelimit/config/uber-edge.yaml`) counts 60 requests a minute per **user** (the verified token's subject, so changing addresses does not help), 30 sign-up/login calls a minute per **client address**, and 6,000 webhooks a minute per address (a provider sends those about all trips from a few addresses). Over it: 429 with `x-ratelimit-limit/-remaining/-reset`. The counters live in their own Redis (`redis-ratelimit`: 64 MB, evicts the counters closest to expiry when full, no persistence), so a flood of counters can never push sessions out of the main Redis, and a rate-limit restart loses only a minute of counts. If the service or its Redis is down or slower than 100 ms, Envoy lets requests through (fails open): a Redis blip must not stop rides, and the local limit still applies.
@@ -728,6 +729,7 @@ Contract tests run the generated code over a real in-memory gRPC connection in b
 - **Circuit breaker:** at most 256 requests in flight to core-platform (HIGH 192 + DEFAULT 64, see priorities); the rest get an immediate 503 (`UO`) instead of queueing until the 20-connection DB pool and PgBouncer drown. As many may wait for a new connection, which takes some milliseconds to open since it is encrypted.
 - **Outlier detection:** a pod that cannot be reached (5 refused, reset or timed-out connections in a row) is ejected for 30 s, never more than half the pods. A pod that *answers* with errors is not: when Redis or the database is down, every pod answers 503 at once, and ejecting them would take the whole service down for 30 s after the dependency recovers. Whether a pod can serve is its readiness probe's job.
 - **Timeouts:** REST requests are cut off after 2.5 s (504, `UT`); core-platform waits for the database for 2 s, 2.4 s in the worst case, so it answers first. Envoy closes idle backend connections after 60 s, before Tomcat and the Go gateway (75 s each), so a request never races a closing connection. WebSockets get 5 s for the handshake and are closed after 65 s of silence, never because they are long.
+- **Many new sockets at once are opened one after the other:** 256 at a time, with 3 s for each, and whoever is too many gets a quick 503 and comes back later. With 4,096 at a time and 1 s, a busy gateway finished hardly any of them ([ten thousand phones](#ten-thousand-phones-make-load-test-sockets10000)).
 - **WebSocket handshakes are retried** up to twice on other pods when a gateway pod is gone, full or stopping (503), so a deploy is not visible to an app. Safe, because an attempt that did not become a socket did nothing. With one of three pods stopping and one gone, half of the handshakes failed before; now none.
 - **Retries of API calls:** once, on a different pod, and only when the request certainly never reached the app (connection refused). Never after a timeout or 5xx, so a booking cannot run twice. A retry budget caps retries in flight at 20% of requests in flight (at least 3), so retries cannot multiply the load during an outage.
 - **Untrusted clients:** every client is treated as external: its `x-envoy-*` headers (e.g. a longer timeout) are stripped and a faked `X-Forwarded-For` is ignored. Paths are cleaned before routing (`/api/../actuator` → 404), header names with underscores are refused, headers must arrive within 10 s, and open connections are capped at 60,000.
@@ -763,18 +765,137 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 | core-platform | unit and integration tests with real Postgres, PgBouncer, Redis, Kafka and OSRM in containers |
 | location-gateway | format, `go vet`, tests with the race detector, tests against the real Redis and Kafka |
 | Images, production profile, attacks | both images are built; production refuses to start with stand-ins; with them it starts and passes `make check`, `make audit` (with a whole ride in it), `make backup-test` and `make attacks`; the images have no known holes with a fix |
-| Envoy, alerts, database, contracts | edge tests, alert rules, migrations and their guardrails, generated code is up to date, pods of the last version understand the new contracts |
+| Envoy, alerts, database, contracts | edge tests, alert rules, migrations and their guardrails, generated code is up to date, pods of the last version understand the new contracts; every link in the documents leads somewhere, and the scripts have no unknown names |
 | Secrets | Gitleaks over all files and all commits |
 | Known vulnerabilities | `govulncheck` for the gateway, [Grype](https://github.com/anchore/grype) for core-platform's libraries (fails on High and Critical) and all images (fails on Critical) |
 | Publish the tested images | only on `main`, and only when all other jobs passed: exactly the images that were tested go to ghcr.io, under the commit's name. `make prod-up IMAGES=ghcr.io/yashkr2005/uber-platform VERSION=<commit>` starts them; an older commit is the way back |
 
-**Drills** (`drills.yml`) take too long for every push, so they run every Monday and by hand: load, 10,000 open sockets, attacks, 13 outages, backups. What they found is in [Load, attacks, outages](#load-attacks-outages).
+**Drills** (`drills.yml`) take too long for every push, so they run every Monday and by hand: load, 10,000 open sockets, attacks, 15 outages, backups. The 16th, the road map, needs a map that GitHub does not have, so it runs with `make chaos` on a computer that does. What they found is in [Load, attacks, outages](#load-attacks-outages).
 
 - **Only findings with a fix fail:** for the others there is nothing to do. Exceptions need a reason and are in `.grype.yaml`, tied to the exact version of a package, so the next version is looked at again.
 - **Nobody else's code changes unnoticed:** every image, action and scanner is pinned to a checksum, and the scan fails if one is not. A tag can be moved to other code by whoever takes over the project; that has [happened to another scanner](https://github.com/aquasecurity/trivy/security/advisories/GHSA-69fq-xp46-6x23).
 - **No secret is stored on GitHub.** Each job makes random ones with `make env`, and the token GitHub gives it can only read the code.
 - **The same order everywhere:** the integration tests share one database, one Redis and one Kafka, so they run in alphabetical order here and on GitHub. `./mvnw verify -Dfailsafe.runOrder=reversealphabetical` finds a test that only passes because of the one before it.
 - **Both languages speak of the same thing:** `api/testdata/` holds one position record and a list of points with their hexagons. The Go tests prove that the gateway writes exactly that, the Java tests that core-platform reads it.
+
+## Load, attacks, outages
+
+Four drills, each against the finished images in the production profile: everything encrypted, all limits on. They run on GitHub's machines (`.github/workflows/drills.yml`), because the laptop this was written on slows down when it is hot. There it is one CPU core shown as two threads, 8 GB of memory, with the load generator on the same machine. GitHub has several kinds of processors, some half as fast again as others, so each result names its own. That is less than one small server, so the numbers show what one copy of each service does and where it ends. They do not show that anybody served a city.
+
+Each drill uses a database of its own (`tests/testbed.py`) and ends with **the books**: ten questions to the database and to Kafka, among them whether a trip has two drivers, whether a driver is on two trips, whether a payment is missing or was made twice, whether the ledger adds up, and whether every event arrived. A fast answer is worth nothing if it was the wrong one.
+
+### How fast (`make load-test`)
+
+Phones written in Go (`tests/load`) log in, hold a socket, send positions, get prices, book, drive and pay, all through Envoy. Bookings come at a fixed rate, whether the platform keeps up or not. Before anything is measured they ride for ten minutes with more and more bookings: a Java program that has just started spends almost half of its CPU time on compiling itself, about 150 s of it in all, and a server is not restarted before each customer.
+
+Ten bookings a second for 45 s, 10.0 begun and 9.8 finished a second, and none of 2,739 requests refused (AMD EPYC 9V74):
+
+| Milliseconds | Half within | 95 of 100 | 99 of 100 |
+|---|---|---|---|
+| **From the tap on "Book" to the driver's phone** (goal: 500) | 64 | 241 | **339** |
+| Price | 10 | 46 | 81 |
+| Book | 38 | 163 | 227 |
+| Driver accepts | 49 | 204 | 290 |
+| Driver starts the ride with the rider's PIN | 51 | 139 | 192 |
+| Driver ends the ride | 43 | 201 | 287 |
+| A position is confirmed to the driver's phone | 1 | 5 | 9 |
+| A position is on the rider's phone | 28 | 50 | 54 |
+
+- **The slowest one in a hundred is only four or five rides here,** so that number moves. After five minutes of warm-up instead of ten, four runs gave 423, 443, 492 and 619 ms; the last one misses the goal. Half of the riders waited 49 to 64 ms in all of them.
+- **Twice as much is too much, and it stays in one piece.** With 20 bookings a second offered, 9 to 18 began and 9 to 16 ended in three runs, depending on the machine. A third of all requests was refused and came again, and half of the riders waited longer than 20 s for a driver to be asked. But whoever had begun a ride got to its end, and the books of 4,306 rides were right to the rupee.
+- **The goal of 500 bookings a second is missed,** and it was clear that one core cannot reach it. A ride costs 116 to 128 ms of CPU in all services together (at least six requests, five events, the search for a driver, the payment, and the positions of both phones). Five hundred a second would keep 64 threads of this kind busy without a pause, so in practice it needs about 130. No part of the design forbids that many: core-platform and the gateway keep nothing that another copy could not take over. What would have to be split first is Postgres, by city.
+- **What encryption costs:** 8 % of the time that core-platform computes for requests and jobs, measured with a profiler in a Java that has warmed up (`PROFILE=yes`). Connections stay open, so this is encrypting and hardly ever a new handshake. Our own code takes 6 %; the rest are the libraries for the web, gRPC, Kafka, the database and tokens.
+- **What tracing costs:** about 5 %. A ride cost 123 ms of CPU with every request recorded and sent, and 116 and 118 ms without, measured one after the other on the same machine. In production Envoy would record a few percent of the requests.
+
+### Ten thousand phones (`make load-test SOCKETS=10000`)
+
+| Phones connected | location-gateway | Envoy | Redis | Positions per second | Confirmed: half / 99 of 100 | Cut off |
+|---|---|---|---|---|---|---|
+| 4,000 | 54 KB each | 96 KB each | 1 KB each | 498 | 1 ms / 7 ms | 0 |
+| 10,000 | 54 KB each, 538 MB in all | 97 KB each, 963 MB in all | 1 KB each | 1,250 | 1 ms / 6 ms | 0 |
+
+At 10,000 phones the gateway used a quarter of a CPU thread and Envoy a fifth. So memory is what an open app costs, not computing time, and it grows in a straight line.
+
+**All of them at once are the harder part,** as after an outage of the phone network. With 300 new phones a second, one after the other on the same machine:
+
+| | Phones connected | A position is confirmed, 99 of 100 |
+|---|---|---|
+| Before | 2,663 of 10,000 when the test gave up | 15.8 s |
+| Phones wait longer before they try again | 8,505 | 12.9 s |
+| ... and the platform finishes what it has begun | **all, after 1 min 48 s** | 5.5 ms |
+
+What was wrong: Envoy opened up to 4,096 connections to the gateway at once and gave each one second. A busy gateway could not finish so many encrypted ones in that time, so most were given up half done, the phones came again, and the work for them was for nothing. Now Envoy opens 256 at once and gives them three seconds: a gateway that manages 85 a second finishes every one. Whoever is too many gets a quick 503, which costs almost nothing, and a phone waits up to 30 s before it tries again. And while there is not enough CPU for everybody, those go first who answer in microseconds and whom all others wait for: Envoy, the gateway, Redis and PgBouncer, then Postgres, then core-platform and Kafka, and last the copy of the database, Prometheus and Grafana (`cpu_shares` in `docker-compose.prod.yml`).
+
+### Would it hold millions?
+
+Not on one machine, and nobody has tried it on many. What can be calculated from the measurements:
+
+- **Open apps:** about 152 KB per phone. A million need about 150 GB, for example 100 gateways with 540 MB and 100 Envoys with 1 GB each. The gateways do not know each other: Redis holds which phone is on which gateway, 1 KB each.
+- **Rides:** a million a day are 12 a second on average, and several times that on a rainy evening. With 128 ms each, 60 a second keep 8 threads busy.
+- **What comes first when it grows:** Postgres takes all writes of all cities. Trips, payments and events would be split by city; the hexagon of the pickup already travels with every trip and every event. Redis and Kafka would run as clusters. Their keys and partitions are chosen for that, but it has never been tried here.
+- **What is ready:** no state in the services, limits that refuse early, partitions by driver and by trip, monthly tables, a copy of the database for reading.
+
+### Under attack (`make attacks`)
+
+People ride (two bookings a second), and in the middle of it four attacks begin at once, 40 requests a second each, from thousands of addresses: made-up IDs, a flood of logins, a flood of requests for codes, and everybody asking for a price at the same place at the same moment.
+
+- **The attackers got nothing:** no trip, no hint whether one exists, no login, no account. All four got the answer they should get for at least 99.9 % of their requests, and never an error of ours. Of the 2,401 codes they asked for, 600 were accepted, 300 in each of the two minutes the attack touched. That limit is for everybody together, and it is what keeps the bill for text messages small.
+- **The riders did not notice:** half of the bookings took 17 ms and 95 of 100 at most 110 ms, and at most one in 200 of their 1,008 requests had to be repeated (Intel Xeon Platinum 8573C). All 443 rides are in the books, and paid.
+- **The first version failed here.** The logins of the botnet kept half of the machine busy with checking passwords, and half of the bookings took longer than 0.5 s. What helped was to ask for a CAPTCHA before a password is looked at, as soon as 120 logins of everybody together have failed within a minute, and to count the tries nobody had time for as well.
+
+### When something breaks (`make chaos`)
+
+People ride without a break, and one part after the other is killed (as if it had crashed) or frozen (it still accepts connections and says nothing, which is worse). Nobody helps, with one exception: a Kafka that has lost its disk needs one command. In the books of 744 rides on GitHub, and of 1,107 on the laptop with the road map, nothing was missing or made twice.
+
+The longest pause, in seconds, in which nobody could do it (AMD EPYC 9V74). With two rides a second a pause of two seconds is normal:
+
+| Killed | Book | Find a driver | Finish | Pay |
+|---|---|---|---|---|
+| core-platform | 25 | 27 | 23 | 21 |
+| location-gateway | 3 | 3 | 1 | 3 |
+| Envoy | 2 | 3 | 3 | 4 |
+| Postgres | 15 | 16 | 16 | 16 |
+| PgBouncer | 3 | 3 | 3 | 2 |
+| Redis, with everything it knew | 2 | 1 | 2 | 3 |
+| Kafka | 2 | 2 | 10 | 16 |
+| Kafka, and it comes back as a new container | 2 | 2 | 9 | 16 |
+| Kafka, and its disk is lost (`make events-resend`; AMD EPYC 7763) | 3 | 3 | 10 | 67 |
+
+core-platform needs half a minute to start on this machine. With two copies the other one goes on meanwhile; here there is one. Postgres needs a quarter of a minute to read its change log again.
+
+What still worked while a part was frozen, in percent of what should have happened, and the longest pause afterwards. Bookings do not come evenly, so a part of a minute can have more than its share:
+
+| Frozen | Book | Find a driver | Pay | Longest pause afterwards |
+|---|---|---|---|---|
+| Postgres, 15 s | 0 % | 0 % | 0 % | 2 s |
+| Copy of the database, 20 s | 100 % | 97 % | 144 % | 2 s |
+| Redis, 15 s | 138 % | 0 % | 15 % | 7 s until the next payment, 2 s for the rest |
+| Kafka, 20 s | 111 % | 106 % | 0 % | 7 s until the next payment, 2 s for the rest |
+| Payment provider, 20 s | 131 % | 125 % | 0 % | 3 s |
+| location-gateway, 15 s | 65 % | 0 % | 8 % | 4 s |
+| Road map (OSRM), 20 s, on the laptop | 122 % | 125 % | 122 % | 2 s; meanwhile distances are estimated |
+
+Payments wait for Kafka on purpose: the ride is over for both, and the money follows when Kafka is back.
+
+### What the drills found
+
+Each was fixed, and a test now fails if it comes back:
+
+- **Overload fed itself.** The service went on working for people whose phones had long given up and asked again, until its memory was full. Now each pod finds its own limit ([core-platform](#core-platform-spring-boot-42-java-25), `RequestLimit`).
+- **More rides began than could end.** With twice the load the machine can take, 12.5 rides a second began and 2.7 ended. Now new rides wait as soon as running ones have to (`Rush`), and as many end as begin.
+- **A minute without drivers after a crash of Redis,** although Redis itself was back after one second. Three causes lay on top of each other. The gateway kept dead connections and noticed one of them every 2 s, because an encrypted connection does not show that it is dead. core-platform's Redis client doubled its pause after every failed try, up to 30 s. And its circuit breaker tried only every 5 s. The drill had allowed 90 s, so it had been green all the time; its limits now come from measurements, and it measures the longest pause and not the first success.
+- **A Kafka with an empty disk would have stopped payments for good.** Three things had to be fixed. Spring stops a listener for ever when Kafka says "you may not read this", which a new Kafka says until it knows the rights again. The gateway went on sending positions to the topic that was gone. And nobody sent the old events again, although the database keeps them for a week.
+- **Then the cure was worse than the illness, on small machines only.** Spring can tell a refused listener to try again. But Kafka's client never waits for anything after that ([KAFKA-20253](https://issues.apache.org/jira/browse/KAFKA-20253)), and the listeners ran on virtual threads, which share as many real ones as there are CPUs. On the laptop with eight nobody noticed. On GitHub's machine with two, the whole service answered nobody any more, for as long as anybody watched. Now a refused listener is replaced by a new one, each consumer has a real thread of its own, and every drill ends with the question whether core-platform is at rest.
+- **Two drills were green and wrong.** The first two with an empty disk had passed because Compose hands the old disk on to the new container. Now the drill first asks the new Kafka whether it really knows nothing. And a step that never worked again was counted as if it had always worked, because only pauses between two successes were measured; now the end counts, too.
+- **An update of Kafka would have lost rides that were not paid yet.** Its data was in the container and not in the volume beside it, since the first day. A crash did not show it, a new container did. Now that is a drill of its own.
+- **A ride waited 25 times for the disk.** More than half of that was for notes that can simply be made again, and those no longer wait (`Sql.WITHOUT_WAITING_FOR_THE_DISK`). Now it is 11 times with one ride a second, five of them the rhythm of the background jobs, and 7 times with ten.
+- **Everybody waited for the log.** 268 threads stood in line to write one line each to the console. Now one thread writes them (`LogQueue`).
+- **An outage made the next one.** Everything that had waited began at once and failed together. Now the search for drivers begins with a few and doubles while it goes well (`Pace`).
+- **A pause of our own looked like a broken Redis,** because the circuit breakers counted calls and not time (`CircuitBreakers`).
+- **A botnet got past the limits for logins** with a new phone and address for each try. Now all failures together count (`LoginRisk`).
+- **"You are not logged in" was wrong** when only the signing keys had not been fetched yet. Phones would have thrown a good login away. Now Envoy and the gateway say "try again".
+- **64 requests that never end took every place there is for logins.** Now Envoy waits for the whole request first, 10 s at most.
+- **Envoy would have run out of memory** before it reached its limit of connections. Now it takes no new ones when memory runs short.
 
 ## Monitoring (`infra/prometheus`, `infra/grafana`, `infra/alertmanager`)
 
