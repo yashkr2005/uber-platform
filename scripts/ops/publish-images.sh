@@ -35,6 +35,11 @@ case "${1:-}" in
         docker push -q "$3/$name:$tag"
       done
       docker image inspect -f '{{index .RepoDigests 0}}' "$3/$name:$4"
+      # Whoever goes back to this version some night must get this image, so it is fetched once now.
+      docker image rm "$3/$name:$4" "$3/$name:main" >/dev/null
+      docker pull -q "$3/$name:$4" >/dev/null
+      [[ $(docker image inspect -f '{{.Id}}' "$3/$name:$4") = "$(sed -n "s/^$name //p" "$2/images.txt")" ]] ||
+        { echo "$name comes back from the registry as another image." >&2; exit 1; }
     done
     ;;
   tidy)

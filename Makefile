@@ -126,6 +126,8 @@ scripts-check: ## Look for unknown names and other mistakes in the shell and Pyt
 	@# A drill of 40 minutes once failed in its last line, because of an import that was missing.
 	docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo $(RUFF) ruff check --no-cache --quiet --select F,E9,B --target-version py39 scripts tests
 	docker run --rm --network none -v "$(CURDIR)":/repo:ro -w /repo $(SHELLCHECK) --severity=warning $$(git ls-files '*.sh')
+	@# Without "shell: bash" GitHub leaves pipefail out, and a step that failed before "| tee" is green.
+	@for f in .github/workflows/*.yml; do grep -q '^    shell: bash' $$f || { echo "$$f: 'defaults: run: shell: bash' is missing"; exit 1; }; done
 	@echo "The scripts have no mistake that can be seen without running them."
 
 dashboards: ## Regenerate the Grafana dashboards from scripts/monitoring/dashboards.py

@@ -19,6 +19,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash   # with pipefail: without it, images that were never sent would look published behind "| tee"
+
 # A newer push makes the run of an older one pointless (free plan: 2,000 minutes a month).
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -98,7 +102,7 @@ jobs:
       - if: failure()
         run: |
           docker ps -a --format '{{.Names}} {{.Status}}'
-          for c in core-migrate core-platform location-gateway envoy alertmanager; do echo "== $c"; docker logs --tail 40 "uber-$c" 2>&1 | cut -c1-1500; done
+          for c in core-migrate core-platform location-gateway envoy alertmanager; do echo "== $c"; docker logs --tail 40 "uber-$c" 2>&1 | cut -c1-1500 || true; done
       # Grype's database needs 4 GB, and by now the disk is full. Nobody here builds for Android or .NET.
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet && df -h /
       - run: make vuln-scan ONLY=ours
