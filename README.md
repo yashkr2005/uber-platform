@@ -56,9 +56,10 @@ How this was measured, and what the drills found: [load, attacks, outages](docs/
 
 ## Try it
 
-Docker and `make` are enough; Java and Go run in containers. About 4 GB of memory for Docker.
+Docker, `make` and Python 3 (without packages) are enough; Java and Go run in containers. About 4 GB of memory for Docker.
 
 ```bash
+git clone https://github.com/yashkr2005/uber-platform.git && cd uber-platform
 make env images                # random passwords and keys (never in Git), and both images
 make prod-up STAND_INS=yes     # everything, with stand-ins for the payment provider and SMS
 make ride                      # two phones: sign-up, booking, offer, live position, PIN, payment, receipt
