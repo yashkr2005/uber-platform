@@ -64,8 +64,8 @@ SELECT pg_temp.expect_true('payment_orders: the ones that are due are found by t
         LIKE '%idx_payment_orders_due%');
 
 SELECT pg_temp.expect_true('payments: "does this rider owe us something?" uses its small index',
-    pg_temp.plan_of($q$SELECT trip_id FROM payments WHERE rider_id = '01940000-0000-7000-8000-000000000001' AND status = 'FAILED' LIMIT 1$q$)
-        LIKE '%idx_payments_owed%');
+    pg_temp.plan_of($q$SELECT trip_id FROM payments WHERE rider_id = '01940000-0000-7000-8000-000000000001' AND status IN ('PENDING', 'FAILED') LIMIT 1$q$)
+        LIKE '%idx_payments_not_paid%');
 
 \warn ''
 \warn '== V6: ledger, webhooks, comparison ========================================='

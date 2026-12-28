@@ -53,9 +53,9 @@ SELECT pg_temp.expect_true('partitions: ensure_monthly_partitions is idempotent'
 SELECT pg_temp.expect_true('partitions: extending the horizon creates just the missing month',
     ensure_monthly_partitions('trips', p_months_ahead => 4) = 1);
 
-SELECT pg_temp.expect_true('partitions: every partition got the PK + 4 indexes and the trigger',
+SELECT pg_temp.expect_true('partitions: every partition got the PK + 3 indexes (V10 has dropped one) and the trigger',
     (SELECT bool_and(
-                    (SELECT count(*) FROM pg_index x WHERE x.indrelid = i.inhrelid) = 5
+                    (SELECT count(*) FROM pg_index x WHERE x.indrelid = i.inhrelid) = 4
                 AND (SELECT count(*) FROM pg_trigger t
                      WHERE t.tgrelid = i.inhrelid AND t.tgname = 'trg_trips_set_updated_at') = 1)
      FROM pg_inherits i WHERE i.inhparent = 'trips'::regclass));
