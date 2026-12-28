@@ -126,11 +126,14 @@ groups:
           action: "Envoy's access log: response_flags says who failed (UO overload, UT timeout, UH no backend)"
 
       - alert: EdgeSheddingLoad
-        expr: sum by (envoy_cluster_name) (increase(envoy_cluster_upstream_rq_active_overflow[5m])) > 0
+        # Active: too many at the same time. Pending: too many new connections at once (phones after an outage).
+        expr: >
+          sum by (envoy_cluster_name) (increase(envoy_cluster_upstream_rq_active_overflow[5m])
+          + increase(envoy_cluster_upstream_rq_pending_overflow[5m])) > 0
         labels: { severity: warning }
         annotations:
           summary: "Envoy's circuit breaker refused requests to {{ $labels.envoy_cluster_name }}"
-          action: "The service is slower than its traffic; look at its latency first"
+          action: "The service is slower than its traffic; look at its latency first. location_gateway: thousands of phones came at once; they come in one after the other"
 
       # Rate limiting fails open on purpose; somebody must know while it does.
       - alert: RateLimitNotEnforced

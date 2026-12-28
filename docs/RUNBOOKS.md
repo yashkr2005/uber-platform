@@ -158,9 +158,9 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 ### EdgeSheddingLoad
 
-**Means:** more requests are in flight than the circuit breaker allows (192 for rides, 64 for logins), and Envoy refuses the rest. That protects the ones that are being worked on.
+**Means:** more requests are in flight than the circuit breaker allows (192 for rides, 64 for logins), and Envoy refuses the rest. That protects the ones that are being worked on. For `location_gateway`: more than 256 phones wait for a new connection at the same moment, as after an outage of the phone network.
 **Look:** dashboard core-platform: is it slow, or are there simply many more requests? Dashboard Edge: from few addresses (an attack) or from many?
-**Do:** slow: see [CoreLatencyHigh](#corelatencyhigh). Many: more pods. Do not raise the limit alone; it only lets the queue grow behind it.
+**Do:** slow: see [CoreLatencyHigh](#corelatencyhigh). Many: more pods. Do not raise the limit alone; it only lets the queue grow behind it. Phones that come back at once: wait. They try again by themselves, and "Open WebSockets" must rise; 10,000 took 1 min 48 s.
 
 ### RateLimitNotEnforced
 

@@ -318,6 +318,13 @@
      "legendFormat": "circuit breaker (503)",
      "range": true,
      "instant": false
+    },
+    {
+     "refId": "E",
+     "expr": "sum(rate(envoy_cluster_upstream_rq_pending_overflow[$__rate_interval]))",
+     "legendFormat": "too many new connections at once (503)",
+     "range": true,
+     "instant": false
     }
    ],
    "fieldConfig": {
@@ -391,6 +398,21 @@
         "value": {
          "mode": "fixed",
          "fixedColor": "#d28e05"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "too many new connections at once (503)"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e24d8b"
         }
        }
       ]

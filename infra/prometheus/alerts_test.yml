@@ -305,6 +305,8 @@ tests:
     input_series:
       - series: 'envoy_cluster_upstream_rq_active_overflow{envoy_cluster_name="core_platform"}'
         values: '0x7 5x13'
+      - series: 'envoy_cluster_upstream_rq_pending_overflow{envoy_cluster_name="core_platform"}'
+        values: '0x20'
     alert_rule_test:
       - eval_time: 10m
         alertname: EdgeSheddingLoad
@@ -312,12 +314,30 @@ tests:
           - exp_labels: { severity: "warning", envoy_cluster_name: "core_platform" }
             exp_annotations:
               summary: 'Envoy''s circuit breaker refused requests to core_platform'
-              action: 'The service is slower than its traffic; look at its latency first'
+              action: 'The service is slower than its traffic; look at its latency first. location_gateway: thousands of phones came at once; they come in one after the other'
+
+  - name: EdgeSheddingLoad fires when too many phones come at once
+    interval: 1m
+    input_series:
+      - series: 'envoy_cluster_upstream_rq_active_overflow{envoy_cluster_name="location_gateway"}'
+        values: '0x20'
+      - series: 'envoy_cluster_upstream_rq_pending_overflow{envoy_cluster_name="location_gateway"}'
+        values: '0x7 300x13'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: EdgeSheddingLoad
+        exp_alerts:
+          - exp_labels: { severity: "warning", envoy_cluster_name: "location_gateway" }
+            exp_annotations:
+              summary: 'Envoy''s circuit breaker refused requests to location_gateway'
+              action: 'The service is slower than its traffic; look at its latency first. location_gateway: thousands of phones came at once; they come in one after the other'
 
   - name: EdgeSheddingLoad stays quiet
     interval: 1m
     input_series:
       - series: 'envoy_cluster_upstream_rq_active_overflow{envoy_cluster_name="core_platform"}'
+        values: '5x20'
+      - series: 'envoy_cluster_upstream_rq_pending_overflow{envoy_cluster_name="core_platform"}'
         values: '5x20'
     alert_rule_test:
       - eval_time: 10m
