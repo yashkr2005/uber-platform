@@ -782,7 +782,7 @@ GitHub runs these for every push to `main` and every pull request; the two scans
 
 Four drills, each against the finished images in the production profile: everything encrypted, all limits on. They run on GitHub's machines (`.github/workflows/drills.yml`), because the laptop this was written on slows down when it is hot. There it is one CPU core shown as two threads, 8 GB of memory, with the load generator on the same machine. GitHub has several kinds of processors, some half as fast again as others, so each result names its own. That is less than one small server, so the numbers show what one copy of each service does and where it ends. They do not show that anybody served a city.
 
-Each drill uses a database of its own (`tests/testbed.py`) and ends with **the books**: ten questions to the database and to Kafka, among them whether a trip has two drivers, whether a driver is on two trips, whether a payment is missing or was made twice, whether the ledger adds up, and whether every event arrived. A fast answer is worth nothing if it was the wrong one.
+Each drill uses a database of its own, and the payment simulator an order book of its own (`tests/testbed.py`). It ends with **the books**: eleven questions to the database, to Kafka and to the simulator, among them whether a trip has two drivers, whether a driver is on two trips, whether a payment is missing or was made twice, whether the ledger adds up, and whether every event arrived. A fast answer is worth nothing if it was the wrong one.
 
 ### How fast (`make load-test`)
 

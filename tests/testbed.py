@@ -128,7 +128,7 @@ class Testbed:
             pass
 
     def services(self, ours=True):
-        self.compose("up", "-d", "--wait", "--no-deps", "pgbouncer", "core-platform", ours=ours)
+        self.compose("up", "-d", "--wait", "--no-deps", "pgbouncer", "payment-simulator", "core-platform", ours=ours)
         self.compose("up", "-d", "--wait", "--no-deps", "location-gateway", "envoy", ours=ours)   # they need core-platform's public keys
         docker_env = {**os.environ, "PATH": PATH}
         subprocess.run([ROOT / "scripts/dev/restart-changed.sh"], env=docker_env, check=True, timeout=240)   # what is tested is what the files say now
@@ -262,8 +262,20 @@ class Testbed:
                      sum(CASE direction WHEN 'DEBIT' THEN amount_minor_units ELSE -amount_minor_units END) FILTER (WHERE account_type = 'PAYMENT_GATEWAY_CLEARING') AS d FROM ledger_entries GROUP BY transaction_id) x""").split("|")
         fares = sql("SELECT coalesce(sum(amount), 0) FROM payments WHERE status = 'PAID'")
         check(f"the ledger adds up to zero, and holds every rupee that was paid ({int(fares) / 100:,.0f} rupees)", "" if total == unbalanced == "0" and moved == fares else f"sum {total}, {unbalanced} unbalanced, {moved} booked of {fares} paid")
+        self.provider()
         self.events()
         check("no event ended among the dead letters", "" if self.offsets("trip.events.DLT") == self.dead else "look at trip.events.DLT")
+
+    def provider(self):
+        """Our books could be right and the rider's card charged twice all the same. So this asks the other
+        side: what the provider has in its own order book must be what the database holds, order by order."""
+        theirs = {}
+        for line in docker("exec", "uber-payment-simulator", "cat", "/orders/orders.jsonl").split("\n"):
+            order = json.loads(line)   # one line for each step, the last one counts
+            theirs[order["id"]] = f'{order["kind"]} {order["status"]} {order["amount"]}'
+        ours = dict(line.split("|") for line in sql("SELECT order_id, lower(kind || ' ' || status || ' ' || amount) FROM payment_orders").split("\n") if line)
+        wrong = {k: (theirs.get(k, "nothing"), ours.get(k, "nothing")) for k in theirs.keys() | ours.keys() if theirs.get(k) != ours.get(k)}
+        check(f"the payment provider has the same {len(theirs)} orders in its books", f"{len(wrong)} differ, theirs and ours: {dict(list(wrong.items())[:3])}" if wrong else "")
 
     def events(self):
         """What the database says it has published, compared with what is in Kafka a moment later."""

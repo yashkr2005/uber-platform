@@ -328,7 +328,7 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 
 **Means:** last night's comparison of trips, our books and the provider found differences. Somebody has paid too much, too little, or not at all.
 **Look:** `GET /api/v1/admin/reconciliations/{day}` lists each with its kind and trip; `GET /api/v1/admin/trips/{id}/payment` shows one.
-**Do:** decide each case. Too much: `POST /api/v1/admin/trips/{id}/refund`. The books are never changed, only added to. Then the day can be compared again. After [a restore](#after-a-restore) differences are expected.
+**Do:** decide each case. Too much: `POST /api/v1/admin/trips/{id}/refund`. The books are never changed, only added to. Then have the day compared again: `make psql`, `DELETE FROM reconciliations WHERE day >= '2026-12-27';` deletes only the reports. That day is compared within five minutes, and each later one five minutes after it. After [a restore](#after-a-restore) differences are expected.
 
 ### BooksNotCompared
 

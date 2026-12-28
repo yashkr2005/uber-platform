@@ -1,7 +1,8 @@
 # Laid over the production profile while `make load-test` or `make chaos` runs (tests/testbed.py):
 # the same stack with a database of its own, so that no real account, trip or payment is touched.
 # For everybody else nothing changes: core-platform still asks PgBouncer for "uber_core" and gets
-# this one.
+# this one. The payment provider gets an order book of its own, too: otherwise the comparison of
+# the next night finds thousands of charges that the real database has never heard of.
 name: uber-platform
 services:
   pgbouncer:
@@ -14,3 +15,6 @@ services:
       DB_REPLICA_URL: ${TESTBED_REPLICA-jdbc:postgresql://pgbouncer:5432/uber_core_replica}
       JAVA_TOOL_OPTIONS: ${TESTBED_JAVA-}
       UBER_AUTH_CAPTCHA_VERIFYURL: ${TESTBED_CAPTCHA-https://challenges.cloudflare.com/turnstile/v0/siteverify}
+  payment-simulator:
+    environment: {ORDERS_FILE: /orders/orders.jsonl}
+    tmpfs: ["/orders:uid=65534,gid=65534,mode=0700"]

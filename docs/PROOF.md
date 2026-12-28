@@ -126,6 +126,7 @@ All of it runs on every push, except what is marked with (drill): those run ever
 | Four attacks at once: they get nothing, and riders do not notice | `make attacks` |
 | A botnet with a new phone and address for each try is turned away before it costs anything | `AuthApiIT.manyFailedLoginsOfEverybodyAskEverybodyForACaptchaBeforeAnyHashing`, `AuthApiIT.triesThatFindNoTimeAreAFloodToo` |
 | Each part is killed or frozen while people ride: it recovers by itself, nobody rides twice, no event and no rupee is missing | `make chaos` (drill) |
+| After a drill the payment provider's own books hold the same charges as ours, order by order: nobody's card was charged twice | `make chaos`, `make load-test`, `make attacks` (drills) |
 | What waited during an outage does not cause the next one | `DispatchIT.anOutageMakesItCarefulAndThenEverybodyIsServed`, `PaceTest.startsWithAFewAndDoublesWhileAllGoesWell` |
 | When Redis has forgotten everything, every driver is found again within seconds | `TestARestartDuringARenewalIsNoticedToo`, `TestDeadConnectionsAreNoOutage`, `RedisRoundsTest.aRedisThatRestartsDuringTheWorkIsNotToldThatAllIsWell`, `RedisConfigIT.afterALongOutageItIsBackWithinASecond` |
 | Kafka gets a new container while people ride, as in an update: every event is still there, every ride is paid | `make chaos` (drill), `make check` |
