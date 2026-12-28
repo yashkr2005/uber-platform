@@ -19,8 +19,8 @@
 #
 #   ROOT/7588…/base/20261227T031502Z/   the copies, named after the moment they were complete
 #   ROOT/7588…/wal/                     all changes since the oldest of them
-#   ROOT/7588…-until-20261227T…/        the same of the time before a restore; delete it by hand
-#   ROOT/before-restore-20261227T….tar.zst   the database that a restore replaced; likewise
+#   ROOT/7588…-until-20261227T…/        the same of the time before a restore
+#   ROOT/before-restore-20261227T….tar.zst   the database that a restore replaced; both go after 30 days
 #
 # Usage: backup.sh run | take | prove [RESTORE_POINT] | list | restore FOLDER [TIME]
 # =============================================================================
@@ -29,6 +29,7 @@ set -euo pipefail
 ROOT=${BACKUP_ROOT:-/var/lib/postgresql/data}   # the volume; there, because the image gives this folder to the right user
 KEEP=${BACKUP_KEEP:-7}                           # copies, each with all changes since
 EVERY=${BACKUP_EVERY:-86400}
+KEEP_REPLACED_DAYS=${BACKUP_KEEP_REPLACED_DAYS:-30}   # what a restore has replaced; time enough to notice that it was the wrong second
 SLOT=backup
 umask 077
 # "|| return 1" stands behind so many commands because `set -e` does nothing in a function whose
@@ -187,6 +188,18 @@ tidy_up() {
   pg_archivecleanup -x .zst "$BACKUP_FOLDER/wal" "$(printf '%08X%08X%08X' "$line" "$((16#$high))" "$((16#$low / 16777216))")"
 }
 
+# What a restore has replaced, and changes from before a hole. How old it is, is in its name:
+# the date of the folder is that of the last file somebody put into it.
+forget_replaced() {
+  local old last
+  last=$(date -u -d "@$(($(date +%s) - KEEP_REPLACED_DAYS * 86400))" +%Y%m%dT%H%M%SZ)
+  for old in "$ROOT"/before-restore-* "$ROOT"/*-until-* "$ROOT"/*/wal-until-*; do
+    if [[ "$old" =~ -([0-9]{8}T[0-9]{6}Z)(\.tar\.zst(\.partial)?)?$ && "${BASH_REMATCH[1]}" < "$last" ]]; then
+      rm -rf "$old" && say replaced_database_deleted "\"name\":\"${old##*/}\""
+    fi
+  done
+}
+
 # Finished files get smaller. pg_receivewal itself would also compress the one it is writing, and
 # half of a compressed file cannot be read: the last minutes would be lost.
 squeeze() {
@@ -206,10 +219,11 @@ stream() {
     # (max_slot_wal_keep_size): there is a hole. Begin anew, with a new copy.
     if [[ "$(ask -c "SELECT wal_status FROM pg_replication_slots WHERE slot_name = '$SLOT'" 2>/dev/null)" == lost ]]; then
       say changes_missing_begin_anew
-      pg_receivewal -d "$MAIN" --drop-slot --slot="$SLOT"
-      mv "$BACKUP_FOLDER/wal" "$BACKUP_FOLDER/wal-until-$(now)"
-      mkdir "$BACKUP_FOLDER/wal"
-      touch "$BACKUP_FOLDER/now"
+      # If the database is away again in this moment, the next round does it.
+      if touch "$BACKUP_FOLDER/now" && pg_receivewal -d "$MAIN" --drop-slot --slot="$SLOT"; then
+        mv "$BACKUP_FOLDER/wal" "$BACKUP_FOLDER/wal-until-$(now)"
+        mkdir "$BACKUP_FOLDER/wal"
+      fi
     fi
     sleep 5
   done
@@ -222,12 +236,13 @@ alone() {
   "$@"
   flock -u 9
 }
-take_and_prove() { take && prove; }
+take_and_prove() { forget_replaced; take && prove; }
 
 serve() {
-  local copy age job
+  local copy age job streamer
   mkdir -p "$BACKUP_FOLDER/wal" "$BACKUP_FOLDER/base"
   stream &
+  streamer=$!
   trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
   while true; do
     copy=$(copies "$BACKUP_FOLDER" | tail -1)
@@ -250,6 +265,8 @@ serve() {
       fi
     fi
     squeeze
+    # Without it nothing is saved any more. On a server Docker starts the container again.
+    kill -0 "$streamer" 2>/dev/null || { say stream_of_changes_ended; exit 1; }
     sleep 30 & wait $!                # as a job, so that a stop does not wait for it
   done
 }

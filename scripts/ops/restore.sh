@@ -14,6 +14,10 @@
 #   BACKUP_FOLDER=/var/lib/postgresql/data/<…>-until-<…> make restore AT=…
 # `make backup-list` shows what there is. The money that was collected after that second is
 # still at the payment provider, and tonight's reconciliation lists it (docs/RUNBOOKS.md).
+#
+# After going back to an earlier second everybody has to log in again: also those whose logins
+# were ended after it (a stolen phone, a new password, somebody who was blocked), and the
+# database does not know any more who that was.
 # =============================================================================
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -48,11 +52,12 @@ if runs uber-postgres && runs uber-postgres-backup; then      # the last changes
   done
 fi
 docker stop uber-postgres-backup uber-postgres-replica uber-postgres >/dev/null
-start_all() {
+start_all() {        # with something to change in the database before anybody can reach it
   docker start uber-postgres >/dev/null
   healthy uber-postgres
   docker start -a uber-db-roles                  # the passwords of today, whatever they were then
   if docker inspect uber-core-migrate >/dev/null 2>&1; then docker start -a uber-core-migrate >/dev/null; fi   # and the tables of today
+  if [[ -n "${1:-}" ]]; then docker exec uber-postgres psql -U "$(env_of POSTGRES_USER)" -d "$(env_of POSTGRES_DB)" -XAtq -v ON_ERROR_STOP=1 -c "$1"; fi
   docker start uber-postgres-backup uber-pgbouncer >/dev/null
   if ((${#writers[@]})); then docker start "${writers[@]}" >/dev/null; for c in "${writers[@]}"; do healthy "$c"; done; fi
 }
@@ -65,6 +70,10 @@ if ! docker run --rm --network none --user postgres --cap-drop ALL --security-op
   docker start uber-postgres-replica >/dev/null
   exit 1
 fi
-start_all
+# Each login belongs to a generation (users.session_generation), and Redis still knows the logins
+# from after that second. By 1,000, because one step could be the number a thief's login has.
+again=""
+if [[ -n "$time" ]]; then again="UPDATE users SET session_generation = session_generation + 1000, version = version + 1"; fi
+start_all "$again"
 make -s replica-rebuild          # the copy for reading has seen the future; it begins anew
 echo "The database is back after $((SECONDS - began)) s. A new backup is being made: docker logs -f uber-postgres-backup"
