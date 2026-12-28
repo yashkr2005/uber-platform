@@ -24,8 +24,9 @@ defaults:
     shell: bash   # with pipefail: without it, images that were never sent would look published behind "| tee"
 
 # A newer push makes the run of an older one pointless (free plan: 2,000 minutes a month).
+# The weekly scans do not: in the same group they would stop a push that is still being tested.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-weekly' || '' }}
   cancel-in-progress: true
 
 jobs:
