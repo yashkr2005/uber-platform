@@ -5,9 +5,10 @@ OSRM := $(if $(wildcard infra/osrm/data/map.osrm.properties),--profile osrm)
 COMPOSE := $(COMPOSE_FILE_ONLY) $(OSRM)
 # The production profile (infra/docker-compose.prod.yml). STAND_INS=yes adds a payment
 # provider that moves no money, a list instead of SMS, and an inbox on this machine.
-PROD := STAND_INS=$(if $(filter yes,$(STAND_INS)),yes,no) $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml $(OSRM) $(if $(filter yes,$(STAND_INS)),--profile stand-ins)
+# COPIES=2 starts each of our two services twice.
+PROD := STAND_INS=$(if $(filter yes,$(STAND_INS)),yes,no) $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml $(if $(filter 2,$(COPIES)),-f infra/docker-compose.two.yml) $(OSRM) $(if $(filter yes,$(STAND_INS)),--profile stand-ins)
 # Whatever runs, in either profile.
-ANY := STAND_INS=yes $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml --profile osrm --profile stand-ins
+ANY := STAND_INS=yes $(COMPOSE_FILE_ONLY) -f infra/docker-compose.prod.yml -f infra/docker-compose.two.yml --profile osrm --profile stand-ins
 export PATH := $(PATH):$(HOME)/.docker/bin
 
 # Load POSTGRES_USER / POSTGRES_DB for the psql target (file is optional).
@@ -68,7 +69,7 @@ images: ## Build the images of core-platform and location-gateway, or get publis
 	@# BUILT=yes: they are here already (.github/workflows/drills.yml).
 	$(if $(VERSION),$(PROD) pull -q core-migrate location-gateway,$(if $(BUILT),docker image inspect uber/core-platform:local uber/location-gateway:local >/dev/null,BUILDX_NO_DEFAULT_ATTESTATIONS=1 $(PROD) build))
 
-prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins)
+prod-up: env images ## Start everything as in production: images, one open port, no shortcuts (STAND_INS=yes: with stand-ins; COPIES=2: our services twice)
 	@# The services started from source (make core-run, make gateway-run) have the same names.
 	@for c in uber-core-platform uber-location-gateway; do \
 	  case "$$(docker inspect -f '{{.Config.Image}}' $$c 2>/dev/null)" in maven:*|golang:*) docker stop $$c >/dev/null;; esac; done

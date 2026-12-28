@@ -1,0 +1,40 @@
+# =============================================================================
+# A second copy of each of our two services, on the same machine:
+#
+#   make prod-up COPIES=2      (and without COPIES again: back to one)
+#
+# One copy may then stop, be exchanged for a new version or hang, and people do not notice.
+# Envoy finds both under one name and shares the requests out between them. For a rider whose
+# socket ends with a gateway, the app opens another one, as in a tunnel.
+#
+# It needs about 1.5 GB more. More than two: copy the blocks, and raise default_pool_size
+# (infra/pgbouncer.ini has the rule) and Kafka's partitions if there are more than 12.
+# =============================================================================
+name: uber-platform
+
+services:
+  core-platform-2:
+    extends: { file: docker-compose.prod.yml, service: core-platform }
+    container_name: uber-core-platform-2
+    # The name Envoy asks for has two addresses then. Not in "monitoring": there Prometheus would
+    # ask now this one and now that one, and take them for one.
+    networks: !override
+      edge: { aliases: [core-platform] }
+      data:
+      routing:
+      monitoring:
+      internet:
+
+  location-gateway-2:
+    extends: { file: docker-compose.prod.yml, service: location-gateway }
+    container_name: uber-location-gateway-2
+    environment:
+      POD_NAME: location-gateway-2
+      GRPC_ADVERTISE_ADDR: location-gateway-2:9090   # where core-platform finds the phones that are on this one
+    networks: !override
+      edge: { aliases: [location-gateway] }
+      data:
+      monitoring:
+
+  prometheus:
+    volumes: ["./prometheus/copies.yml:/copies/copies.yml:ro"]

@@ -1,0 +1,14 @@
+# The second copies (docker-compose.two.yml) count as the same service in every graph and alert.
+scrape_configs:
+  - job_name: core-platform-2
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["core-platform-2:8081"]
+    relabel_configs:
+      - { target_label: job, replacement: core-platform }
+
+  - job_name: location-gateway-2
+    static_configs:
+      - targets: ["location-gateway-2:8091"]
+    relabel_configs:
+      - { target_label: job, replacement: location-gateway }

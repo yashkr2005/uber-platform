@@ -20,6 +20,9 @@ alerting:
     - static_configs:
         - targets: ["alertmanager:9093"]
 
+# The second copies of our services, only there with them (docker-compose.two.yml).
+scrape_config_files: ["/copies/*.yml"]
+
 scrape_configs:
   # --- Our two services (`make core-run`, `make gateway-run`) ----------------
   - job_name: core-platform

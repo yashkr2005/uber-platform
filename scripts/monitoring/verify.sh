@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 export PATH="$PATH:$HOME/.docker/bin"
 image() { sed -n "s/^ *image: *\(prom\/$1:.*\)$/\1/p" infra/docker-compose.yml; }
-promtool() { docker run --rm --network none -v "$ROOT/infra/prometheus":/etc/prometheus:ro --entrypoint promtool "$(image prometheus)" "$@"; }
+promtool() { docker run --rm --network none -v "$ROOT/infra/prometheus":/etc/prometheus:ro -v "$ROOT/infra/prometheus/copies.yml":/copies/copies.yml:ro --entrypoint promtool "$(image prometheus)" "$@"; }
 
 promtool check config /etc/prometheus/prometheus.yml
 promtool test rules /etc/prometheus/alerts_test.yml
