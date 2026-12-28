@@ -8,8 +8,10 @@ import org.springframework.boot.kafka.autoconfigure.ConcurrentKafkaListenerConta
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.ContainerCustomizer;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer.HeaderNames.HeadersToAdd;
 import org.springframework.kafka.listener.DefaultErrorHandler;
@@ -59,9 +61,10 @@ public class DeadLetters {
     @Bean(FACTORY)
     ConcurrentKafkaListenerContainerFactory<Object, Object> deadLetterListeners(
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer, ConsumerFactory<Object, Object> consumers,
-            KafkaTemplate<?, ?> kafka) {
+            KafkaTemplate<?, ?> kafka, ContainerCustomizer<Object, Object, ConcurrentMessageListenerContainer<Object, Object>> threads) {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumers);
+        factory.setContainerCustomizer(threads);
         factory.setCommonErrorHandler(errorHandler(kafka));
         factory.getContainerProperties().setObservationEnabled(true);   // goes on in the trace that the record names
         factory.getContainerProperties().setObservationConvention(new DefaultKafkaListenerObservationConvention() {

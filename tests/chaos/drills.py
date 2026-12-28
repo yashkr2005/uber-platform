@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from testbed import ALPINE, DB, MONITORING, ROOT, Pace, Testbed, sql  # noqa: E402
+from testbed import ALPINE, DB, MONITORING, ROOT, Pace, Testbed, Usage, sql  # noqa: E402
 from apps import check, failed, inspect, run  # noqa: E402
 
 STEPS = {   # what people do -> the moment it is done, in the database
@@ -162,8 +162,10 @@ def main():
             for step, query in STEPS.items():
                 # The first two seconds do not count: what was on its way still arrives.
                 # And afterwards the longest pause counts, not the first success: that may have been on its way, too.
-                many, longest = sql(f"""WITH x AS ({query}), y AS (SELECT at, greatest(lag(at) OVER (ORDER BY at), '{repaired}') AS before FROM x WHERE at <= '{end}')
-                                        SELECT count(*) FILTER (WHERE at > '{broken}'::timestamptz + interval '2 s' AND at <= '{repaired}'),
+                # The end counts like a success: else a step that never works again would look like one that always worked.
+                many, longest = sql(f"""WITH x AS (SELECT at, true AS real FROM ({query}) q WHERE at <= '{end}' UNION ALL SELECT '{end}', false),
+                                             y AS (SELECT at, real, greatest(lag(at) OVER (ORDER BY at), '{repaired}') AS before FROM x)
+                                        SELECT count(*) FILTER (WHERE real AND at > '{broken}'::timestamptz + interval '2 s' AND at <= '{repaired}'),
                                                round(extract(epoch FROM max(at - before) FILTER (WHERE at > '{repaired}')), 1) FROM y""").split("|")
                 counts[step], pause[step] = int(many), longest
             expected = o.rate * (seconds - 2)
@@ -178,6 +180,12 @@ def main():
             many = sum(bed.offsets("driver.location").values())
             check(f"the new Kafka gets positions of drivers, too ({many})", "" if many else "none: location-gateway has not noticed that it is another one")
         bed.books(results, waiting=180)
+        # A library that has lost its way asks again and again without a pause. With many CPUs nobody notices; with two,
+        # nobody got an answer any more.
+        usage = Usage("core-platform").start()
+        time.sleep(10)
+        cpus = usage.stop()["core-platform"][0]
+        check(f"core-platform rests now that nobody rides ({cpus:.2f} CPUs)", "" if cpus < 0.5 else "something in it runs in circles: docker kill -s QUIT uber-core-platform writes what into its log")
         print(f"\n{pace.computer()}. It kept {100 * pace.share():.0f} % of its speed" + ("; on a rested one the times above are shorter" if pace.share() < 0.7 else ""))
         for what, n in sorted(results["counts"].items(), key=lambda x: -x[1])[:25]:
             print(f"  {n:6} {what}")

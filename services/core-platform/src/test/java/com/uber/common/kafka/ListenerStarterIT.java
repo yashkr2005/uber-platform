@@ -28,12 +28,18 @@ import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.listener.ConcurrentMessageListenerContainer;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.MessageListener;
+import org.springframework.kafka.listener.MessageListenerContainer;
 
+import java.lang.management.ManagementFactory;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -82,34 +88,68 @@ class ListenerStarterIT extends IntegrationTest {
         assertThat(listener.isRunning()).as("stopped later on purpose: not our business").isFalse();
     }
 
-    /** Kafka came back with an empty disk. For a moment nobody had any rights, and every listener ended for good. */
+    /**
+     * Kafka came back with an empty disk. For a moment nobody had any rights, and every listener ended for good.
+     * Then they were told to try again by themselves. They did read again, but in between they never waited for
+     * anything: two of them were enough to keep both CPUs of a small pod busy, and it answered nobody.
+     */
     @Test
-    void aListenerThatMayNotReadYetTriesAgain(@Autowired @Qualifier(DeadLetters.FACTORY) ConcurrentKafkaListenerContainerFactory<Object, Object> factory) throws Exception {
+    void aListenerThatMayNotReadForAWhileReadsAgainAndRestsInBetween(
+            @Autowired @Qualifier(DeadLetters.FACTORY) ConcurrentKafkaListenerContainerFactory<Object, Object> factory) throws Exception {
         String name = "it.rights." + UUID.randomUUID();
+        List<AclBinding> rights = Stream.of(ResourceType.TOPIC, ResourceType.GROUP).map(kind -> new AclBinding(
+                new ResourcePattern(kind, name, PatternType.LITERAL),
+                new AccessControlEntry("User:core-platform", "*", AclOperation.READ, AclPermissionType.ALLOW))).toList();
+        AtomicInteger read = new AtomicInteger();
         try (Admin admin = Admin.create(kafkaAs("kafka"));
              KafkaProducer<String, String> producer = new KafkaProducer<>(kafkaAs("kafka"), new StringSerializer(), new StringSerializer())) {
-            admin.createTopics(List.of(new NewTopic(name, 1, (short) 1))).all().get();
+            admin.createTopics(List.of(new NewTopic(name, 2, (short) 1))).all().get();
             ConcurrentMessageListenerContainer<Object, Object> listener = factory.createContainer(name);
             listener.getContainerProperties().setGroupId(name);
+            listener.setConcurrency(2);
             listener.setBeanName(name);
-            listener.setupMessageListener((MessageListener<Object, Object>) record -> received.countDown());
-            listener.start();
+            listener.setupMessageListener((MessageListener<Object, Object>) record -> read.incrementAndGet());
+            ListenerStarter starter = starter(listener);
+            starter.startMissing();
             try {
-                assertThat(received.await(4, TimeUnit.SECONDS)).as("it has no right to read this").isFalse();
-                admin.createAcls(Stream.of(ResourceType.TOPIC, ResourceType.GROUP).map(kind -> new AclBinding(
-                        new ResourcePattern(kind, name, PatternType.LITERAL),
-                        new AccessControlEntry("User:core-platform", "*", AclOperation.READ, AclPermissionType.ALLOW))).toList()).all().get();
-                for (int i = 0; i < 100 && !received.await(200, TimeUnit.MILLISECONDS); i++) {
-                    producer.send(new ProducerRecord<>(name, "k", "{}"));
-                }
-                assertThat(received.getCount()).as("now it has, and nobody has restarted anything").isZero();
+                await("it has ended: it has no right to read this", () -> !listener.isRunning() && !listener.isChildRunning());
+                admin.createAcls(rights).all().get();
+                await("now it has", () -> {
+                    starter.startMissing();
+                    producer.send(new ProducerRecord<>(name, UUID.randomUUID().toString(), "{}"));
+                    return read.get() > 0;
+                });
+                // The same while it reads. This is what a new disk looks like to a pod that has been running for days.
+                admin.deleteAcls(rights.stream().map(AclBinding::toFilter).toList()).all().get();
+                await("it has ended again", () -> !listener.isRunning() && !listener.isChildRunning());
+                admin.createAcls(rights).all().get();
+                starter.startMissing();
+                assertThat(listener.getContainers()).as("both are there again").hasSize(2).allMatch(MessageListenerContainer::isRunning);
+                int before = read.get();
+                await("it reads again", () -> {
+                    producer.send(new ProducerRecord<>(name, UUID.randomUUID().toString(), "{}"));
+                    return read.get() > before;
+                });
+                long busy = computingTimeOf(name);
+                Thread.sleep(3_000);
+                assertThat(Duration.ofNanos(computingTimeOf(name) - busy)).as("they wait for the next record").isLessThan(Duration.ofSeconds(1));
             } finally {
                 listener.stop();
+                admin.deleteAcls(rights.stream().map(AclBinding::toFilter).toList()).all().get();
                 admin.deleteTopics(List.of(name)).all().get();
             }
         }
         assertThat(listenersOfTheApp.getListenerContainers()).isNotEmpty()
-                .allSatisfy(ours -> assertThat(ours.getContainerProperties().getAuthExceptionRetryInterval()).as(ours.getListenerId()).isNotNull());
+                .allSatisfy(ours -> assertThat(ours.getContainerProperties().getAuthExceptionRetryInterval()).as(ours.getListenerId()).isNull());
+    }
+
+    /** On virtual threads, one consumer that runs in circles would take a CPU away from all requests. */
+    @Test
+    void everyConsumerOfTheAppHasARealThreadOfItsOwn() {
+        assertThat(listenersOfTheApp.getListenerContainers()).isNotEmpty().allSatisfy(ours -> {
+            int consumers = ((ConcurrentMessageListenerContainer<?, ?>) ours).getConcurrency();
+            assertThat(threadsOf(ours.getListenerId())).as(ours.getListenerId()).hasSize(consumers);
+        });
     }
 
     /** While a pod shuts down it still finishes requests for up to 30 s. It must not join the group again meanwhile. */
@@ -136,7 +176,24 @@ class ListenerStarterIT extends IntegrationTest {
                 .allSatisfy(listener -> assertThat(listener.isAutoStartup()).as(listener.getListenerId()).isFalse());
     }
 
-    private ListenerStarter starter(ConcurrentMessageListenerContainer<String, String> listener) {
+    private static void await(String what, BooleanSupplier isSo) throws InterruptedException {
+        for (Instant until = Instant.now().plusSeconds(40); !isSo.getAsBoolean(); Thread.sleep(200)) {
+            assertThat(Instant.now()).as(what).isBefore(until);
+        }
+    }
+
+    /** Only real threads are in this list. Spring names them after the listener. */
+    private static List<Thread> threadsOf(String listener) {
+        return Thread.getAllStackTraces().keySet().stream().filter(thread -> thread.getName().startsWith(listener + "-")).toList();
+    }
+
+    private static long computingTimeOf(String listener) {
+        List<Thread> threads = threadsOf(listener);
+        assertThat(threads).hasSize(2);
+        return threads.stream().mapToLong(thread -> ManagementFactory.getThreadMXBean().getThreadCpuTime(thread.threadId())).sum();
+    }
+
+    private ListenerStarter starter(ConcurrentMessageListenerContainer<?, ?> listener) {
         KafkaListenerEndpointRegistry registry = Mockito.mock(KafkaListenerEndpointRegistry.class);
         Mockito.when(registry.getListenerContainers()).thenReturn(List.of(listener));
         return new ListenerStarter(registry, app);

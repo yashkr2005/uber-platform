@@ -25,7 +25,12 @@ import java.util.concurrent.TimeUnit;
  * prices and trips, which do not need Kafka to answer. Hence
  * {@code spring.kafka.listener.auto-startup: false} and this class.
  *
- * <p>Only the first start needs help. A listener that ran once reconnects by itself.
+ * <p>A listener that has started reconnects by itself, with one exception: "you may not read this". A Kafka with
+ * a new disk says that until it has been told who may do what (infra/kafka/setup.sh), and then Spring ends
+ * the consumer. So this class starts the listener again, with new consumers. Spring can also keep the old
+ * one and try again ({@code auth-exception-retry-interval}), but Kafka's client does not survive that: its
+ * heartbeat has ended for good, and from then on it asks for records without a pause and without an end
+ * (KAFKA-20253). In a drill two of them used up both CPUs, and nobody got an answer any more.
  */
 @Component
 class ListenerStarter {
@@ -47,10 +52,13 @@ class ListenerStarter {
     synchronized void startMissing() {
         for (MessageListenerContainer listener : registry.getListenerContainers()) {
             String id = listener.getListenerId();
-            if (closed || started.contains(id)) {
+            if (closed || (started.contains(id) && !hasEndedByItself(listener))) {
                 continue;
             }
             try {
+                if (started.remove(id)) {
+                    log.atWarn().addKeyValue("listener", id).log("kafka_listener_ended_and_starts_again");
+                }
                 listener.start();
                 started.add(id);
                 log.atInfo().addKeyValue("listener", id).log("kafka_listener_started");
@@ -62,6 +70,11 @@ class ListenerStarter {
                 }
             }
         }
+    }
+
+    /** When one consumer ends with an error, Spring ends the others of this listener, too. Not true for one that was stopped on purpose. */
+    private static boolean hasEndedByItself(MessageListenerContainer listener) {
+        return !listener.isInExpectedState() && !listener.isChildRunning();
     }
 
     /** A pod that stops ends its listeners first; none of them may be started again after that. */
