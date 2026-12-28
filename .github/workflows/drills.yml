@@ -1,13 +1,13 @@
 # What takes too long for every push: how fast is it, does anybody notice an attack, and what
 # happens when something breaks while people ride. Once a week, and by hand (Actions, "Drills",
-# "Run workflow"). GitHub's machines are no servers, but they are always equally fast. The laptop
-# this was written on is not: hot, or with an empty battery, it is ten times slower.
+# "Run workflow"). GitHub's machines are no servers and not all the same (each result names its
+# processor), but none slows down while it measures. The laptop this was written on does: hot,
+# or with an empty battery, it is ten times slower.
 #
 # As in ci.yml: no secret is stored on GitHub, the token can only read, actions are pinned.
 name: Drills
 
 on:
-  push: { branches: [day-25] }   # only until the workflow is on main
   schedule:
     - cron: "47 2 * * 1"   # Mondays, 08:17 in India
   workflow_dispatch:
@@ -72,7 +72,7 @@ jobs:
           {
             echo '```'
             case $WHICH in
-              load)    make load-test RATE=10 WARM=600; PROFILE=yes make load-test RATE=10 WARM=300 ;;   # Java compiles itself for the first ten minutes
+              load)    make load-test RATE=10 WARM=600 ;;   # Java compiles itself for the first ten minutes
               overload) make load-test RATE=20 ;;           # twice what this machine can do: rides that have begun must still end
               sockets) make load-test SOCKETS=4000; make load-test SOCKETS=10000 ;;
               attacks) make attacks ;;
