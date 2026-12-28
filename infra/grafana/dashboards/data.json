@@ -29,7 +29,7 @@
   {
    "type": "timeseries",
    "title": "Postgres connections",
-   "description": "The server allows 200; PgBouncer should keep this near 25",
+   "description": "The server allows 200; PgBouncer takes 45 of them at most, and 10 of its copy",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -527,7 +527,7 @@
   {
    "type": "timeseries",
    "title": "PgBouncer: real Postgres connections",
-   "description": "At most 25 + 5 in reserve",
+   "description": "At most 40 + 5 in reserve (infra/pgbouncer.ini has the rule)",
    "datasource": {
     "type": "prometheus",
     "uid": "prometheus"
@@ -573,7 +573,7 @@
        },
        {
         "color": "#d64545",
-        "value": 30
+        "value": 45
        }
       ]
      }
@@ -1297,6 +1297,90 @@
     "y": 40,
     "w": 4,
     "h": 4
+   }
+  },
+  {
+   "type": "timeseries",
+   "title": "Room on the disk",
+   "description": "Postgres, its copy, the backups and Kafka share it: without room all of them stop. Alerts at 15% and 5%",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "min(disk_free_bytes / disk_total_bytes)",
+     "legendFormat": "free",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false,
+      "thresholdsStyle": {
+       "mode": "dashed"
+      }
+     },
+     "color": {
+      "mode": "palette-classic"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "transparent",
+        "value": null
+       },
+       {
+        "color": "#d64545",
+        "value": 0.15
+       }
+      ]
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "free"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": false
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 14,
+   "gridPos": {
+    "x": 12,
+    "y": 40,
+    "w": 12,
+    "h": 8
    }
   }
  ]

@@ -509,6 +509,118 @@ tests:
         alertname: CoreRedisBreakerOpen
         exp_alerts: []
 
+  - name: RefundsGivenUp, RefundPaidTwice and TripNewsMissed fire
+    interval: 1m
+    input_series:
+      - series: 'payments_refunds_given_up{instance="a:1"}'
+        values: '0x4 2x16'
+      - series: 'payments_refunds_twice_total{instance="a:1"}'
+        values: '0x9 1x11'
+      - series: 'payments_missed_trips_total{instance="a:1"}'
+        values: '0x9 7x11'
+      - series: 'payments_missed_trips_total{instance="b:1"}'
+        values: '3x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RefundsGivenUp
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '2 refunds failed again and again and are not sent any more; these people wait for their money'
+              action: "payment_orders.failure_code has the bank's reason. When it is solved: POST /api/v1/admin/trips/<id>/refund/again"
+      - eval_time: 15m
+        alertname: RefundPaidTwice
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'A refund went out twice: somebody has more money back than they paid'
+              action: "refund_paid_twice in core-platform's log has the order. The books show it as well; only the provider can get it back"
+      - eval_time: 15m
+        alertname: TripNewsMissed
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: '7 rides had ended more than ten minutes ago, and their payment only began because we looked for them'
+              action: 'Has Kafka lost events (a crash of the machine), or does its reader stand still (TripsNotCharged)? If they are lost: make events-resend'
+
+  - name: RefundsGivenUp, RefundPaidTwice and TripNewsMissed stay quiet
+    interval: 1m
+    input_series:
+      - series: 'payments_refunds_given_up{instance="a:1"}'
+        values: '0x9 1x2 0x9'
+      - series: 'payments_refunds_twice_total{instance="a:1"}'
+        values: '4x20'
+      - series: 'payments_missed_trips_total{instance="a:1"}'
+        values: '3x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RefundsGivenUp
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: RefundPaidTwice
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: TripNewsMissed
+        exp_alerts: []
+
+  # From 200 GB free, 1 GB less every 5 minutes: at 92 GB it is the end in eight hours.
+  - name: DiskFillsUp fires before there is little room
+    interval: 5m
+    input_series:
+      - series: 'disk_free_bytes{instance="a:1",path="/app/."}'
+        values: '200e9-1e9x160'
+      - series: 'disk_total_bytes{instance="a:1",path="/app/."}'
+        values: '240e9x160'
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: DiskFillsUp
+        exp_alerts: []
+      - eval_time: 9h
+        alertname: DiskFillsUp
+        exp_alerts:
+          - exp_labels: { severity: "warning" }
+            exp_annotations:
+              summary: 'The disk has 38.33% left, and is full in some days'
+              action: 'docker system df -v shows what is big. Make room now: when it is full, everything stops at once'
+      - eval_time: 9h
+        alertname: DiskNearlyFull
+        exp_alerts: []
+
+  - name: DiskNearlyFull fires
+    interval: 1m
+    input_series:
+      - series: 'disk_free_bytes{instance="a:1",path="/app/."}'
+        values: '10e9x60'
+      - series: 'disk_total_bytes{instance="a:1",path="/app/."}'
+        values: '250e9x60'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DiskNearlyFull
+        exp_alerts:
+          - exp_labels: { severity: "critical" }
+            exp_annotations:
+              summary: 'The disk has 4% left. Without room Postgres stops, and cannot start again either'
+              action: 'docker builder prune, then docker image prune -a: both can be made or fetched again. Then the runbook'
+
+  # A big build or a restore: 50 GB in 25 minutes, and then nothing more.
+  - name: DiskFillsUp stays quiet with much room
+    interval: 5m
+    input_series:
+      - series: 'disk_free_bytes{instance="a:1",path="/app/."}'
+        values: '200e9x72 190e9-10e9x4 150e9x80'
+      - series: 'disk_total_bytes{instance="a:1",path="/app/."}'
+        values: '240e9x160'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: DiskFillsUp
+        exp_alerts: []
+      - eval_time: 12h
+        alertname: DiskFillsUp
+        exp_alerts: []
+      - eval_time: 12h
+        alertname: DiskNearlyFull
+        exp_alerts: []
+
   - name: BackupTooOld and BackupNotProven fire
     interval: 1m
     input_series:
@@ -564,7 +676,7 @@ tests:
           - exp_labels: { severity: "warning" }
             exp_annotations:
               summary: 'The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost'
-              action: 'docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it'
+              action: 'docker logs uber-postgres-backup, then docker restart uber-postgres-backup. The database keeps 2 GB of changes for it'
 
   - name: BackupStreamStopped fires when there never was a listener
     interval: 1m
@@ -578,7 +690,7 @@ tests:
           - exp_labels: { severity: "warning" }
             exp_annotations:
               summary: 'The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost'
-              action: 'docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it'
+              action: 'docker logs uber-postgres-backup, then docker restart uber-postgres-backup. The database keeps 2 GB of changes for it'
 
   - name: BackupStreamStopped stays quiet
     interval: 1m

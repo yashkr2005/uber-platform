@@ -6,7 +6,7 @@ to it. For somebody who did not build the platform and has just been woken up.
 - [The first three minutes](#the-first-three-minutes)
 - [What happens by itself](#what-happens-by-itself)
 - [Tools](#tools)
-- Alerts: [availability](#availability), [Postgres](#postgres-and-pgbouncer), [Redis and Kafka](#redis-and-kafka), [Envoy](#envoy), [core-platform](#core-platform), [trips](#trips), [accounts and codes](#accounts-and-codes), [payments](#payments), [backups](#backups), [location-gateway](#location-gateway), [safety](#safety), [security](#security), [service goals](#service-goals)
+- Alerts: [availability](#availability), [Postgres](#postgres-and-pgbouncer), [Redis and Kafka](#redis-and-kafka), [Envoy](#envoy), [core-platform](#core-platform), [trips](#trips), [accounts and codes](#accounts-and-codes), [payments](#payments), [disk](#disk), [backups](#backups), [location-gateway](#location-gateway), [safety](#safety), [security](#security), [service goals](#service-goals)
 - Procedures: [give the database back](#give-the-database-back), [after a restore](#after-a-restore), [Kafka has lost its data](#kafka-has-lost-its-data), [go back to the version before](#go-back-to-the-version-before)
 
 ## The first three minutes
@@ -64,13 +64,13 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 **Means:** a store, Envoy or a part of the monitoring does not answer Prometheus. Which one is in `job`.
 **Look:** `docker ps -a --filter name=uber-<job>`, then the last lines of its log. `Restarting` with exit code 137: too little memory.
-**Do:** `docker start uber-<job>`. Its data is in a volume and survives. If it does not start, the log says why; a full disk is the most common reason: `docker system df`.
+**Do:** `docker restart uber-<job>`: `start` does nothing with one that still runs and does not answer. Its data is in a volume and survives. If it does not start, the log says why; a full disk is the most common reason: [DiskNearlyFull](#disknearlyfull).
 
 ### ServiceDown
 
 **Means:** core-platform or location-gateway was running and has stopped. Without core-platform nobody can book; without the gateway no phone gets an offer.
 **Look:** `docker logs --tail 50 uber-core-platform`. Exit code 2 and `config_invalid`: a setting is wrong, and the line names it. `OOMKilled`: see [memory](#corerefusingrequests).
-**Do:** `docker start uber-core-platform`. It starts in half a minute and continues every ride where it was. If it stops again, [go back to the version before](#go-back-to-the-version-before).
+**Do:** `docker restart uber-core-platform`. It starts in half a minute and continues every ride where it was. If it stops again, [go back to the version before](#go-back-to-the-version-before).
 
 ### DatastoreUnreachable
 
@@ -85,7 +85,7 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 ### PostgresConnectionsHigh
 
 **Means:** over 80 % of the 200 connections are used. At 100 % nobody gets in, not even you.
-**Look:** `SELECT usename, application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2, 3 ORDER BY 4 DESC;` The app comes through PgBouncer and can use 25 at most, so somebody else has them.
+**Look:** `SELECT usename, application_name, state, count(*) FROM pg_stat_activity GROUP BY 1, 2, 3 ORDER BY 4 DESC;` The app comes through PgBouncer and can use 45 at most (and 10 of its copy), so somebody else has them.
 **Do:** end the ones that do not belong there: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '…' AND state = 'idle';`
 
 ### PostgresDeadlocks
@@ -116,7 +116,7 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 **Means:** the copy of the database is away or more than 5 s behind. History, receipts and earnings are read from the main database, a few at a time. Nobody notices, but there is no spare.
 **Look:** `docker logs --tail 20 uber-postgres-replica`.
-**Do:** `docker start uber-postgres-replica`. If the log says `requested WAL segment has already been removed`, it was away for too long: `make replica-rebuild` copies everything anew.
+**Do:** `docker restart uber-postgres-replica`. If the log says `requested WAL segment has already been removed`, it was away for too long: `make replica-rebuild` copies everything anew.
 
 ---
 
@@ -206,13 +206,13 @@ Requests of operations staff (`/api/v1/admin/…`) need the login of an admin: `
 
 **Means:** Redis fails or is too slow, and core-platform has stopped asking it for a moment. Nobody can log in, no driver is found. Rides that are going on continue.
 **Look:** `docker ps` for `uber-redis`; its memory ([RedisMemoryHigh](#redismemoryhigh)); `make redis-cli`, then `SLOWLOG GET 5`.
-**Do:** `docker start uber-redis`. The breaker closes within seconds. Redis starts empty: people log in again, drivers are back on the map with their next position.
+**Do:** `docker restart uber-redis`. The breaker closes within seconds. Redis starts empty: people log in again, drivers are back on the map with their next position.
 
 ### RoutesEstimated
 
 **Means:** the road map does not answer. Prices and arrival times come from the straight line: still fair, less exact.
 **Look:** `result`: `timeout`, `error` or `busy`. `docker logs --tail 20 uber-osrm`.
-**Do:** `docker start uber-osrm`. If the map files are damaged: `make osrm-map` (about 7 minutes).
+**Do:** `docker restart uber-osrm`. If the map files are damaged: `make osrm-map` (about 7 minutes).
 
 ### DriversAboutToDisappear
 
@@ -328,7 +328,7 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 
 **Means:** last night's comparison of trips, our books and the provider found differences. Somebody has paid too much, too little, or not at all.
 **Look:** `GET /api/v1/admin/reconciliations/{day}` lists each with its kind and trip; `GET /api/v1/admin/trips/{id}/payment` shows one.
-**Do:** decide each case. Too much: `POST /api/v1/admin/trips/{id}/refund`. The books are never changed, only added to. Then have the day compared again: `make psql`, `DELETE FROM reconciliations WHERE day >= '2026-12-27';` deletes only the reports. That day is compared within five minutes, and each later one five minutes after it. After [a restore](#after-a-restore) differences are expected.
+**Do:** decide each case. `TRIP_NOT_CHARGED`: `make events-resend`, the ride's payment begins by itself. `REFUND_DIFFERS`: [RefundPaidTwice](#refundpaidtwice). Too much: `POST /api/v1/admin/trips/{id}/refund`. The books are never changed, only added to. Then have the day compared again: `make psql`, `DELETE FROM reconciliations WHERE day >= '2026-12-27';` deletes only the reports. That day is compared within five minutes, and each later one five minutes after it. After [a restore](#after-a-restore) differences are expected.
 
 ### BooksNotCompared
 
@@ -366,11 +366,45 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 **Look:** `forged`: a changed secret, or an attack. `too_old`: does `date -u` in the container show the right time? `unreadable`: the provider has a new format.
 **Do:** put the right secret in, or correct the clock.
 
+### RefundsGivenUp
+
+**Means:** the bank refused a refund ten times. It is not sent any more, and somebody waits for their money.
+**Look:** `SELECT p.trip_id, o.amount, o.currency, o.failure_code, o.ended_at FROM payment_orders o JOIN payments p USING (payment_id) WHERE o.status = 'FAILED' AND o.kind <> 'CHARGE' ORDER BY o.ended_at DESC LIMIT 20;` The reason is usually a card that no longer exists.
+**Do:** solve it with the provider, or pay the person in another way. When the reason is gone: `POST /api/v1/admin/trips/{id}/refund/again` with a `note` sends the same money once more. It cannot pay anybody twice.
+
+### RefundPaidTwice
+
+**Means:** the bank said that a refund had failed, another one went out, and then the first one arrived after all. Somebody has more money back than they paid.
+**Look:** `refund_paid_twice` in core-platform's log has the payment. `GET /api/v1/admin/trips/{id}/payment` shows both.
+**Do:** ask the provider to take one back; write to the person before their bank account changes. Tomorrow's comparison lists it too ([BooksDoNotFit](#booksdonotfit)).
+
+### TripNewsMissed
+
+**Means:** a ride had ended ten minutes ago, and the payments had not heard of it. core-platform looks for such rides every ten minutes and has charged this one. But others read the same news: the phones, the safety team, the reports.
+**Look:** [TripsNotCharged](#tripsnotcharged) at the same time? Then the news is only late. Otherwise Kafka has lost it: did the machine crash, was the database [given back](#after-a-restore)?
+**Do:** late: nothing here. Lost: `make events-resend`, see [Kafka has lost its data](#kafka-has-lost-its-data). It is always safe: whoever has seen an event ignores it.
+
 ### TripsNotCharged
 
 **Means:** finished rides wait to be paid; the reader `payments` is behind.
 **Look:** dashboard Kafka, group `payments`.
 **Do:** it waits while Postgres is away. Otherwise restart core-platform. Kafka keeps the events for 7 days, so nothing is lost before that.
+
+---
+
+## Disk
+
+### DiskFillsUp
+
+**Means:** less than 15 % is free, or it will be full within three days if it goes on like today. Postgres, its copy, the backups and Kafka share it, and stop together.
+**Look:** `docker system df -v`: images, build cache, or a volume? `SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class WHERE relkind IN ('r', 'p') ORDER BY pg_total_relation_size(oid) DESC LIMIT 10;` for the database.
+**Do:** `docker builder prune` and `docker image prune -a` give back what can be made or fetched again. The volume `pg_backups`: what a [restore](#give-the-database-back) has replaced goes after 30 days; `BACKUP_KEEP=3` in `infra/.env` keeps fewer copies. Otherwise a larger disk: `trips`, `payments` and the ledger only grow.
+
+### DiskNearlyFull
+
+**Means:** 5 % is left. When it is full, Postgres stops, and cannot even repair itself at the next start, because that needs room as well.
+**Look:** what has grown since yesterday, as above.
+**Do:** 1. `docker builder prune -f`, `docker image prune -af`. 2. Not enough? The oldest replaced database: `docker exec uber-postgres-backup ls -t /var/lib/postgresql/data` shows `before-restore-…` and `…-until-…`. They are only there for a restore with the wrong second; delete the oldest. 3. Never delete anything in `pg_data`, `pg_wal` least of all.
 
 ---
 
@@ -392,7 +426,7 @@ First rule: **never create a payment by hand, never delete one.** Every order ha
 
 **Means:** nobody is saving the changes. If the disk of the database broke now, everything since the last copy would be gone.
 **Look:** `docker ps -a --filter name=uber-postgres-backup`, its log.
-**Do:** `docker start uber-postgres-backup`. The database keeps 2 GB of changes for it, so nothing is missing if it comes back in time; if not, it notices and makes a new copy by itself.
+**Do:** `docker restart uber-postgres-backup`. The database keeps 2 GB of changes for it, so nothing is missing if it comes back in time; if not, it notices and makes a new copy by itself.
 
 ---
 
@@ -547,11 +581,14 @@ The computer itself is gone? Then this only works if the volume `pg_backups` was
 
 What was written after that second never happened for our database, but it did for people:
 
-- **Payments:** the provider still has them. Tonight's comparison lists them ([BooksDoNotFit](#booksdonotfit)): refund, or enter them.
-- **Rides:** who was in one at that second is in one again. `SELECT * FROM active_trips;` and end those that are over (`POST /api/v1/admin/trips/{id}/end`).
+- **Payments:** the provider still has them. A ride that ends again is not charged again: its order has the same number as the first time, and the provider answers "paid already". What nobody ends again is listed by tonight's comparison ([BooksDoNotFit](#booksdonotfit)).
+- **Rides:** who was in one at that second is in one again. `SELECT * FROM active_trips;` and end those that are over: `POST /api/v1/admin/trips/{id}/end` with `"outcome": "COMPLETED"` if the rider was brought there (fare and driver's share as always), without it if not (nobody pays).
+- **Logins:** everybody has to log in again. A thief whose login was ended after that second would be back otherwise, and we no longer know who that was. Tokens that were made just before still work for up to 15 minutes.
+- **Passwords, blocked accounts:** a password that was changed afterwards is the old one again, and somebody who was blocked is not. The table `admin_audit_log` of the database that was replaced knows the second kind; the log `sessions_ended` with `why` both.
 - **Accounts** that were made afterwards do not exist: these people have to sign up again. Deleted ones are back, and must be deleted again: that is their right. The mail provider's list of sent mails ("Your account was deleted") says who.
 - **Phones** show old news until the app is opened again.
-- A new copy is made by itself; the old ones are kept until somebody deletes them.
+- **Events** of rides that Kafka had not handed on: `make events-resend` with a time ten minutes before that second.
+- A new copy is made by itself. What was replaced is kept for 30 days, then it is deleted: it has names and numbers in it, and takes room.
 
 ## Kafka has lost its data
 

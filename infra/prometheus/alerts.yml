@@ -461,6 +461,31 @@ groups:
           summary: "{{ $value | printf \"%.0f\" }} messages to the payment webhook were refused in 10 minutes ({{ $labels.result }})"
           action: "forged: another PAYMENT_WEBHOOK_SECRET than the provider's, or an attack. too_old: our clock? unreadable: the provider has changed its format. Payments still arrive, later: we ask by ourselves"
 
+      # A refund goes out up to ten times. After that only a person can find out what the bank has against it.
+      - alert: RefundsGivenUp
+        expr: max(payments_refunds_given_up) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} refunds failed again and again and are not sent any more; these people wait for their money"
+          action: "payment_orders.failure_code has the bank's reason. When it is solved: POST /api/v1/admin/trips/<id>/refund/again"
+
+      # The bank said "failed", we sent it again, and then the first one arrived after all.
+      - alert: RefundPaidTwice
+        expr: sum(increase(payments_refunds_twice_total[1h])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "A refund went out twice: somebody has more money back than they paid"
+          action: "refund_paid_twice in core-platform's log has the order. The books show it as well; only the provider can get it back"
+
+      # Everybody has paid now, but the news that a ride had ended never arrived. Who else has not heard of it?
+      - alert: TripNewsMissed
+        expr: sum(increase(payments_missed_trips_total[30m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value | printf \"%.0f\" }} rides had ended more than ten minutes ago, and their payment only began because we looked for them"
+          action: "Has Kafka lost events (a crash of the machine), or does its reader stand still (TripsNotCharged)? If they are lost: make events-resend"
+
       # KafkaConsumerLagHigh would only notice at 10,000 trips.
       - alert: TripsNotCharged
         expr: sum(kafka_consumergroup_lag{consumergroup="payments"}) > 200
@@ -478,6 +503,29 @@ groups:
         annotations:
           summary: "The copy of the database is away or too far behind; the main one answers history"
           action: "docker logs uber-postgres-replica. If it says 'requested WAL segment has already been removed', it was away for too long: make replica-rebuild"
+
+  # Postgres, its copy, the backups, Kafka and Docker's logs share the disk of the machine.
+  # core-platform measures the one its container is on, which is the same one. With a disk of
+  # its own for the database, that one has to be measured too (node-exporter).
+  - name: disk
+    rules:
+      - alert: DiskFillsUp
+        expr: |
+          min(disk_free_bytes / disk_total_bytes) < 0.15
+          or min(disk_free_bytes / disk_total_bytes < 0.5 and predict_linear(disk_free_bytes[6h], 3 * 86400) < 0)
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "The disk has {{ $value | humanizePercentage }} left, and is full in some days"
+          action: "docker system df -v shows what is big. Make room now: when it is full, everything stops at once"
+
+      - alert: DiskNearlyFull
+        expr: min(disk_free_bytes / disk_total_bytes) < 0.05
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "The disk has {{ $value | humanizePercentage }} left. Without room Postgres stops, and cannot start again either"
+          action: "docker builder prune, then docker image prune -a: both can be made or fetched again. Then the runbook"
 
   # The database, given back as it was at any second (infra/postgres/backup.sh).
   - name: backups
@@ -499,14 +547,14 @@ groups:
           summary: "No copy of the database has been restored for {{ $value | humanizeDuration }}: nobody knows whether they work"
           action: "docker logs uber-postgres-backup: backup_is_worthless names the copy, the lines before it the reason. Then: make backup"
 
-      # Without the exporter nothing is known about it: TargetDown says so.
+      # Without the exporter nothing is known about it: ComponentDown says so.
       - alert: BackupStreamStopped
         expr: (max(pg_replication_slots_active{slot_name="backup"}) or vector(0)) == 0 and on() max(pg_up) == 1
         for: 10m
         labels: { severity: warning }
         annotations:
           summary: "The changes of the database are not saved any more; if its disk broke now, everything since the last copy would be lost"
-          action: "docker logs uber-postgres-backup, then docker start uber-postgres-backup. The database keeps 2 GB of changes for it"
+          action: "docker logs uber-postgres-backup, then docker restart uber-postgres-backup. The database keeps 2 GB of changes for it"
 
   - name: location-gateway
     rules:

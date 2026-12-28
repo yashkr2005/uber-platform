@@ -1030,6 +1030,118 @@
   },
   {
    "type": "timeseries",
+   "title": "What had to be repaired",
+   "description": "given up: refunds the bank refused ten times, not sent any more; twice: refunds that went out twice; found: finished trips whose news was lost",
+   "datasource": {
+    "type": "prometheus",
+    "uid": "prometheus"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "expr": "max(payments_refunds_given_up)",
+     "legendFormat": "refunds given up",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "B",
+     "expr": "sum(increase(payments_refunds_twice_total[1h]))",
+     "legendFormat": "refunds twice (1 h)",
+     "range": true,
+     "instant": false
+    },
+    {
+     "refId": "C",
+     "expr": "sum(increase(payments_missed_trips_total[1h]))",
+     "legendFormat": "trips found (1 h)",
+     "range": true,
+     "instant": false
+    }
+   ],
+   "fieldConfig": {
+    "defaults": {
+     "unit": "short",
+     "min": 0,
+     "custom": {
+      "lineWidth": 2,
+      "fillOpacity": 0,
+      "showPoints": "never",
+      "spanNulls": false
+     },
+     "color": {
+      "mode": "palette-classic"
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "refunds given up"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#338ced"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "refunds twice (1 h)"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#e76624"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "trips found (1 h)"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#00a888"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "options": {
+    "legend": {
+     "displayMode": "list",
+     "placement": "bottom",
+     "showLegend": true
+    },
+    "tooltip": {
+     "mode": "multi",
+     "sort": "desc"
+    }
+   },
+   "id": 11,
+   "gridPos": {
+    "x": 0,
+    "y": 28,
+    "w": 12,
+    "h": 8
+   }
+  },
+  {
+   "type": "timeseries",
    "title": "Who answers history",
    "description": "own change: the user has just changed something; behind, failed: the copy cannot; refused: too many at once for the main database",
    "datasource": {
@@ -1176,9 +1288,9 @@
      "sort": "desc"
     }
    },
-   "id": 11,
+   "id": 12,
    "gridPos": {
-    "x": 0,
+    "x": 12,
     "y": 28,
     "w": 12,
     "h": 8
@@ -1260,10 +1372,10 @@
      "sort": "desc"
     }
    },
-   "id": 12,
+   "id": 13,
    "gridPos": {
-    "x": 12,
-    "y": 28,
+    "x": 0,
+    "y": 36,
     "w": 12,
     "h": 8
    }
@@ -1388,9 +1500,9 @@
      "sort": "desc"
     }
    },
-   "id": 13,
+   "id": 14,
    "gridPos": {
-    "x": 0,
+    "x": 12,
     "y": 36,
     "w": 12,
     "h": 8
